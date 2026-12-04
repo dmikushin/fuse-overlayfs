@@ -1425,15 +1425,12 @@ impl OverlayInner {
             let last_layer_idx = node.last_layer_idx;
             let parent_id = node.parent;
 
+            // The root node's own last_layer_idx stays 0; dir_last_layer()
+            // knows it merges every layer, so ask it instead.
             let needs_whiteout = last_layer_idx > 0
                 || parent_id
-                    .map(|pid| {
-                        self.nodes
-                            .get(&pid)
-                            .map(|p| p.last_layer_idx > 0)
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
+                    .and_then(|pid| self.dir_last_layer(pid))
+                    .is_some_and(|l| l > 0);
 
             // Safely resolve the source path's parent to avoid symlink traversal
             let (_src_guard, src_dirfd, c_name) = safe_parent(upper_fd, &node_path)?;
@@ -2624,10 +2621,12 @@ impl Filesystem for OverlayFs {
             }
         } else {
             // Remove destination node if it exists (regular rename replaces it)
+            let mut dst_last_layer = 0;
             if let Some(dst_id) = inner.do_lookup_file(newparent, Some(newname_bytes), &self.config)
                 && !inner.is_whiteout_or_missing(&dst_id)
             {
                 if let Some(node) = inner.nodes.get(&dst_id) {
+                    dst_last_layer = node.last_layer_idx;
                     let key = InodeKey {
                         ino: node.tmp_ino,
                         dev: node.tmp_dev,
@@ -2649,6 +2648,9 @@ impl Filesystem for OverlayFs {
                     child.name = newname_bytes.to_vec();
                     child.name_hash = crate::node::fnv1a_name_hash_pub(newname_bytes);
                     child.parent = Some(dparent_id);
+                    // The name still hides the replaced lower entry: a later
+                    // unlink or rename-away must write a whiteout for it.
+                    child.last_layer_idx = child.last_layer_idx.max(dst_last_layer);
                 }
                 if let Some(p) = inner.nodes.get_mut(&dparent_id) {
                     p.insert_child(newname_bytes.to_vec(), child_id);
