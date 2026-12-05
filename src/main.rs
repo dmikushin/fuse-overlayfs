@@ -141,9 +141,13 @@ fn main() {
     let foreground = config.foreground;
 
     // Configure multithreading
-    let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
+    let n_threads = if config.threads > 0 {
+        config.threads
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    };
 
     let mut fuse_config = fuser::Config::default();
     fuse_config.mount_options = fuse_options;

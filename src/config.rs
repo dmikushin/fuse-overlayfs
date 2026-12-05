@@ -36,6 +36,9 @@ pub struct OverlayConfig {
 
     pub squash_to_uid: Option<u32>,
     pub squash_to_gid: Option<u32>,
+    /// FUSE worker threads (0: one per CPU). Each worker holds a cloned
+    /// /dev/fuse descriptor, so many small mounts need a small count.
+    pub threads: usize,
 
     // Boolean flags
     pub debug: bool,
@@ -77,6 +80,7 @@ impl Default for OverlayConfig {
             disable_xattrs: false,
             squash_to_uid: None,
             squash_to_gid: None,
+            threads: 0,
             debug: false,
             foreground: false,
             squash_to_root: false,
@@ -320,6 +324,13 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
                     .parse::<i32>()
                     .map_err(|_| format!("invalid xattr_permissions value: {}", value))?;
             }
+            "threads" => {
+                config.threads = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0 && *n <= 1024)
+                    .ok_or_else(|| format!("invalid threads value: {} (1-1024)", value))?;
+            }
             "squash_to_uid" => {
                 config.squash_to_uid = Some(
                     value
@@ -442,6 +453,7 @@ fn print_help(program: &str) {
     println!("    -o squash_to_root          squash all UIDs/GIDs to root");
     println!("    -o squash_to_uid=UID       squash all UIDs to UID");
     println!("    -o squash_to_gid=GID       squash all GIDs to GID");
+    println!("    -o threads=N               FUSE worker threads (default: one per CPU)");
     println!("    -o xattr_permissions=MODE  xattr permission mode (0, 1, 2)");
     println!("    -o static_nlink            use static nlink=1");
     println!("    -o noacl                   disable ACL support");
