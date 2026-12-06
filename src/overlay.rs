@@ -368,14 +368,22 @@ impl OverlayFs {
         }
     }
 
-    /// Evict the oldest trash entries until at most LIMIT bytes remain,
+    /// Evict trash entries, largest first, until at most LIMIT bytes remain,
     /// logging each eviction to <trash>.log.
     fn trash_evict(&self, trash: &str, entries: &mut std::collections::BTreeMap<String, u64>, limit: u64) {
         use std::io::Write;
         while entries.values().sum::<u64>() > limit {
-            let Some((stamp, bytes)) = entries.pop_first() else {
+            // The largest entry first (ties: the oldest): a bulk deletion of
+            // big outputs does not evict the small hand-written files
+            // removed with them.
+            let Some(stamp) = entries
+                .iter()
+                .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+                .map(|(k, _)| k.clone())
+            else {
                 break;
             };
+            let bytes = entries.remove(&stamp).unwrap_or(0);
             let _ = std::fs::remove_dir_all(std::path::Path::new(trash).join(&stamp));
             if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{}.log", trash)) {
                 let _ = writeln!(log, "{{\"evicted\": \"{}\", \"bytes\": {}}}", stamp, bytes);
