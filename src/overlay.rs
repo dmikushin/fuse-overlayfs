@@ -331,7 +331,12 @@ impl OverlayFs {
             return Ok(());
         }
         let src = std::path::Path::new(upperdir).join(&rel);
-        let size = std::fs::symlink_metadata(&src).map(|m| m.len()).unwrap_or(0);
+        let meta = std::fs::symlink_metadata(&src);
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        // A link shares the inode: another name of the same file (a hard
+        // link) could still change or empty the kept version. Such a file is
+        // copied; a file with one link is linked (no copy, same bytes).
+        let copy = copy || meta.as_ref().map(|m| std::os::unix::fs::MetadataExt::nlink(m) > 1).unwrap_or(false);
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -357,7 +362,11 @@ impl OverlayFs {
                 std::fs::create_dir_all(dir)?;
             }
             if copy {
-                std::fs::copy(&src, dst).map(|_| ())
+                std::fs::copy(&src, dst)?;
+                // The kept version is not to be changed by anyone.
+                let mut perm = std::fs::metadata(dst)?.permissions();
+                perm.set_readonly(true);
+                std::fs::set_permissions(dst, perm)
             } else {
                 std::fs::hard_link(&src, dst)
             }
