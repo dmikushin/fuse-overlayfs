@@ -223,6 +223,11 @@ pub fn parse_args(args: &[String]) -> Result<OverlayConfig, String> {
         config.gid_mappings = mapping::parse_mappings(gid_str)?;
     }
 
+    // A 30-bit path hash collides among tens of thousands of files.
+    if config.private_lower_links && config.ino_t_32 {
+        return Err("private_lower_links cannot be combined with ino32_t (its path-derived inode numbers need 64 bits)".to_string());
+    }
+
     // volatile is alias for fsync=0
     if config.volatile_mode {
         config.fsync = false;

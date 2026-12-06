@@ -935,9 +935,16 @@ impl OverlayInner {
         // lower layers (a deduplicating store) look like a fresh checkout's:
         // cp -a, tar and rsync -H see no hard links between them. Upper
         // files are reported as they are.
-        if config.private_lower_links && node.layer_idx != 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+        // Also for an upper file with one link (a copy-up of a lower file
+        // keeps the path's inode number, and never the store inode it was
+        // copied from); an upper file with more links is the worktree's own
+        // hard link and keeps its real identity.
+        if config.private_lower_links
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && (node.layer_idx != 0 || st.st_nlink == 1)
+        {
             st.st_nlink = 1;
-            st.st_ino = private_lower_ino(path, config.ino_t_32) as _;
+            st.st_ino = private_lower_ino(path) as _;
         }
 
         Ok(st)
@@ -4450,17 +4457,13 @@ mod tests {
 /// The st_ino private_lower_links reports for the lower file at PATH: an
 /// FNV-1a hash of the path in 0x4000.. (bit 62 set, bit 63 clear: apart
 /// from the inode table's fallback range 0x8000..).
-fn private_lower_ino(path: &[u8], ino32: bool) -> u64 {
+fn private_lower_ino(path: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in path.iter().skip_while(|&&b| b == b'/') {
         h ^= *b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    if ino32 {
-        ((h as u32) | 0x4000_0000) as u64
-    } else {
-        (h & 0x3fff_ffff_ffff_ffff) | 0x4000_0000_0000_0000
-    }
+    (h & 0x3fff_ffff_ffff_ffff) | 0x4000_0000_0000_0000
 }
 
 /// Record an eviction (an entry removed, or a new one not kept) in <trash>.log.
