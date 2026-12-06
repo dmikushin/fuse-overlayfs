@@ -108,6 +108,9 @@ pub struct OverlayFs {
     /// Notifier for sending cache invalidation requests to the kernel.
     /// Set after Session creation via OnceLock.
     notifier: Arc<OnceLock<fuser::Notifier>>,
+    /// Bytes per entry (<ns>-<seq> directory) of the trash, oldest first;
+    /// read from the trash directory at the first use.
+    trash_entries: parking_lot::Mutex<Option<std::collections::BTreeMap<String, u64>>>,
 }
 
 struct OverlayInner {
@@ -173,6 +176,7 @@ impl OverlayFs {
             open_dirs: RwLock::new(FxHashMap::default()),
             next_dh: AtomicU64::new(1),
             inode_backings: RwLock::new(FxHashMap::default()),
+            trash_entries: parking_lot::Mutex::new(None),
             fh_to_ino: RwLock::new(FxHashMap::default()),
             passthrough_enabled: AtomicBool::new(false),
             notifier,
@@ -288,6 +292,14 @@ impl OverlayFs {
     /// behind NODE_ID before it is removed or replaced through the mount, as
     /// DIR/<ns>-<seq>/<path>. Lower-layer files need none (they are the
     /// committed content); directories hold nothing once empty.
+    fn upper_size(&self, inner: &OverlayInner, node_id: NodeId) -> u64 {
+        let Some(upperdir) = self.config.upperdir.as_deref() else {
+            return 0;
+        };
+        let rel = String::from_utf8_lossy(&inner.node_path(node_id)).trim_start_matches('/').to_string();
+        std::fs::symlink_metadata(std::path::Path::new(upperdir).join(rel)).map(|m| m.len()).unwrap_or(0)
+    }
+
     fn upper_file(&self, inner: &OverlayInner, node_id: NodeId) -> bool {
         self.config.trash.is_some()
             && inner.upper_layer().is_some()
@@ -295,32 +307,80 @@ impl OverlayFs {
     }
 
     /// Callers decide with upper_file before any copy-up.
-    fn trash_upper(&self, inner: &OverlayInner, node_id: NodeId) {
-        let Some(trash) = self.config.trash.as_deref() else {
-            return;
-        };
-        let Some(upperdir) = self.config.upperdir.as_deref() else {
-            return;
+    fn trash_upper(&self, inner: &OverlayInner, node_id: NodeId) -> Result<(), i32> {
+        self.keep_in_trash(inner, node_id, false)
+    }
+
+    /// Keep the upper-layer file behind NODE_ID in the trash, as
+    /// <trash>/<ns>-<seq>/<path>: a hard link (removal, replacement) or a
+    /// copy (COPY: before a truncation shrinks it in place). With trash_max,
+    /// the oldest entries are evicted first to make room. A link that cannot
+    /// be made is retried after evicting everything; when it still fails the
+    /// caller refuses the operation with its errno (never dropped silently).
+    fn keep_in_trash(&self, inner: &OverlayInner, node_id: NodeId, copy: bool) -> Result<(), i32> {
+        let (Some(trash), Some(upperdir)) = (self.config.trash.as_deref(), self.config.upperdir.as_deref()) else {
+            return Ok(());
         };
         if inner.nodes.get(&node_id).is_none() {
-            return;
+            return Ok(());
         }
         let rel = String::from_utf8_lossy(&inner.node_path(node_id)).trim_start_matches('/').to_string();
         if rel.is_empty() || rel == "." {
-            return;
+            return Ok(());
         }
+        let src = std::path::Path::new(upperdir).join(&rel);
+        let size = std::fs::symlink_metadata(&src).map(|m| m.len()).unwrap_or(0);
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dst = std::path::Path::new(trash).join(format!("{}-{}", ns, seq)).join(&rel);
-        if let Some(dir) = dst.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        let stamp = format!("{:020}-{}", ns, seq);
+        let dst = std::path::Path::new(trash).join(&stamp).join(&rel);
+        let mut entries = self.trash_entries.lock();
+        let entries = entries.get_or_insert_with(|| trash_scan(trash));
+        if self.config.trash_max > 0 {
+            self.trash_evict(trash, entries, self.config.trash_max.saturating_sub(size));
         }
-        if let Err(e) = std::fs::hard_link(std::path::Path::new(upperdir).join(&rel), &dst) {
-            debug!("trash: keeping {} failed: {}", rel, e);
+        let keep = |dst: &std::path::Path| -> std::io::Result<()> {
+            if let Some(dir) = dst.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            if copy {
+                std::fs::copy(&src, dst).map(|_| ())
+            } else {
+                std::fs::hard_link(&src, dst)
+            }
+        };
+        let mut result = keep(&dst);
+        if result.is_err() {
+            self.trash_evict(trash, entries, 0);
+            result = keep(&dst);
+        }
+        match result {
+            Ok(()) => {
+                entries.insert(stamp, size);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(std::path::Path::new(trash).join(&stamp));
+                warn!("trash: keeping {} failed ({}); the operation is refused", rel, e);
+                Err(e.raw_os_error().unwrap_or(libc::EIO))
+            }
+        }
+    }
+
+    /// Evict the oldest trash entries until at most LIMIT bytes remain,
+    /// logging each eviction to <trash>.log.
+    fn trash_evict(&self, trash: &str, entries: &mut std::collections::BTreeMap<String, u64>, limit: u64) {
+        use std::io::Write;
+        while entries.values().sum::<u64>() > limit {
+            let Some((stamp, bytes)) = entries.pop_first() else {
+                break;
+            };
+            let _ = std::fs::remove_dir_all(std::path::Path::new(trash).join(&stamp));
+            if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{}.log", trash)) {
+                let _ = writeln!(log, "{{\"evicted\": \"{}\", \"bytes\": {}}}", stamp, bytes);
+            }
+            warn!("trash: evicted {} ({} bytes) to stay within trash_max", stamp, bytes);
         }
     }
 
@@ -419,7 +479,10 @@ impl OverlayFs {
         }
 
         if keep {
-            self.trash_upper(&inner, node_id);
+            if let Err(e) = self.trash_upper(&inner, node_id) {
+                reply.error(Errno::from_i32(e));
+                return;
+            }
         }
         if let Err(e) = inner.hide_node(node_id, true) {
             reply.error(Errno::from_i32(e.0));
@@ -1888,6 +1951,21 @@ impl Filesystem for OverlayFs {
         _flags: Option<fuser::BsdFileFlags>,
         reply: ReplyAttr,
     ) {
+        // A truncation that shrinks the caller's own (upper-only) file keeps
+        // its old content in the trash first (copy-on-truncate).
+        if let Some(new_size) = size {
+            if self.config.trash.is_some() {
+                let inner = self.inner.read();
+                if let Some(nid) = inner.lookup_node_id(u64::from(ino)) {
+                    if self.upper_file(&inner, nid) && new_size < self.upper_size(&inner, nid) {
+                        if let Err(e) = self.keep_in_trash(&inner, nid, true) {
+                            reply.error(Errno::from_i32(e));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         // The mount root's own mode and owner: a chmod 0 of the root made
         // the whole upper unreadable (the protected entries with it).
         if !self.config.protect.is_empty() && u64::from(ino) == 1 && (mode.is_some() || uid.is_some() || gid.is_some()) {
@@ -2530,7 +2608,10 @@ impl Filesystem for OverlayFs {
             let mut inner = self.inner.write();
             if let Some(target) = inner.do_lookup_file(u64::from(newparent), Some(newname.as_bytes()), &self.config) {
                 if !inner.is_whiteout_or_missing(&target) && self.upper_file(&inner, target) {
-                    self.trash_upper(&inner, target);
+                    if let Err(e) = self.trash_upper(&inner, target) {
+                        reply.error(Errno::from_i32(e));
+                        return;
+                    }
                 }
             }
         }
@@ -2924,6 +3005,19 @@ impl Filesystem for OverlayFs {
         let ino = u64::from(ino);
         let flags_raw: i32 = flags.0;
         debug!("open(ino={}, flags={:#x})", ino, flags_raw);
+        // A truncating open of the caller's own (upper-only) file keeps its
+        // old content in the trash first (copy-on-truncate).
+        if (flags_raw & libc::O_TRUNC) != 0 && self.config.trash.is_some() {
+            let inner = self.inner.read();
+            if let Some(nid) = inner.lookup_node_id(ino) {
+                if self.upper_file(&inner, nid) && self.upper_size(&inner, nid) > 0 {
+                    if let Err(e) = self.keep_in_trash(&inner, nid, true) {
+                        reply.error(Errno::from_i32(e));
+                        return;
+                    }
+                }
+            }
+        }
 
         let mut open_flags = flags_raw | libc::O_NOFOLLOW;
         open_flags &= !libc::O_DIRECT;
@@ -4314,4 +4408,30 @@ mod tests {
         assert!(parse_device("").is_none());
         assert!(parse_device("abc").is_none());
     }
+}
+
+/// The trash's entries (<ns>-<seq> directories) and their bytes.
+fn trash_scan(trash: &str) -> std::collections::BTreeMap<String, u64> {
+    fn bytes(dir: &std::path::Path) -> u64 {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| match e.metadata() {
+                        Ok(m) if m.is_dir() => bytes(&e.path()),
+                        Ok(m) => m.len(),
+                        Err(_) => 0,
+                    })
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+    let mut out = std::collections::BTreeMap::new();
+    if let Ok(rd) = std::fs::read_dir(trash) {
+        for e in rd.flatten() {
+            if let Some(name) = e.file_name().to_str() {
+                out.insert(name.to_string(), bytes(&e.path()));
+            }
+        }
+    }
+    out
 }

@@ -49,6 +49,9 @@ pub struct OverlayConfig {
     /// hard-linked there first, as <trash>/<ns>-<seq>/<path>, so a removal
     /// through the mount can be undone. Expiry is the caller's business.
     pub trash: Option<String>,
+    /// Bytes the trash may hold (0: unbounded): the oldest entries are
+    /// evicted first, each eviction a JSON line in <trash>.log.
+    pub trash_max: u64,
 
     // Boolean flags
     pub debug: bool,
@@ -93,6 +96,7 @@ impl Default for OverlayConfig {
             threads: 0,
             protect: Vec::new(),
             trash: None,
+            trash_max: 0,
             debug: false,
             foreground: false,
             squash_to_root: false,
@@ -341,6 +345,9 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
                     return Err(format!("invalid trash value: {} (an absolute directory)", value));
                 }
                 config.trash = Some(value.to_string());
+            }
+            "trash_max" => {
+                config.trash_max = value.parse::<u64>().map_err(|_| format!("invalid trash_max value: {} (bytes)", value))?;
             }
             "protect" => {
                 config.protect = value
