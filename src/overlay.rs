@@ -864,6 +864,7 @@ impl OverlayInner {
     ) -> FsResult<libc::stat> {
         let node = self.nodes.get(&node_id).ok_or(FsError(libc::ENOENT))?;
         let mut st = self.do_stat_with_path(node, fd, path)?;
+        let (real_ino, real_dev) = (st.st_ino as u64, st.st_dev as u64);
 
         // Apply stat override from xattr (must be before UID/GID mapping)
         let layer = self.layer(node.layer_idx)?;
@@ -933,18 +934,18 @@ impl OverlayInner {
         // reported as a file of its own (st_nlink 1, an st_ino derived from
         // its path), so files that share one inode across or within the
         // lower layers (a deduplicating store) look like a fresh checkout's:
-        // cp -a, tar and rsync -H see no hard links between them. Upper
-        // files are reported as they are.
-        // Also for an upper file with one link (a copy-up of a lower file
-        // keeps the path's inode number, and never the store inode it was
-        // copied from); an upper file with more links is the worktree's own
-        // hard link and keeps its real identity.
-        if config.private_lower_links
-            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-            && (node.layer_idx != 0 || st.st_nlink == 1)
-        {
-            st.st_nlink = 1;
-            st.st_ino = private_lower_ino(path) as _;
+        // cp -a, tar and rsync -H see no hard links between them. An upper
+        // regular file reports its own upper inode (from this stat, never the
+        // node's remembered lower inode, which after a copy-up is the store's
+        // shared one): stable across remounts and link-count changes; it
+        // changes once, at the copy-up.
+        if config.private_lower_links && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+            if node.layer_idx != 0 {
+                st.st_nlink = 1;
+                st.st_ino = private_lower_ino(path) as _;
+            } else {
+                st.st_ino = crate::node::compute_fuse_ino(real_ino, real_dev, self.ino_passthrough) as _;
+            }
         }
 
         Ok(st)
