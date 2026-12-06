@@ -39,6 +39,11 @@ pub struct OverlayConfig {
     /// FUSE worker threads (0: one per CPU). Each worker holds a cloned
     /// /dev/fuse descriptor, so many small mounts need a small count.
     pub threads: usize,
+    /// Entries directly below the mount root that cannot be removed,
+    /// renamed, replaced, truncated, written, chmod/chown'ed or have their
+    /// xattrs changed through the mount (EPERM): `protect=.git` keeps a git
+    /// worktree's link to its repository. Names separated by ':'.
+    pub protect: Vec<Vec<u8>>,
 
     // Boolean flags
     pub debug: bool,
@@ -81,6 +86,7 @@ impl Default for OverlayConfig {
             squash_to_uid: None,
             squash_to_gid: None,
             threads: 0,
+            protect: Vec::new(),
             debug: false,
             foreground: false,
             squash_to_root: false,
@@ -323,6 +329,16 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
                 config.xattr_permissions = value
                     .parse::<i32>()
                     .map_err(|_| format!("invalid xattr_permissions value: {}", value))?;
+            }
+            "protect" => {
+                config.protect = value
+                    .split(':')
+                    .filter(|n| !n.is_empty())
+                    .map(|n| n.as_bytes().to_vec())
+                    .collect();
+                if config.protect.iter().any(|n| n.contains(&b'/') || n == b"." || n == b"..") {
+                    return Err(format!("invalid protect value: {} (names below the root, ':'-separated)", value));
+                }
             }
             "threads" => {
                 config.threads = value

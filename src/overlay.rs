@@ -284,6 +284,27 @@ impl OverlayFs {
     }
 
     /// Common implementation for unlink and rmdir.
+    /// A protected entry: NAME directly below the mount root (FUSE inode 1).
+    fn protected_entry(&self, parent: u64, name: &[u8]) -> bool {
+        parent == 1 && self.config.protect.iter().any(|p| p.as_slice() == name)
+    }
+
+    /// Whether inode INO is a protected entry (a direct child of the root
+    /// whose name is protected).
+    fn protected_inode(&self, ino: u64) -> bool {
+        if self.config.protect.is_empty() {
+            return false;
+        }
+        let inner = self.inner.read();
+        let Some(node_id) = inner.lookup_node_id(ino) else {
+            return false;
+        };
+        let Some(node) = inner.nodes.get(&node_id) else {
+            return false;
+        };
+        node.parent == Some(inner.root_id) && self.config.protect.iter().any(|p| p.as_slice() == node.name.as_slice())
+    }
+
     fn do_rm(&self, parent: u64, name: &[u8], is_dir: bool, reply: ReplyEmpty) {
         let mut inner = self.inner.write();
 
@@ -1800,6 +1821,10 @@ impl Filesystem for OverlayFs {
         _flags: Option<fuser::BsdFileFlags>,
         reply: ReplyAttr,
     ) {
+        if (mode.is_some() || uid.is_some() || gid.is_some() || size.is_some()) && self.protected_inode(u64::from(ino)) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let ino = u64::from(ino);
         debug!("setattr(ino={})", ino);
         let mut inner = self.inner.write();
@@ -2281,6 +2306,10 @@ impl Filesystem for OverlayFs {
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        if self.protected_entry(u64::from(parent), name.as_bytes()) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let parent = u64::from(parent);
         let name_bytes = name.as_bytes();
         debug!(
@@ -2292,6 +2321,10 @@ impl Filesystem for OverlayFs {
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        if self.protected_entry(u64::from(parent), name.as_bytes()) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let parent = u64::from(parent);
         let name_bytes = name.as_bytes();
         debug!(
@@ -2397,6 +2430,12 @@ impl Filesystem for OverlayFs {
         flags: fuser::RenameFlags,
         reply: ReplyEmpty,
     ) {
+        if self.protected_entry(u64::from(parent), name.as_bytes())
+            || self.protected_entry(u64::from(newparent), newname.as_bytes())
+        {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let parent = u64::from(parent);
         let newparent = u64::from(newparent);
         let flags: u32 = flags.bits();
@@ -2774,6 +2813,12 @@ impl Filesystem for OverlayFs {
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        if (flags.0 & (libc::O_WRONLY | libc::O_RDWR | libc::O_TRUNC | libc::O_APPEND)) != 0
+            && self.protected_inode(u64::from(ino))
+        {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let ino = u64::from(ino);
         let flags_raw: i32 = flags.0;
         debug!("open(ino={}, flags={:#x})", ino, flags_raw);
@@ -3042,6 +3087,10 @@ impl Filesystem for OverlayFs {
         _position: u32,
         reply: ReplyEmpty,
     ) {
+        if self.protected_inode(u64::from(ino)) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let ino = u64::from(ino);
         let name_str = match name.to_str() {
             Some(n) => n,
@@ -3203,6 +3252,10 @@ impl Filesystem for OverlayFs {
     }
 
     fn removexattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        if self.protected_inode(u64::from(ino)) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let ino = u64::from(ino);
         let name_str = match name.to_str() {
             Some(n) => n,
