@@ -288,6 +288,13 @@ impl OverlayFs {
     /// behind NODE_ID before it is removed or replaced through the mount, as
     /// DIR/<ns>-<seq>/<path>. Lower-layer files need none (they are the
     /// committed content); directories hold nothing once empty.
+    fn upper_file(&self, inner: &OverlayInner, node_id: NodeId) -> bool {
+        self.config.trash.is_some()
+            && inner.upper_layer().is_some()
+            && inner.nodes.get(&node_id).is_some_and(|n| n.layer_idx == 0 && !n.is_dir())
+    }
+
+    /// Callers decide with upper_file before any copy-up.
     fn trash_upper(&self, inner: &OverlayInner, node_id: NodeId) {
         let Some(trash) = self.config.trash.as_deref() else {
             return;
@@ -295,10 +302,7 @@ impl OverlayFs {
         let Some(upperdir) = self.config.upperdir.as_deref() else {
             return;
         };
-        let Some(node) = inner.nodes.get(&node_id) else {
-            return;
-        };
-        if node.layer_idx != 0 || inner.upper_layer().is_none() || node.is_dir() {
+        if inner.nodes.get(&node_id).is_none() {
             return;
         }
         let rel = String::from_utf8_lossy(&inner.node_path(node_id)).trim_start_matches('/').to_string();
@@ -373,6 +377,10 @@ impl OverlayFs {
             }
         }
 
+        // Decided before the copy-up below: only a file the upper layer
+        // already held is the caller's own (an unchanged lower file is
+        // committed content, restored by git, not trash).
+        let keep = self.upper_file(&inner, node_id);
         if let Err(e) = inner.get_node_up(node_id) {
             reply.error(Errno::from_i32(e.0));
             return;
@@ -390,7 +398,9 @@ impl OverlayFs {
             return;
         }
 
-        self.trash_upper(&inner, node_id);
+        if keep {
+            self.trash_upper(&inner, node_id);
+        }
         if let Err(e) = inner.hide_node(node_id, true) {
             reply.error(Errno::from_i32(e.0));
             return;
@@ -2477,7 +2487,7 @@ impl Filesystem for OverlayFs {
         if self.config.trash.is_some() {
             let mut inner = self.inner.write();
             if let Some(target) = inner.do_lookup_file(u64::from(newparent), Some(newname.as_bytes()), &self.config) {
-                if !inner.is_whiteout_or_missing(&target) {
+                if !inner.is_whiteout_or_missing(&target) && self.upper_file(&inner, target) {
                     self.trash_upper(&inner, target);
                 }
             }
