@@ -362,11 +362,9 @@ impl OverlayFs {
                 std::fs::create_dir_all(dir)?;
             }
             if copy {
-                std::fs::copy(&src, dst)?;
-                // The kept version is not to be changed by anyone.
-                let mut perm = std::fs::metadata(dst)?.permissions();
-                perm.set_readonly(true);
-                std::fs::set_permissions(dst, perm)
+                // Its own inode, with the file's mode (restored as it was):
+                // no name reachable through the mount refers to it.
+                std::fs::copy(&src, dst).map(|_| ())
             } else {
                 std::fs::hard_link(&src, dst)
             }
