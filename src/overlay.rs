@@ -329,20 +329,40 @@ impl OverlayFs {
         parent == 1 && self.config.protect.iter().any(|p| p.as_slice() == name)
     }
 
-    /// Whether inode INO is a protected entry (a direct child of the root
-    /// whose name is protected).
+    /// Whether inode INO is a protected entry, by identity (the overlay
+    /// inode of a protected name directly below the root), so a hard link
+    /// to it cannot be used to change it.
     fn protected_inode(&self, ino: u64) -> bool {
         if self.config.protect.is_empty() {
             return false;
         }
-        let inner = self.inner.read();
+        let mut inner = self.inner.write();
         let Some(node_id) = inner.lookup_node_id(ino) else {
             return false;
         };
-        let Some(node) = inner.nodes.get(&node_id) else {
+        let Some(target) = inner.nodes.get(&node_id).map(|n| (n.tmp_ino, n.tmp_dev, n.layer_idx)) else {
             return false;
         };
-        node.parent == Some(inner.root_id) && self.config.protect.iter().any(|p| p.as_slice() == node.name.as_slice())
+        // By the file underneath (inode and device on its layer), so a hard
+        // link to a protected entry, made through the mount or beside it in
+        // the upper layer, is the protected entry too.
+        for name in &self.config.protect {
+            if let Some(pid) = inner.do_lookup_file(1, Some(name), &self.config) {
+                if let Some(p) = inner.nodes.get(&pid) {
+                    if !p.hidden && (p.tmp_ino, p.tmp_dev, p.layer_idx) == target {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// With protect set: a name in the overlay's own whiteout namespace
+    /// (`.wh.*`) cannot be created or renamed to anywhere through the mount;
+    /// such a file would hide entries of the layers below after a remount.
+    fn whiteout_name(&self, name: &[u8]) -> bool {
+        !self.config.protect.is_empty() && name.starts_with(b".wh.")
     }
 
     fn do_rm(&self, parent: u64, name: &[u8], is_dir: bool, reply: ReplyEmpty) {
@@ -1868,6 +1888,12 @@ impl Filesystem for OverlayFs {
         _flags: Option<fuser::BsdFileFlags>,
         reply: ReplyAttr,
     ) {
+        // The mount root's own mode and owner: a chmod 0 of the root made
+        // the whole upper unreadable (the protected entries with it).
+        if !self.config.protect.is_empty() && u64::from(ino) == 1 && (mode.is_some() || uid.is_some() || gid.is_some()) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         if (mode.is_some() || uid.is_some() || gid.is_some() || size.is_some()) && self.protected_inode(u64::from(ino)) {
             reply.error(Errno::EPERM);
             return;
@@ -2154,6 +2180,10 @@ impl Filesystem for OverlayFs {
         rdev: u32,
         reply: ReplyEntry,
     ) {
+        if self.whiteout_name(name.as_bytes()) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let parent = u64::from(parent);
         let name_bytes = name.as_bytes();
         debug!(
@@ -2243,6 +2273,10 @@ impl Filesystem for OverlayFs {
         _umask: u32,
         reply: ReplyEntry,
     ) {
+        if self.whiteout_name(name.as_bytes()) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let parent = u64::from(parent);
         let name_bytes = name.as_bytes();
         debug!(
@@ -2390,6 +2424,10 @@ impl Filesystem for OverlayFs {
         link: &std::path::Path,
         reply: ReplyEntry,
     ) {
+        if self.whiteout_name(name.as_bytes()) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let parent = u64::from(parent);
         let name_bytes = name.as_bytes();
         let link_bytes = std::os::unix::ffi::OsStrExt::as_bytes(link.as_os_str());
@@ -2477,6 +2515,10 @@ impl Filesystem for OverlayFs {
         flags: fuser::RenameFlags,
         reply: ReplyEmpty,
     ) {
+        if self.whiteout_name(newname.as_bytes()) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         if self.protected_entry(u64::from(parent), name.as_bytes())
             || self.protected_entry(u64::from(newparent), newname.as_bytes())
         {
@@ -2769,6 +2811,10 @@ impl Filesystem for OverlayFs {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
+        if self.whiteout_name(newname.as_bytes()) || self.protected_inode(u64::from(ino)) || self.protected_entry(u64::from(newparent), newname.as_bytes()) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let ino = u64::from(ino);
         let newparent = u64::from(newparent);
         let newname_bytes = newname.as_bytes();
@@ -3375,6 +3421,10 @@ impl Filesystem for OverlayFs {
         flags: i32,
         reply: ReplyCreate,
     ) {
+        if self.whiteout_name(name.as_bytes()) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let parent = u64::from(parent);
         let name_bytes = name.as_bytes();
         debug!(

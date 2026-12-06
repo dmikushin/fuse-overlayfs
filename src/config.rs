@@ -386,7 +386,9 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
                 if FUSE_PASSTHROUGH_OPTS.contains(&key) {
                     config.fuse_options.push(opt.to_string());
                 } else {
-                    warn!("unknown argument ignored: {}", opt);
+                    // An option this binary does not know (protect= on an
+                    // older build) must not be ignored: the caller relies on it.
+                    return Err(format!("unknown option: {}", opt));
                 }
             }
         }
@@ -409,7 +411,7 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
             if FUSE_PASSTHROUGH_OPTS.contains(&opt) {
                 config.fuse_options.push(opt.to_string());
             } else {
-                warn!("unknown argument ignored: {}", opt);
+                return Err(format!("unknown option: {}", opt));
             }
         }
     }
