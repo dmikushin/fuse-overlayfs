@@ -935,7 +935,7 @@ impl OverlayInner {
         // lower layers (a deduplicating store) look like a fresh checkout's:
         // cp -a, tar and rsync -H see no hard links between them. Upper
         // files are reported as they are.
-        if config.private_lower_links && node.layer_idx != 0 && !node.is_dir() {
+        if config.private_lower_links && node.layer_idx != 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
             st.st_nlink = 1;
             st.st_ino = private_lower_ino(path, config.ino_t_32) as _;
         }
