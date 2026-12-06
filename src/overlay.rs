@@ -284,6 +284,42 @@ impl OverlayFs {
     }
 
     /// Common implementation for unlink and rmdir.
+    /// With `trash=DIR`: keep a copy (a hard link) of the upper-layer file
+    /// behind NODE_ID before it is removed or replaced through the mount, as
+    /// DIR/<ns>-<seq>/<path>. Lower-layer files need none (they are the
+    /// committed content); directories hold nothing once empty.
+    fn trash_upper(&self, inner: &OverlayInner, node_id: NodeId) {
+        let Some(trash) = self.config.trash.as_deref() else {
+            return;
+        };
+        let Some(upperdir) = self.config.upperdir.as_deref() else {
+            return;
+        };
+        let Some(node) = inner.nodes.get(&node_id) else {
+            return;
+        };
+        if node.layer_idx != 0 || inner.upper_layer().is_none() || node.is_dir() {
+            return;
+        }
+        let rel = String::from_utf8_lossy(&inner.node_path(node_id)).trim_start_matches('/').to_string();
+        if rel.is_empty() || rel == "." {
+            return;
+        }
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dst = std::path::Path::new(trash).join(format!("{}-{}", ns, seq)).join(&rel);
+        if let Some(dir) = dst.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::hard_link(std::path::Path::new(upperdir).join(&rel), &dst) {
+            debug!("trash: keeping {} failed: {}", rel, e);
+        }
+    }
+
     /// A protected entry: NAME directly below the mount root (FUSE inode 1).
     fn protected_entry(&self, parent: u64, name: &[u8]) -> bool {
         parent == 1 && self.config.protect.iter().any(|p| p.as_slice() == name)
@@ -354,6 +390,7 @@ impl OverlayFs {
             return;
         }
 
+        self.trash_upper(&inner, node_id);
         if let Err(e) = inner.hide_node(node_id, true) {
             reply.error(Errno::from_i32(e.0));
             return;
@@ -2435,6 +2472,15 @@ impl Filesystem for OverlayFs {
         {
             reply.error(Errno::EPERM);
             return;
+        }
+        // A file the rename replaces leaves the upper layer: keep it.
+        if self.config.trash.is_some() {
+            let mut inner = self.inner.write();
+            if let Some(target) = inner.do_lookup_file(u64::from(newparent), Some(newname.as_bytes()), &self.config) {
+                if !inner.is_whiteout_or_missing(&target) {
+                    self.trash_upper(&inner, target);
+                }
+            }
         }
         let parent = u64::from(parent);
         let newparent = u64::from(newparent);

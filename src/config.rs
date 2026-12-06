@@ -44,6 +44,11 @@ pub struct OverlayConfig {
     /// xattrs changed through the mount (EPERM): `protect=.git` keeps a git
     /// worktree's link to its repository. Names separated by ':'.
     pub protect: Vec<Vec<u8>>,
+    /// A directory on the upper layer's filesystem: a file removed from the
+    /// upper layer through the mount (unlink, or replaced by a rename) is
+    /// hard-linked there first, as <trash>/<ns>-<seq>/<path>, so a removal
+    /// through the mount can be undone. Expiry is the caller's business.
+    pub trash: Option<String>,
 
     // Boolean flags
     pub debug: bool,
@@ -87,6 +92,7 @@ impl Default for OverlayConfig {
             squash_to_gid: None,
             threads: 0,
             protect: Vec::new(),
+            trash: None,
             debug: false,
             foreground: false,
             squash_to_root: false,
@@ -329,6 +335,12 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
                 config.xattr_permissions = value
                     .parse::<i32>()
                     .map_err(|_| format!("invalid xattr_permissions value: {}", value))?;
+            }
+            "trash" => {
+                if !value.starts_with('/') {
+                    return Err(format!("invalid trash value: {} (an absolute directory)", value));
+                }
+                config.trash = Some(value.to_string());
             }
             "protect" => {
                 config.protect = value
