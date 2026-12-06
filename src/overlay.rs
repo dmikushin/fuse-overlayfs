@@ -314,7 +314,9 @@ impl OverlayFs {
     /// Keep the upper-layer file behind NODE_ID in the trash, as
     /// <trash>/<ns>-<seq>/<path>: a hard link (removal, replacement) or a
     /// copy (COPY: before a truncation shrinks it in place). With trash_max,
-    /// the oldest entries are evicted first to make room. A link that cannot
+    /// the largest entries (the new one included; ties: the oldest) are
+    /// evicted first, so an entry of S bytes stays while the entries no
+    /// larger than S fit in trash_max. A link that cannot
     /// be made is retried after evicting everything; when it still fails the
     /// caller refuses the operation with its errno (never dropped silently).
     fn keep_in_trash(&self, inner: &OverlayInner, node_id: NodeId, copy: bool) -> Result<(), i32> {
@@ -338,7 +340,17 @@ impl OverlayFs {
         let mut entries = self.trash_entries.lock();
         let entries = entries.get_or_insert_with(|| trash_scan(trash));
         if self.config.trash_max > 0 {
-            self.trash_evict(trash, entries, self.config.trash_max.saturating_sub(size));
+            // The new entry is a candidate like the kept ones: when it is the
+            // largest (ties: the kept ones are older, so they go first) it is
+            // the one evicted, and the smaller kept entries stay. Without
+            // this, one file larger than trash_max emptied the whole trash.
+            while entries.values().sum::<u64>() + size > self.config.trash_max {
+                if size > entries.values().copied().max().unwrap_or(0) {
+                    trash_log_eviction(trash, &stamp, size);
+                    return Ok(());
+                }
+                self.trash_evict_one(trash, entries);
+            }
         }
         let keep = |dst: &std::path::Path| -> std::io::Result<()> {
             if let Some(dir) = dst.parent() {
@@ -371,25 +383,24 @@ impl OverlayFs {
     /// Evict trash entries, largest first, until at most LIMIT bytes remain,
     /// logging each eviction to <trash>.log.
     fn trash_evict(&self, trash: &str, entries: &mut std::collections::BTreeMap<String, u64>, limit: u64) {
-        use std::io::Write;
-        while entries.values().sum::<u64>() > limit {
-            // The largest entry first (ties: the oldest): a bulk deletion of
-            // big outputs does not evict the small hand-written files
-            // removed with them.
-            let Some(stamp) = entries
-                .iter()
-                .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            let bytes = entries.remove(&stamp).unwrap_or(0);
-            let _ = std::fs::remove_dir_all(std::path::Path::new(trash).join(&stamp));
-            if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{}.log", trash)) {
-                let _ = writeln!(log, "{{\"evicted\": \"{}\", \"bytes\": {}}}", stamp, bytes);
-            }
-            warn!("trash: evicted {} ({} bytes) to stay within trash_max", stamp, bytes);
+        while entries.values().sum::<u64>() > limit && !entries.is_empty() {
+            self.trash_evict_one(trash, entries);
         }
+    }
+
+    /// Evict the largest entry (ties: the oldest): a bulk deletion of big
+    /// outputs does not evict the small hand-written files removed with them.
+    fn trash_evict_one(&self, trash: &str, entries: &mut std::collections::BTreeMap<String, u64>) {
+        let Some(stamp) = entries
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+            .map(|(k, _)| k.clone())
+        else {
+            return;
+        };
+        let bytes = entries.remove(&stamp).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(std::path::Path::new(trash).join(&stamp));
+        trash_log_eviction(trash, &stamp, bytes);
     }
 
     /// A protected entry: NAME directly below the mount root (FUSE inode 1).
@@ -4416,6 +4427,15 @@ mod tests {
         assert!(parse_device("").is_none());
         assert!(parse_device("abc").is_none());
     }
+}
+
+/// Record an eviction (an entry removed, or a new one not kept) in <trash>.log.
+fn trash_log_eviction(trash: &str, stamp: &str, bytes: u64) {
+    use std::io::Write;
+    if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{}.log", trash)) {
+        let _ = writeln!(log, "{{\"evicted\": \"{}\", \"bytes\": {}}}", stamp, bytes);
+    }
+    warn!("trash: evicted {} ({} bytes) to stay within trash_max", stamp, bytes);
 }
 
 /// The trash's entries (<ns>-<seq> directories) and their bytes.
