@@ -944,7 +944,7 @@ impl OverlayInner {
                 st.st_nlink = 1;
                 st.st_ino = private_lower_ino(path) as _;
             } else {
-                st.st_ino = crate::node::compute_fuse_ino(real_ino, real_dev, self.ino_passthrough) as _;
+                st.st_ino = private_upper_ino(real_ino, real_dev, self.ino_passthrough) as _;
             }
         }
 
@@ -4465,6 +4465,38 @@ fn private_lower_ino(path: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     (h & 0x3fff_ffff_ffff_ffff) | 0x4000_0000_0000_0000
+}
+
+/// The st_ino private_lower_links reports for an upper regular file: its
+/// own inode, mapped below 2^62 (bits 62 and 63 clear), so it can never
+/// equal a lower file's path inode (private_lower_ino: bit 62 set, bit 63
+/// clear). A raw inode at or above 2^62, or a hashed one (layers on several
+/// devices), is folded into the range.
+fn private_upper_ino(ino: u64, dev: u64, same_device: bool) -> u64 {
+    let v = crate::node::compute_fuse_ino(ino, dev, same_device);
+    if v < (1 << 62) {
+        v
+    } else {
+        ((v ^ (v >> 62)) & ((1 << 62) - 1)).max(2)
+    }
+}
+
+#[cfg(test)]
+mod private_ino_tests {
+    use super::{private_lower_ino, private_upper_ino};
+
+    #[test]
+    fn ranges_are_disjoint() {
+        for p in [&b"a"[..], b"/a/b", b"examples/deep/x/e0.txt", b""] {
+            let l = private_lower_ino(p);
+            assert_eq!(l >> 62, 1, "lower {:x}", l);
+        }
+        for (ino, dev, same) in [(0u64, 0u64, true), (12, 3, true), (u64::MAX, 7, true), (1 << 62, 1, true),
+                                 (u64::MAX, 7, false), (12345, 0xfd00, false)] {
+            let u = private_upper_ino(ino, dev, same);
+            assert!(u < (1 << 62) && u >= 2, "upper {:x} from {:x}", u, ino);
+        }
+    }
 }
 
 /// Record an eviction (an entry removed, or a new one not kept) in <trash>.log.
