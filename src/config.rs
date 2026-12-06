@@ -59,6 +59,10 @@ pub struct OverlayConfig {
     pub squash_to_root: bool,
     pub ino_t_32: bool,
     pub static_nlink: bool,
+    /// Report every regular file served from a lower layer as a file of its
+    /// own: st_nlink 1 and an st_ino derived from its path (see
+    /// private_lower_ino), so inode-sharing lower layers are invisible.
+    pub private_lower_links: bool,
     pub volatile_mode: bool,
     pub noacl: bool,
 
@@ -102,6 +106,7 @@ impl Default for OverlayConfig {
             squash_to_root: false,
             ino_t_32: false,
             static_nlink: false,
+            private_lower_links: false,
             volatile_mode: false,
             noacl: false,
             fuse_options: Vec::new(),
@@ -412,6 +417,7 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
         "squash_to_root" => config.squash_to_root = true,
         "ino32_t" => config.ino_t_32 = true,
         "static_nlink" => config.static_nlink = true,
+        "private_lower_links" => config.private_lower_links = true,
         "volatile" => config.volatile_mode = true,
         "noacl" => config.noacl = true,
         _ => {
@@ -493,6 +499,7 @@ fn print_help(program: &str) {
     println!("    -o threads=N               FUSE worker threads (default: one per CPU)");
     println!("    -o xattr_permissions=MODE  xattr permission mode (0, 1, 2)");
     println!("    -o static_nlink            use static nlink=1");
+    println!("    -o private_lower_links     lower regular files: nlink 1, st_ino from the path");
     println!("    -o noacl                   disable ACL support");
     println!(
         "    -o auto_unmount            unmount when the process exits (requires allow_other or allow_root)"
