@@ -364,7 +364,7 @@ impl OverlayFs {
                 );
                 return Err(libc::ENOSPC);
             }
-            while trash_bytes(entries) + size > max {
+            while trash_bytes(entries) + size > max && entries.values().any(|e| e.evictable()) {
                 self.trash_evict_one(trash, entries);
             }
         }
