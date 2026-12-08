@@ -259,6 +259,16 @@ pub fn fallocate(fd: RawFd, mode: i32, offset: i64, len: i64) -> FsResult<()> {
     }
 }
 
+/// flock(2) on FD with OP (LOCK_EX, LOCK_SH, LOCK_UN, optionally | LOCK_NB).
+pub fn flock(fd: RawFd, op: i32) -> FsResult<()> {
+    let ret = unsafe { libc::flock(fd, op) };
+    if ret < 0 {
+        Err(FsError::last())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn truncate(path: &CStr, length: i64) -> FsResult<()> {
     let ret = unsafe { libc::truncate(path.as_ptr(), length as _) };
     if ret < 0 {

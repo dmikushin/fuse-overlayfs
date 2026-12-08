@@ -49,9 +49,12 @@ pub struct OverlayConfig {
     /// hard-linked there first, as <trash>/<ns>-<seq>/<path>, so a removal
     /// through the mount can be undone. Expiry is the caller's business.
     pub trash: Option<String>,
-    /// Bytes the trash may hold (0: unbounded): git-ignored, then untracked
-    /// entries are evicted (largest first), each eviction a JSON line in
-    /// <trash>.log; a removal that cannot fit fails with ENOSPC.
+    /// Bytes the trash may hold (0: unbounded). The daemon itself makes room
+    /// for every entry that fits: git-ignored, then untracked entries are
+    /// evicted (largest first), then tracked and unclassified ones (oldest
+    /// first); each eviction is a JSON line in <trash>.log. A file larger
+    /// than trash_max is not kept (logged, naming the bound, in the daemon
+    /// log and <trash>.log); its removal proceeds.
     pub trash_max: u64,
     /// Bytes the upper layer may allocate (0: unbounded); growth beyond it
     /// fails with ENOSPC, see quota.rs.
@@ -63,7 +66,8 @@ pub struct OverlayConfig {
     /// this mount; taken already, the mount fails. PATH.busy: flock(LOCK_EX)
     /// held while the daemon has an open file or directory handle (an mmap
     /// keeps one until munmap); a non-blocking flock(LOCK_EX) on it tells
-    /// whether anything uses the mount.
+    /// whether anything uses the mount. The daemon only tries this lock: an
+    /// open while another process holds it fails with EBUSY at once.
     pub lockfile: Option<String>,
 
     // Boolean flags

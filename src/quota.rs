@@ -2,31 +2,39 @@
 //!
 //! The measure is, over the distinct inodes below the upper directory and
 //! the trash directory (hard links counted once, so a trash entry linked to
-//! an upper file costs nothing extra): `st_blocks * 512` (data, including
-//! symlink target pages; holes are free) + INODE_COST (the inode and its
-//! directory entry, a fixed cost) + the bytes of its xattr names and values.
+//! an upper file costs nothing extra): the data charge (see [`allocated`]:
+//! for a regular file its size rounded up to pages, or its allocation when
+//! that is larger; holes inside the size are charged as data) + INODE_COST
+//! (the inode and its directory entry, a fixed cost) + the bytes of its
+//! xattr names and values.
 //!
-//! Every operation of this mount that adds to it first reserves its
-//! estimated growth: write, fallocate, copy_file_range, copy-up of a lower
-//! file, create, mknod, mkdir, symlink, setxattr.  The reservation is a
-//! check-and-add under one lock, so concurrent callers cannot all pass the
-//! same check: the bound is exceeded only by the difference between an
-//! estimate and the actual growth (an estimate is never below the data size
-//! of the call).  When the reservation would exceed N, the mount first
-//! re-measures (if anything was released since the last measurement, or the
-//! last one is older than RESCAN) and, when it still does not fit, fails the
-//! call with ENOSPC, logging the charge, the growth and the cap.  Nothing is
-//! evicted automatically: trash entries count until the client expires or
-//! removes them.  After the call the reservation is
-//! replaced by the measured growth.
+//! Holes are charged because the writeback of a shared mmap cannot be
+//! refused: a store into a hole of a mapped file reaches this daemon only
+//! when the kernel writes the page back, after the writer was told it
+//! succeeded, and a refusal there loses the data with no error. Charging
+//! the size means the growth is refused where a caller can see it: at
+//! ftruncate (setattr), write, fallocate, copy_file_range or copy-up. For
+//! the same reason the writeback cache is off while the bound is active (a
+//! buffered write() must reach write() to be refused), see overlay.rs init.
 //!
-//! Releases (unlink, rename over, truncate, hole punch, removexattr, writers
-//! bypassing the mount) only mark the counter stale; the next refusal
-//! re-measures, so deleting files makes writes work again.  A deletion is
-//! never refused for the cap: trash copies are charged after the fact;
-//! whiteouts and the directories a copy-up creates are not metered as they
-//! happen, the next measurement counts them.
-//! An upper already above N at mount is accepted as is: nothing is deleted
+//! Every operation of this mount that adds to the measure first reserves its
+//! estimated growth: the reservation is a check-and-add under one lock, so
+//! concurrent callers cannot all pass the same check. After the call the
+//! reservation is replaced by the measured growth. Releases (unlink, rename
+//! over, truncation, hole punch, trash eviction) subtract their measured
+//! charge at once, so deleting files makes writes work again immediately.
+//!
+//! The counter lives in memory: no refusal ever walks a directory. A
+//! background thread measures the trees: once at start (the mount does not
+//! wait for it), and again after a refusal or a release that could not be
+//! measured exactly, at most once per RECONCILE, to correct what the counter
+//! cannot see (writers bypassing the mount, whiteouts, copied-up
+//! directories). Growth admitted while a measurement runs is added to its
+//! result (a file counted twice is corrected by the next measurement; one
+//! missed never is). Until the first measurement completes, growth is
+//! admitted while the growth since start fits in N.
+//!
+//! An upper already above N at mount is accepted as is: nothing is deleted,
 //! every growth fails until it shrinks.
 
 use std::os::unix::ffi::OsStrExt;
@@ -34,26 +42,35 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-const RESCAN: Duration = Duration::from_secs(1);
+/// Minimum interval between two background measurements.
+const RECONCILE: Duration = Duration::from_secs(1);
 
 /// Fixed cost of one inode with its directory entry: tmpfs keeps a
 /// shmem_inode_info (~0.8 KiB) and a dentry (~0.2 KiB) per name.
 pub const INODE_COST: u64 = 1024;
+
+const PAGE: u64 = 4096;
 
 struct State {
     /// Measured (or settled) bytes.
     used: u64,
     /// Bytes reserved by calls in progress.
     inflight: u64,
-    stale: bool,
-    scanned_at: Instant,
+    /// The first measurement completed.
+    measured: bool,
+    /// A measurement is running: growth settled meanwhile, added to its
+    /// result.
+    scanning: bool,
+    grown_during_scan: u64,
+    /// A measurement was asked for (refusal, or a release not measured).
+    wanted: bool,
 }
 
 pub struct UpperQuota {
     cap: u64,
     roots: Vec<String>,
     state: parking_lot::Mutex<State>,
-    scan: parking_lot::Mutex<()>,
+    wake: parking_lot::Condvar,
 }
 
 static QUOTA: OnceLock<UpperQuota> = OnceLock::new();
@@ -63,7 +80,8 @@ static QUOTA: OnceLock<UpperQuota> = OnceLock::new();
 pub struct Ticket(u64);
 
 /// Arm the bound for this process (one mount per process).  `cap == 0` or no
-/// upper directory leaves every operation unmetered.
+/// upper directory leaves every operation unmetered. The first measurement
+/// runs on a background thread.
 pub fn init(cap: u64, upperdir: Option<&str>, trash: Option<&str>) {
     let (Some(upperdir), true) = (upperdir, cap > 0) else {
         return;
@@ -76,65 +94,148 @@ pub fn init(cap: u64, upperdir: Option<&str>, trash: Option<&str>) {
         state: parking_lot::Mutex::new(State {
             used: 0,
             inflight: 0,
-            stale: false,
-            scanned_at: Instant::now(),
+            measured: false,
+            scanning: false,
+            grown_during_scan: 0,
+            wanted: true,
         }),
-        scan: parking_lot::Mutex::new(()),
+        wake: parking_lot::Condvar::new(),
     };
-    q.rescan();
-    let used = q.state.lock().used;
-    if used > cap {
-        log::warn!(
-            "max_upper_bytes: {:?} charge {} bytes, above the cap {}; growth fails with ENOSPC until it shrinks",
-            q.roots,
-            used,
-            cap
+    if QUOTA.set(q).is_err() {
+        return;
+    }
+    if let Err(e) = std::thread::Builder::new()
+        .name("upper-quota".into())
+        .spawn(reconciler)
+    {
+        log::error!(
+            "max_upper_bytes: starting the measuring thread failed ({}); the counter is never corrected",
+            e
         );
     }
-    let _ = QUOTA.set(q);
+}
+
+/// The background measurer: waits for a request, then measures (at most
+/// once per RECONCILE).
+fn reconciler() {
+    let Some(q) = QUOTA.get() else { return };
+    let mut last: Option<Instant> = None;
+    loop {
+        {
+            let mut s = q.state.lock();
+            while !s.wanted {
+                q.wake.wait(&mut s);
+            }
+        }
+        if let Some(at) = last {
+            let since = at.elapsed();
+            if since < RECONCILE {
+                std::thread::sleep(RECONCILE - since);
+            }
+        }
+        {
+            let mut s = q.state.lock();
+            s.wanted = false;
+            s.scanning = true;
+            s.grown_during_scan = 0;
+        }
+        let started = Instant::now();
+        let total = measure(&q.roots);
+        let mut s = q.state.lock();
+        let first = !s.measured;
+        s.used = total.saturating_add(s.grown_during_scan);
+        log::info!(
+            "max_upper_bytes: measured {} bytes over {:?} in {} ms ({} bytes grown meanwhile)",
+            total,
+            q.roots,
+            started.elapsed().as_millis(),
+            s.grown_during_scan
+        );
+        // Growth during the walk may be counted twice (seen by the walk and
+        // settled): measure again to correct it.
+        if s.grown_during_scan > 0 {
+            s.wanted = true;
+        }
+        s.scanning = false;
+        s.measured = true;
+        last = Some(Instant::now());
+        if first && s.used > q.cap {
+            log::warn!(
+                "max_upper_bytes: {:?} charge {} bytes, above the cap {}; growth fails with ENOSPC until it shrinks",
+                q.roots,
+                s.used,
+                q.cap
+            );
+        }
+    }
+}
+
+fn request_measure(q: &UpperQuota, s: &mut State) {
+    if !s.wanted {
+        s.wanted = true;
+        q.wake.notify_one();
+    }
 }
 
 pub fn active() -> bool {
     QUOTA.get().is_some()
 }
 
-/// Allocated data bytes of `st`.
+/// The data charge of `st`: for a regular file its size rounded up to whole
+/// pages, or its allocation when that is larger (fallocate beyond the
+/// size); for anything else its allocation.
 pub fn allocated(st: &libc::stat) -> u64 {
-    (st.st_blocks as u64).saturating_mul(512)
+    data_charge(st.st_mode, st.st_size as u64, st.st_blocks as u64)
 }
 
-/// Reserve `growth` bytes, or fail with ENOSPC (after re-measuring).
+fn data_charge(mode: u32, size: u64, blocks: u64) -> u64 {
+    let alloc = blocks.saturating_mul(512);
+    if mode & libc::S_IFMT == libc::S_IFREG {
+        alloc.max(size.next_multiple_of(PAGE))
+    } else {
+        alloc
+    }
+}
+
+/// The data charge of a regular file of SIZE bytes without allocation
+/// beyond it.
+pub fn size_charge(size: u64) -> u64 {
+    size.next_multiple_of(PAGE)
+}
+
+/// Data charge + INODE_COST of the inode M describes (xattrs not counted:
+/// the background measurement adds them).
+pub fn meta_charge(m: &std::fs::Metadata) -> u64 {
+    data_charge(m.mode(), m.size(), m.blocks()) + INODE_COST
+}
+
+/// Reserve `growth` bytes, or fail with ENOSPC. Never measures: a refusal
+/// asks the background thread for a measurement and returns at once.
 pub fn reserve(growth: u64) -> Result<Ticket, i32> {
     let Some(q) = QUOTA.get() else {
         return Ok(Ticket(0));
     };
-    loop {
-        let due = {
-            let mut s = q.state.lock();
-            if growth == 0 || s.used.saturating_add(s.inflight).saturating_add(growth) <= q.cap {
-                s.inflight += growth;
-                return Ok(Ticket(growth));
-            }
-            s.stale || s.scanned_at.elapsed() >= RESCAN
-        };
-        if due {
-            q.rescan();
-            let s = q.state.lock();
-            if s.used.saturating_add(s.inflight).saturating_add(growth) <= q.cap {
-                continue;
-            }
-        }
-        let s = q.state.lock();
-        log::warn!(
-            "max_upper_bytes: refused {} bytes (ENOSPC): {:?} charge {} bytes, {} more reserved by calls in progress, cap {}; nothing is evicted, the trash counts until it is expired or emptied",
-            growth,
-            q.roots,
-            s.used,
-            s.inflight,
-            q.cap
-        );
-        return Err(libc::ENOSPC);
+    let mut s = q.state.lock();
+    // Before the first measurement `used` holds only the growth since start.
+    if growth == 0 || s.used.saturating_add(s.inflight).saturating_add(growth) <= q.cap {
+        s.inflight += growth;
+        return Ok(Ticket(growth));
     }
+    request_measure(q, &mut s);
+    log::warn!(
+        "max_upper_bytes: refused {} bytes (ENOSPC): {:?} charge {} bytes{}, {} more reserved by calls in progress, cap {}; nothing is evicted, the trash counts until it is expired or emptied",
+        growth,
+        q.roots,
+        s.used,
+        if s.measured {
+            ""
+        } else {
+            " (first measurement still running: growth since start only)"
+        },
+        s.inflight,
+        q.cap
+    );
+    Err(libc::ENOSPC)
 }
 
 /// Replace the reservation T by the measured growth ACTUAL.
@@ -149,6 +250,9 @@ fn apply(reserved: u64, actual: u64) {
     let mut s = q.state.lock();
     s.inflight = s.inflight.saturating_sub(reserved);
     s.used = s.used.saturating_add(actual);
+    if s.scanning {
+        s.grown_during_scan = s.grown_during_scan.saturating_add(actual);
+    }
 }
 
 /// A ticket dropped unsettled (the call failed before growing anything)
@@ -159,53 +263,55 @@ impl Drop for Ticket {
     }
 }
 
-/// Growth that is never refused (whiteouts, trash copies, copied-up
-/// directories): counted so the next reservation sees it.
+/// Growth that is never refused (trash copies): counted so the next
+/// reservation sees it.
 pub fn charge(bytes: u64) {
+    apply(0, bytes);
+}
+
+/// BYTES measured as given back (a removal, a truncation, an eviction).
+pub fn release(bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
     if let Some(q) = QUOTA.get() {
         let mut s = q.state.lock();
-        s.used = s.used.saturating_add(bytes);
+        s.used = s.used.saturating_sub(bytes);
     }
 }
 
-/// Some space may have been released: re-measure at the next refusal.
+/// Some space may have been released but was not measured: the background
+/// thread measures again.
 pub fn freed() {
     if let Some(q) = QUOTA.get() {
-        q.state.lock().stale = true;
+        let mut s = q.state.lock();
+        request_measure(q, &mut s);
     }
 }
 
 /// The measure of one inode (see the module documentation).
 pub fn inode_charge(path: &std::path::Path, m: &std::fs::Metadata) -> u64 {
-    m.blocks().saturating_mul(512) + INODE_COST + xattr_bytes(path)
+    meta_charge(m) + xattr_bytes(path)
 }
 
 fn xattr_bytes(path: &std::path::Path) -> u64 {
-    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return 0;
-    };
+    let p = path.as_os_str().as_bytes();
     let mut buf = vec![0u8; 4096];
     let n = loop {
-        // SAFETY: buf is valid for buf.len() bytes.
-        let n = unsafe { libc::llistxattr(c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-        if n >= 0 {
-            break n as usize;
+        match crate::sys::xattr::llistxattr(p, &mut buf) {
+            Ok(n) => break n,
+            Err(e) if e.0 == libc::ERANGE && buf.len() <= (1 << 24) => buf.resize(buf.len() * 4, 0),
+            Err(_) => return 0,
         }
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE)
-            || buf.len() > (1 << 24)
-        {
-            return 0;
-        }
-        buf.resize(buf.len() * 4, 0);
     };
     let mut total = 0u64;
     for name in buf[..n].split(|b| *b == 0).filter(|n| !n.is_empty()) {
-        let Ok(cn) = std::ffi::CString::new(name) else {
+        let Ok(name) = std::str::from_utf8(name) else {
             continue;
         };
-        // SAFETY: a null buffer with size 0 asks for the value's size.
-        let v = unsafe { libc::lgetxattr(c.as_ptr(), cn.as_ptr(), std::ptr::null_mut(), 0) };
-        total += name.len() as u64 + v.max(0) as u64;
+        // An empty buffer asks for the value's size.
+        let v = crate::sys::xattr::lgetxattr(p, name, &mut []).unwrap_or(0);
+        total += name.len() as u64 + v as u64;
     }
     total
 }
@@ -233,22 +339,6 @@ pub fn measure(roots: &[String]) -> u64 {
     total
 }
 
-impl UpperQuota {
-    fn rescan(&self) {
-        let Some(_scanning) = self.scan.try_lock() else {
-            // Another caller is measuring: wait for its result.
-            drop(self.scan.lock());
-            return;
-        };
-        // Releases from here on are not in this measurement.
-        self.state.lock().stale = false;
-        let total = measure(&self.roots);
-        let mut s = self.state.lock();
-        s.used = total;
-        s.scanned_at = Instant::now();
-    }
-}
-
 /// A reservation kept as the charge when dropped: for metadata growth whose
 /// measured size is not worth a stat (an inode, an xattr); the next
 /// measurement replaces the estimate.
@@ -266,4 +356,22 @@ pub fn hold(growth: u64) -> Result<Held, i32> {
     let n = t.0;
     std::mem::forget(t);
     Ok(Held(n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn holes_are_charged_as_data() {
+        // A sparse 8 MiB regular file: charged its size, not its blocks.
+        assert_eq!(data_charge(libc::S_IFREG | 0o644, 8 << 20, 0), 8 << 20);
+        // Allocation beyond the size (fallocate KEEP_SIZE) is charged.
+        assert_eq!(data_charge(libc::S_IFREG | 0o644, 10, 16), 8192);
+        // Rounded up to a page.
+        assert_eq!(data_charge(libc::S_IFREG | 0o644, 1, 0), 4096);
+        // A directory or a symlink: its allocation.
+        assert_eq!(data_charge(libc::S_IFDIR | 0o755, 4096, 0), 0);
+        assert_eq!(data_charge(libc::S_IFLNK | 0o777, 30, 8), 4096);
+    }
 }

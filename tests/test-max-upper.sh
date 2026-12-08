@@ -83,11 +83,15 @@ echo x >> merged/l
 ok copyup_charged
 umnt
 
-# 4. sparse file: size beyond cap without allocation is fine; filling it is not
+# 4. sparse file: holes are charged as data (a shared-mmap store into a hole
+# reaches the daemon only at writeback, where a refusal would lose it with
+# no error), so the size is refused at ftruncate; inside the size nothing
+# more is charged.
 fresh; mnt "max_upper_bytes=$((2 * MiB))"
-truncate -s $((100 * MiB)) merged/sparse
-r=$(dd if=/dev/zero of=merged/sparse bs=1M count=1 seek=50 conv=notrunc status=none 2>&1 && echo ok); expect_ok "$r" "write 1 MiB in hole"
-r=$( (dd if=/dev/zero of=merged/sparse bs=1M count=2 seek=10 conv=notrunc,fsync status=none) 2>&1 || true); expect_enospc "$r" "fill hole beyond cap"
+r=$(truncate -s $((100 * MiB)) merged/sparse 2>&1 && echo ok || true); expect_enospc "$r" "truncate beyond cap"
+truncate -s $((1 * MiB)) merged/sparse
+r=$(dd if=/dev/zero of=merged/sparse bs=64K count=1 seek=8 conv=notrunc,fsync status=none 2>&1 && echo ok); expect_ok "$r" "write in hole"
+r=$( (dd if=/dev/zero of=merged/sparse bs=1M count=2 seek=1 conv=notrunc,fsync status=none) 2>&1 || true); expect_enospc "$r" "extend beyond cap"
 truncate -s 0 merged/sparse
 expect_ok "$(wr after 1)" "write after truncate"
 ok sparse_and_truncate
@@ -156,8 +160,12 @@ ls -R trash | grep -q '^f1$' || { echo "FAIL trash entry evicted at the cap"; ex
 [ ! -s trash.log ] || { echo "FAIL eviction logged at the cap"; cat trash.log; exit 1; }
 grep -q 'max_upper_bytes: refused .* cap 8388608' daemon.err || { echo "FAIL ENOSPC does not name the numbers"; cat daemon.err; exit 1; }
 a=$(alloc upper trash); [ "$a" -le $((8 * MiB)) ] || { echo "FAIL upper+trash $a > cap"; exit 1; }
-rm -rf trash/*; sleep 1.1
-expect_ok "$(wr f3 6)" "write after the trash is emptied"
+rm -rf trash/*
+# A release outside the mount reaches the counter through the background
+# measurement a refusal asks for (at most RECONCILE = 1 s later); the refusal
+# itself never walks the trees.
+for _ in $(seq 30); do r=$(wr f3 6); [ "$r" = ok ] && break; sleep 0.2; done
+expect_ok "$r" "write after the trash is emptied"
 ok trash_counted_not_evicted
 umnt
 

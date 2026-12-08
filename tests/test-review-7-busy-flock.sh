@@ -8,7 +8,7 @@
 
 fresh; mkdir l1/d; echo x > l1/f
 mnt ""
-flock -x lk.busy sleep 4 & H=$!
+python3 -c 'import fcntl, sys, time; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(4)' lk.busy & H=$!
 sleep 0.3
 ls mnt/d >/dev/null 2>ls.err & L=$!
 sleep 0.1

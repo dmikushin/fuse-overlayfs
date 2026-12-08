@@ -32,5 +32,21 @@ finishes_within 3000 $R || { kill_daemon; fail "socket_rm: still running after 3
 wait $R || fail "socket_rm: rm failed"
 [ "$(find trash -name sock -type s | wc -l)" = 1 ] || fail "socket_rm: trash does not hold the socket"
 ok socket_rm
+# A hard-linked regular file is copied into the trash, never under the inode
+# lock: a lookup in another directory during the copy of 2 GiB answers at
+# once (one in the same directory waits for the kernel's directory lock,
+# which the unlink holds whatever the daemon does).
+mkdir up/d
+head -c 1048576 /dev/urandom > up/d/big; for _ in $(seq 11); do cat up/d/big up/d/big > up/d/big2; mv up/d/big2 up/d/big; done
+ln up/d/big up/big.link
+umnt; mnt "trash=$T/trash"
+rm mnt/d/big & R=$!
+sleep 0.1
+a=$(date +%s%3N); stat mnt/q >/dev/null; b=$(date +%s%3N)
+kill -0 $R 2>/dev/null || echo "note: rm finished before the probe (copy faster than the probe)"
+wait $R || fail "big_copy: rm failed"
+[ $((b - a)) -lt 300 ] || fail "big_copy: unrelated stat took $((b - a)) ms while the trash copied 2 GiB"
+cmp -s up/big.link "$(find trash -name big -type f)" || fail "big_copy: trash copy differs"
+ok big_copy_outside_lock
 umnt
 echo "$pass passed"
