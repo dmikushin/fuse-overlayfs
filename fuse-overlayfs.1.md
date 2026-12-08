@@ -116,6 +116,11 @@ by a rename) or truncated in place in _dir_, see TRASH.
 :   With trash_max: the refs whose trees decide that a trash entry is in git
 (default HEAD). Separated by `:`, as a comma ends the mount option.
 
+**-o classify_wait**=_seconds_
+:   With trash_max: how long a removal that fits only once pending entries are
+classified waits for the classifier (default 10). When it expires the removal
+fails with ENOSPC and the log names the entries still pending.
+
 **-o max_upper_bytes**=_bytes_
 :   Bytes the upper layer may hold (the trash is not counted). Growth beyond it
 fails with ENOSPC in the call that asks for it: write, fallocate,

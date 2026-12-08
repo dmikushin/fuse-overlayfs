@@ -321,6 +321,18 @@ impl OverlayFs {
             config.trash.clone(),
             config.mountpoint.clone(),
             config.git_refs.clone(),
+            config
+                .upperdir
+                .iter()
+                .cloned()
+                .chain(
+                    config
+                        .lowerdir
+                        .iter()
+                        .flat_map(|l| crate::config::parse_lowerdir(l)),
+                )
+                .map(std::path::PathBuf::from)
+                .collect(),
         ));
 
         OverlayFs {
@@ -572,7 +584,10 @@ impl OverlayFs {
     /// for the caller to refuse its operation with. With fsync (the
     /// default) the kept file and the directories leading to it are synced
     /// before the caller removes or truncates the original.
-    fn trash_stage(&self, plan: KeepPlan) -> Result<Staged, i32> {
+    fn trash_stage(&self, plan: KeepPlan, may_wait: bool) -> Result<Staged, i32> {
+        if may_wait {
+            self.trash_wait_fit(plan.size);
+        }
         let Some(trash) = self.config.trash.as_deref() else {
             return Ok(Staged { plan, stamp: None });
         };
@@ -583,39 +598,26 @@ impl OverlayFs {
             trash_consume_expired(trash, entries);
             let max = self.config.trash_max;
             if max > 0 {
-                let mut kept = TrashHolding::of(entries);
+                let kept = TrashHolding::of(entries);
                 let fits =
                     |k: &TrashHolding| k.fixed_bytes() + plan.size <= max || k.fixed_count() == 0;
-                // The new entry fits only if some entries not yet classified
-                // turn out to be in git: wait for the classifying thread
-                // (it runs git, this request never does), at most
-                // CLASSIFY_WAIT. Only a removal that would otherwise be
-                // refused waits.
-                let deadline = std::time::Instant::now() + CLASSIFY_WAIT;
-                while !fits(&kept)
-                    && kept.unclassified.0 > 0
-                    && kept.precious.1 + plan.size <= max
-                    && std::time::Instant::now() < deadline
-                {
-                    drop(guard);
-                    let mut rounds = self.trash_shared.rounds.lock();
-                    let seen = *rounds;
-                    self.trash_wake(false);
-                    while *rounds == seen && std::time::Instant::now() < deadline {
-                        self.trash_shared
-                            .round_done
-                            .wait_until(&mut rounds, deadline);
-                    }
-                    drop(rounds);
-                    guard = self.trash_shared.entries.lock();
-                    let entries = guard.get_or_insert_with(|| trash_load(trash));
-                    trash_make_room(trash, entries, plan.size, max);
-                    kept = TrashHolding::of(entries);
-                }
                 let entries = guard.get_or_insert_with(|| trash_load(trash));
                 if !fits(&kept) {
+                    let pending = if kept.unclassified.0 > 0 && kept.precious.1 + plan.size <= max {
+                        format!(
+                            "; {} trash entries pending classification after waiting up to {} s (classify_wait); retry",
+                            kept.unclassified.0,
+                            if may_wait {
+                                self.config.classify_wait
+                            } else {
+                                0.0
+                            }
+                        )
+                    } else {
+                        String::new()
+                    };
                     warn!(
-                        "trash: full: keeping {} ({} bytes) needs {} bytes more than trash_max={} allows; the trash holds {} precious entries ({} bytes, content not in git) and {} not yet classified ({} bytes), which are never evicted, and {} whose content is in git ({} bytes); the removal is refused (ENOSPC)",
+                        "trash: full: keeping {} ({} bytes) needs {} bytes more than trash_max={} allows; the trash holds {} precious entries ({} bytes, content not in git) and {} not yet classified ({} bytes), which are never evicted, and {} whose content is in git ({} bytes); the removal is refused (ENOSPC){}",
                         String::from_utf8_lossy(&plan.rel),
                         plan.size,
                         kept.short_by(plan.size, max),
@@ -625,7 +627,8 @@ impl OverlayFs {
                         kept.unclassified.0,
                         kept.unclassified.1,
                         kept.in_git.0,
-                        kept.in_git.1
+                        kept.in_git.1,
+                        pending
                     );
                     trash_log_refused(trash, &plan.rel, plan.size, max, &kept);
                     drop(guard);
@@ -690,6 +693,48 @@ impl OverlayFs {
         }
     }
 
+    /// Before a removal or truncation that keeps SIZE bytes, with no inode
+    /// lock held: when the entry fits only once entries not yet classified
+    /// turn out to be in git, wait for the classifying thread (it runs git;
+    /// this request never does) for at most classify_wait= seconds (default
+    /// 10: a burst of removals of large committed files needed more than 3
+    /// s once). Only a removal that would otherwise be refused waits. The
+    /// classifier never goes through the mount (it reads the layers), so the
+    /// directory lock the kernel holds for this request cannot stall it.
+    fn trash_wait_fit(&self, size: u64) {
+        let (Some(trash), max) = (self.config.trash.as_deref(), self.config.trash_max) else {
+            return;
+        };
+        if max == 0 {
+            return;
+        }
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs_f64(self.config.classify_wait);
+        loop {
+            {
+                let mut guard = self.trash_shared.entries.lock();
+                let entries = guard.get_or_insert_with(|| trash_load(trash));
+                trash_make_room(trash, entries, size, max);
+                let k = TrashHolding::of(entries);
+                let fits = k.fixed_bytes() + size <= max || k.fixed_count() == 0;
+                if fits || k.unclassified.0 == 0 || k.precious.1 + size > max {
+                    return;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            let mut rounds = self.trash_shared.rounds.lock();
+            let seen = *rounds;
+            self.trash_wake(false);
+            while *rounds == seen && std::time::Instant::now() < deadline {
+                self.trash_shared
+                    .round_done
+                    .wait_until(&mut rounds, deadline);
+            }
+        }
+    }
+
     /// A staged entry whose operation did not happen: removed again.
     fn trash_discard(&self, staged: Staged) {
         if let (Some(trash), Some(stamp)) = (self.config.trash.as_deref(), staged.stamp) {
@@ -736,11 +781,17 @@ impl OverlayFs {
                 return Ok(None);
             }
             match self.trash_plan(&inner, node_id, false)? {
-                Some(p) if p.kind == KeepKind::Copy => p,
-                _ => return Ok(None),
+                Some(p) => p,
+                None => return Ok(None),
             }
         };
-        self.trash_stage(plan).map(Some)
+        if plan.kind != KeepKind::Copy {
+            // Kept under the write lock (a link): only make sure it fits,
+            // waiting here, with no lock held, if it has to.
+            self.trash_wait_fit(plan.size);
+            return Ok(None);
+        }
+        self.trash_stage(plan, true).map(Some)
     }
 
     /// Step (2) of trash_prestage, under the operation's write lock: the
@@ -782,7 +833,7 @@ impl OverlayFs {
         if let Some(s) = pre {
             self.trash_discard(s);
         }
-        self.trash_stage(plan).map(Some).map_err(Some)
+        self.trash_stage(plan, false).map(Some).map_err(Some)
     }
 
     /// Before a truncation of the caller's own (upper-only) file to
@@ -812,7 +863,7 @@ impl OverlayFs {
             self.trash_plan(&inner, nid, true)?
         };
         match plan {
-            Some(plan) => self.trash_stage(plan).map(Some),
+            Some(plan) => self.trash_stage(plan, true).map(Some),
             None => Ok(None),
         }
     }
@@ -5513,10 +5564,6 @@ const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// retried.
 const CLASSIFY_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long a removal that fits only once pending entries are classified
-/// waits for the classifying thread before it is refused.
-const CLASSIFY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-
 /// The trash state shared by the requests and the classifying thread.
 struct TrashShared {
     entries: parking_lot::Mutex<Option<TrashEntries>>,
@@ -5531,10 +5578,18 @@ struct TrashShared {
     mountpoint: Option<String>,
     /// git_refs=: the refs whose trees make content "in git".
     git_refs: Vec<String>,
+    /// The layer directories, top first (the classifier reads the root
+    /// `.git` from them, never through the mount).
+    layers: Vec<std::path::PathBuf>,
 }
 
 impl TrashShared {
-    fn new(trash: Option<String>, mountpoint: Option<String>, git_refs: Vec<String>) -> Self {
+    fn new(
+        trash: Option<String>,
+        mountpoint: Option<String>,
+        git_refs: Vec<String>,
+        layers: Vec<std::path::PathBuf>,
+    ) -> Self {
         TrashShared {
             entries: parking_lot::Mutex::new(None),
             wake: parking_lot::Mutex::new((false, false)),
@@ -5544,6 +5599,7 @@ impl TrashShared {
             trash,
             mountpoint,
             git_refs,
+            layers,
         }
     }
 
@@ -5567,20 +5623,37 @@ enum GitdirState {
     Dir(std::path::PathBuf),
 }
 
-/// The git directory named by `<mountpoint>/.git`, read through the mount
-/// (the classifier holds no lock of the daemon's; no request waits for it).
-fn trash_gitdir(mountpoint: &str) -> Result<GitdirState, ()> {
-    let dotgit = std::path::Path::new(mountpoint).join(".git");
-    let m = match std::fs::symlink_metadata(&dotgit) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(GitdirState::None),
-        Err(_) => return Err(()),
+/// The git directory named by the root `.git` of the worktree, read from
+/// the layers directly (top first; a whiteout hides the layers below), never
+/// through the mount: a removal waiting for the classifier holds the
+/// kernel's lock of its directory, and a lookup through the mount could
+/// wait for it.
+fn trash_gitdir(layers: &[std::path::PathBuf], mountpoint: &str) -> Result<GitdirState, ()> {
+    let mut found = None;
+    for l in layers {
+        if std::fs::symlink_metadata(l.join(".wh..git")).is_ok() {
+            break;
+        }
+        match std::fs::symlink_metadata(l.join(".git")) {
+            Ok(m) => {
+                use std::os::unix::fs::FileTypeExt;
+                if m.file_type().is_char_device() {
+                    break; // a whiteout
+                }
+                found = Some((l.join(".git"), m));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(()),
+        }
+    }
+    let Some((dotgit, m)) = found else {
+        return Ok(GitdirState::None);
     };
     if !m.is_file() {
-        return Ok(GitdirState::Refused(format!(
-            "{} is not a `gitdir:` file",
-            dotgit.display()
-        )));
+        return Ok(GitdirState::Refused(
+            "the root .git is not a `gitdir:` file".to_string(),
+        ));
     }
     let text = std::fs::read(&dotgit).map_err(|_| ())?;
     let Some(g) = text
@@ -5588,10 +5661,9 @@ fn trash_gitdir(mountpoint: &str) -> Result<GitdirState, ()> {
         .strip_prefix(b"gitdir:")
         .map(|s| s.trim_ascii())
     else {
-        return Ok(GitdirState::Refused(format!(
-            "{} is not a `gitdir:` file",
-            dotgit.display()
-        )));
+        return Ok(GitdirState::Refused(
+            "the root .git is not a `gitdir:` file".to_string(),
+        ));
     };
     let g = std::path::Path::new(OsStr::from_bytes(g));
     let g = if g.is_relative() {
@@ -5599,16 +5671,59 @@ fn trash_gitdir(mountpoint: &str) -> Result<GitdirState, ()> {
     } else {
         g.to_path_buf()
     };
-    let mnt = lexical_normalize(std::path::Path::new(mountpoint));
-    if lexical_normalize(&g).starts_with(&mnt)
-        || std::fs::canonicalize(&g).is_ok_and(|p| p.starts_with(&mnt))
-    {
+    if resolves_inside(&g, std::path::Path::new(mountpoint)) {
         return Ok(GitdirState::Refused(format!(
             "the git directory {} is inside the mount",
             g.display()
         )));
     }
     Ok(GitdirState::Dir(g))
+}
+
+/// Whether PATH, with its symlinks resolved, is MOUNT or below it, decided
+/// without ever looking anything up inside MOUNT: components are resolved
+/// one by one, and a prefix that is (lexically) inside MOUNT answers yes
+/// before it is touched.
+fn resolves_inside(path: &std::path::Path, mount: &std::path::Path) -> bool {
+    let mount = lexical_normalize(mount);
+    let mut todo: Vec<std::ffi::OsString> = lexical_normalize(path)
+        .components()
+        .rev()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut cur = std::path::PathBuf::from("/");
+    let mut links = 0;
+    while let Some(c) = todo.pop() {
+        if c == "/" {
+            cur = std::path::PathBuf::from("/");
+            continue;
+        }
+        if c == ".." {
+            cur.pop();
+            continue;
+        }
+        let next = cur.join(&c);
+        if next.starts_with(&mount) {
+            return true;
+        }
+        match std::fs::read_link(&next) {
+            Ok(target) if links < 40 => {
+                links += 1;
+                let t = if target.is_absolute() {
+                    target
+                } else {
+                    cur.join(target)
+                };
+                for tc in lexical_normalize(&t).components().rev() {
+                    todo.push(tc.as_os_str().to_os_string());
+                }
+                // A relative target was joined to CUR; an absolute one starts at /.
+                cur = std::path::PathBuf::from("/");
+            }
+            _ => cur = next,
+        }
+    }
+    cur.starts_with(&mount)
 }
 
 /// The classifying thread: woken after removals (and after a refusal),
@@ -5664,7 +5779,7 @@ fn trash_classifier(shared: Arc<TrashShared>) {
         if todo.is_empty() {
             continue;
         }
-        let classes = match trash_gitdir(&mountpoint) {
+        let classes = match trash_gitdir(&shared.layers, &mountpoint) {
             Err(()) => continue, // .git unreadable now: retried
             Ok(GitdirState::None) => todo.iter().map(|_| Some(TrashClass::Precious)).collect(),
             Ok(GitdirState::Refused(why)) => {

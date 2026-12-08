@@ -63,6 +63,20 @@ fn main() {
     // caller's directory), or the quota would measure, and the trash would
     // write, relative to / (a daemonized mount with upperdir=upper counted
     // nothing).
+    if let Some(l) = config.lowerdir.as_mut() {
+        // Each directory made absolute; a literal ':' stays escaped.
+        *l = config::parse_lowerdir(l)
+            .iter()
+            .map(|d| {
+                std::path::absolute(d)
+                    .ok()
+                    .and_then(|a| a.to_str().map(str::to_string))
+                    .unwrap_or_else(|| d.clone())
+                    .replace(':', "\\:")
+            })
+            .collect::<Vec<_>>()
+            .join(":");
+    }
     for p in [
         &mut config.upperdir,
         &mut config.trash,
