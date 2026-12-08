@@ -1221,8 +1221,9 @@ impl OverlayInner {
         pnode_id: NodeId,
         name: &[u8],
         child_path: &[u8],
+        config: &OverlayConfig,
     ) -> FsResult<(u64, FileAttr)> {
-        let st = self.layers[0].ds.statat(
+        let mut st = self.layers[0].ds.statat(
             child_path,
             libc::AT_SYMLINK_NOFOLLOW,
             libc::STATX_BASIC_STATS,
@@ -1230,12 +1231,37 @@ impl OverlayInner {
         let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
         match self.create_and_register_child(pnode_id, name, &st, is_dir) {
             Some((_child_id, fuse_ino)) => {
+                self.present_ids(&mut st, config);
                 let mut attr = stat_to_attr(&st);
                 attr.ino = INodeNo(fuse_ino);
                 Ok((fuse_ino, attr))
             }
             None => Err(FsError(libc::ENOMEM)),
         }
+    }
+
+    /// Translate the owner of an upper/lower-layer stat to what the mount
+    /// presents (uid/gid mappings, squash_to_root, squash_to_uid/gid).
+    /// Every reply carrying attributes goes through here: a creation reply
+    /// that skipped it showed the daemon's own uid under squash, and the
+    /// kernel (default_permissions) refused chmod with EPERM until a remount.
+    fn present_ids(&self, st: &mut libc::stat, config: &OverlayConfig) {
+        st.st_uid = mapping::find_mapping(
+            st.st_uid,
+            &config.uid_mappings,
+            true,
+            config.squash_to_root,
+            config.squash_to_uid,
+            self.overflow.uid,
+        );
+        st.st_gid = mapping::find_mapping(
+            st.st_gid,
+            &config.gid_mappings,
+            true,
+            config.squash_to_root,
+            config.squash_to_gid,
+            self.overflow.gid,
+        );
     }
 
     /// Map a FUSE-provided UID to host UID for writing to disk.
@@ -1431,22 +1457,7 @@ impl OverlayInner {
             let _ = override_mode(layer, fd, path, &mut st);
         }
 
-        st.st_uid = mapping::find_mapping(
-            st.st_uid,
-            &config.uid_mappings,
-            true,
-            config.squash_to_root,
-            config.squash_to_uid,
-            self.overflow.uid,
-        );
-        st.st_gid = mapping::find_mapping(
-            st.st_gid,
-            &config.gid_mappings,
-            true,
-            config.squash_to_root,
-            config.squash_to_gid,
-            self.overflow.gid,
-        );
+        self.present_ids(&mut st, config);
 
         st.st_ino = self.get_st_ino_with_path(node, path, config) as _;
 
@@ -2993,7 +3004,7 @@ impl Filesystem for OverlayFs {
 
         let _ = whiteout::delete_whiteout(upper_fd, Some(dst_dirfd), &pnode_path, name_bytes);
 
-        match inner.stat_and_register_child(pnode_id, name_bytes, &child_path) {
+        match inner.stat_and_register_child(pnode_id, name_bytes, &child_path, &self.config) {
             Ok((_fuse_ino, attr)) => reply.entry(&self.timeout(), &attr, Generation(0)),
             Err(e) => reply.error(Errno::from_i32(e.0)),
         }
@@ -3123,7 +3134,7 @@ impl Filesystem for OverlayFs {
         }
         let _ = whiteout::delete_whiteout(upper_fd, Some(dst_dirfd), &pnode_path, name_bytes);
 
-        match inner.stat_and_register_child(pnode_id, name_bytes, &child_path) {
+        match inner.stat_and_register_child(pnode_id, name_bytes, &child_path, &self.config) {
             Ok((_fuse_ino, attr)) => reply.entry(&self.timeout(), &attr, Generation(0)),
             Err(e) => reply.error(Errno::from_i32(e.0)),
         }
@@ -3254,7 +3265,7 @@ impl Filesystem for OverlayFs {
         }
         let _ = whiteout::delete_whiteout(upper_fd, Some(dst_dirfd), &pnode_path, name_bytes);
 
-        match inner.stat_and_register_child(pnode_id, name_bytes, &child_path) {
+        match inner.stat_and_register_child(pnode_id, name_bytes, &child_path, &self.config) {
             Ok((_fuse_ino, attr)) => reply.entry(&self.timeout(), &attr, Generation(0)),
             Err(e) => reply.error(Errno::from_i32(e.0)),
         }
@@ -3707,7 +3718,7 @@ impl Filesystem for OverlayFs {
             return;
         }
 
-        let st = match inner.layers[0].ds.statat(
+        let mut st = match inner.layers[0].ds.statat(
             &new_path,
             libc::AT_SYMLINK_NOFOLLOW,
             libc::STATX_BASIC_STATS,
@@ -3721,6 +3732,7 @@ impl Filesystem for OverlayFs {
 
         match inner.create_and_register_child(dparent_id, newname_bytes, &st, false) {
             Some((_child_id, fuse_ino)) => {
+                inner.present_ids(&mut st, &self.config);
                 let mut attr = stat_to_attr(&st);
                 attr.ino = INodeNo(fuse_ino);
                 reply.entry(&self.timeout(), &attr, Generation(0));
@@ -4412,7 +4424,7 @@ impl Filesystem for OverlayFs {
         let _ = crate::sys::fs::fchown(fd.as_raw_fd(), host_uid, host_gid);
         inner.inherit_acl(pnode_id, fd.as_raw_fd(), &self.config);
 
-        let st =
+        let mut st =
             match inner.layers[0]
                 .ds
                 .fstat(fd.as_raw_fd(), &child_path, libc::STATX_BASIC_STATS)
@@ -4426,6 +4438,7 @@ impl Filesystem for OverlayFs {
 
         match inner.create_and_register_child(pnode_id, name_bytes, &st, false) {
             Some((_child_id, fuse_ino)) => {
+                inner.present_ids(&mut st, &self.config);
                 let owned_fd = fd.into_owned();
                 let mut attr = stat_to_attr(&st);
                 attr.ino = INodeNo(fuse_ino);
