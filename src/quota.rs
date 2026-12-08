@@ -14,9 +14,10 @@
 //! estimate and the actual growth (an estimate is never below the data size
 //! of the call).  When the reservation would exceed N, the mount first
 //! re-measures (if anything was released since the last measurement, or the
-//! last one is older than RESCAN), then evicts trash entries (the trash's
-//! own order, each eviction logged to <trash>.log) and, when nothing is left
-//! to evict, fails the call with ENOSPC.  After the call the reservation is
+//! last one is older than RESCAN) and, when it still does not fit, fails the
+//! call with ENOSPC, logging the charge, the growth and the cap.  Nothing is
+//! evicted automatically: trash entries count until the client expires or
+//! removes them.  After the call the reservation is
 //! replaced by the measured growth.
 //!
 //! Releases (unlink, rename over, truncate, hole punch, removexattr, writers
@@ -26,7 +27,7 @@
 //! whiteouts and the directories a copy-up creates are not metered as they
 //! happen, the next measurement counts them.
 //! An upper already above N at mount is accepted as is: nothing is deleted
-//! (except trash entries, by eviction), every growth fails until it shrinks.
+//! every growth fails until it shrinks.
 
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -53,7 +54,6 @@ pub struct UpperQuota {
     roots: Vec<String>,
     state: parking_lot::Mutex<State>,
     scan: parking_lot::Mutex<()>,
-    evictor: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 static QUOTA: OnceLock<UpperQuota> = OnceLock::new();
@@ -75,7 +75,6 @@ pub fn init(cap: u64, upperdir: Option<&str>, trash: Option<&str>) {
         roots,
         state: parking_lot::Mutex::new(State { used: 0, inflight: 0, stale: false, scanned_at: Instant::now() }),
         scan: parking_lot::Mutex::new(()),
-        evictor: OnceLock::new(),
     };
     q.rescan();
     let used = q.state.lock().used;
@@ -83,15 +82,6 @@ pub fn init(cap: u64, upperdir: Option<&str>, trash: Option<&str>) {
         log::warn!("max_upper_bytes: {:?} charge {} bytes, above the cap {}; growth fails with ENOSPC until it shrinks", q.roots, used, cap);
     }
     let _ = QUOTA.set(q);
-}
-
-/// EVICT frees one trash entry and says whether there was one.  It is
-/// called from `reserve`, so no caller of `reserve` may hold the lock EVICT
-/// takes (the trash's); callers hold at most the overlay's inode lock.
-pub fn set_evictor(evict: Box<dyn Fn() -> bool + Send + Sync>) {
-    if let Some(q) = QUOTA.get() {
-        let _ = q.evictor.set(evict);
-    }
 }
 
 pub fn active() -> bool {
@@ -103,8 +93,7 @@ pub fn allocated(st: &libc::stat) -> u64 {
     (st.st_blocks as u64).saturating_mul(512)
 }
 
-/// Reserve `growth` bytes, or fail with ENOSPC (after re-measuring and
-/// evicting the trash).
+/// Reserve `growth` bytes, or fail with ENOSPC (after re-measuring).
 pub fn reserve(growth: u64) -> Result<Ticket, i32> {
     let Some(q) = QUOTA.get() else { return Ok(Ticket(0)) };
     loop {
@@ -123,10 +112,12 @@ pub fn reserve(growth: u64) -> Result<Ticket, i32> {
                 continue;
             }
         }
-        match q.evictor.get() {
-            Some(evict) if evict() => q.state.lock().stale = true,
-            _ => return Err(libc::ENOSPC),
-        }
+        let s = q.state.lock();
+        log::warn!(
+            "max_upper_bytes: refused {} bytes (ENOSPC): {:?} charge {} bytes, {} more reserved by calls in progress, cap {}; nothing is evicted, the trash counts until it is expired or emptied",
+            growth, q.roots, s.used, s.inflight, q.cap
+        );
+        return Err(libc::ENOSPC);
     }
 }
 

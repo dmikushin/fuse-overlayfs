@@ -49,8 +49,9 @@ pub struct OverlayConfig {
     /// hard-linked there first, as <trash>/<ns>-<seq>/<path>, so a removal
     /// through the mount can be undone. Expiry is the caller's business.
     pub trash: Option<String>,
-    /// Bytes the trash may hold (0: unbounded): the oldest entries are
-    /// evicted first, each eviction a JSON line in <trash>.log.
+    /// Bytes the trash may hold (0: unbounded): git-ignored, then untracked
+    /// entries are evicted (largest first), each eviction a JSON line in
+    /// <trash>.log; a removal that cannot fit fails with ENOSPC.
     pub trash_max: u64,
     /// Bytes the upper layer may allocate (0: unbounded); growth beyond it
     /// fails with ENOSPC, see quota.rs.

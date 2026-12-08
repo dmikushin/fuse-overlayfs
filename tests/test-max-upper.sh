@@ -144,14 +144,21 @@ a=$(alloc upper); [ "$a" -le $((64 * MiB)) ] || { echo "FAIL parallel fallocate:
 ok parallel_fallocate_bounded
 umnt
 
-# 10. the trash counts against the cap and is evicted at it: write+rm cycles
-# keep working, upper+trash stay within the cap, evictions are logged
-fresh; mnt "max_upper_bytes=$((8 * MiB)),trash=$TESTDIR/trash,trash_max=$((1024 * MiB))"
-for i in $(seq 20); do expect_ok "$(wr f$i 6)" "write+rm cycle $i"; rm merged/f$i; done
-for i in $(seq 20); do expect_ok "$(wr g 6)" "O_TRUNC rewrite $i"; done
-a=$(alloc upper trash); [ "$a" -le $((8 * MiB)) ] || { echo "FAIL trash not counted: upper+trash $a > cap"; exit 1; }
-grep -q . trash.log || { echo "FAIL no eviction logged"; exit 1; }
-ok trash_counted_and_evicted
+# 10. the trash counts against the cap and nothing is evicted at it: a
+# removed file stays in the trash and its bytes keep a new write out (ENOSPC,
+# the daemon logs the numbers); emptying the trash makes writes work again
+fresh; mnt "max_upper_bytes=$((8 * MiB)),trash=$TESTDIR/trash,trash_max=$((1024 * MiB))" 2>daemon.err
+expect_ok "$(wr f1 6)" "write below cap"
+rm merged/f1
+ls -R trash | grep -q '^f1$' || { echo "FAIL trash entry missing"; exit 1; }
+expect_enospc "$(wr f2 6)" "write with the trash holding the cap"
+ls -R trash | grep -q '^f1$' || { echo "FAIL trash entry evicted at the cap"; exit 1; }
+[ ! -s trash.log ] || { echo "FAIL eviction logged at the cap"; cat trash.log; exit 1; }
+grep -q 'max_upper_bytes: refused .* cap 8388608' daemon.err || { echo "FAIL ENOSPC does not name the numbers"; cat daemon.err; exit 1; }
+a=$(alloc upper trash); [ "$a" -le $((8 * MiB)) ] || { echo "FAIL upper+trash $a > cap"; exit 1; }
+rm -rf trash/*; sleep 1.1
+expect_ok "$(wr f3 6)" "write after the trash is emptied"
+ok trash_counted_not_evicted
 umnt
 
 # 11. metadata: inodes (a fixed cost each), symlink targets and xattr bytes
