@@ -65,6 +65,15 @@ pub struct OverlayConfig {
     /// remain. A removal that still does not fit fails with ENOSPC, logged
     /// with what is full and by how much. See fuse-overlayfs(1), TRASH.
     pub trash_max: u64,
+    /// Path prefixes relative to the mount root, ':'-separated (a comma
+    /// would end the mount option), stored without '.' or empty components:
+    /// a removal, rename-over or truncation of a path equal to or below one
+    /// of them makes no trash entry, makes no classification call and is
+    /// never refused because of trash_max. Ignored build outputs that every
+    /// rebuild replaces otherwise filled a bounded trash with precious
+    /// entries until the build failed with ENOSPC. Upper-layer space is
+    /// still counted by max_upper_bytes until it is freed.
+    pub trash_exclude: Vec<Vec<u8>>,
     /// Bytes the upper layer may allocate (0: unbounded); growth beyond it
     /// fails with ENOSPC, see quota.rs.
     pub max_upper_bytes: u64,
@@ -130,6 +139,7 @@ impl Default for OverlayConfig {
             classify_wait: 10.0,
             trash: None,
             trash_max: 0,
+            trash_exclude: Vec::new(),
             max_upper_bytes: 0,
             lockfile: None,
             debug: false,
@@ -404,6 +414,25 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
                     .parse::<u64>()
                     .map_err(|_| format!("invalid trash_max value: {} (bytes)", value))?;
             }
+            "trash_exclude" => {
+                config.trash_exclude = value
+                    .split(':')
+                    .map(|p| {
+                        let norm: Vec<&str> = p
+                            .split('/')
+                            .filter(|c| !c.is_empty() && *c != ".")
+                            .collect();
+                        if norm.is_empty() {
+                            Err(format!(
+                                "invalid trash_exclude value: {} (prefix {:?} is empty or the mount root; ':'-separated paths below the root)",
+                                value, p
+                            ))
+                        } else {
+                            Ok(norm.join("/").into_bytes())
+                        }
+                    })
+                    .collect::<Result<_, _>>()?;
+            }
             "max_upper_bytes" => {
                 config.max_upper_bytes = value
                     .parse::<u64>()
@@ -577,6 +606,7 @@ fn print_help(program: &str) {
     println!(
         "    -o classify_wait=SECS      trash: wait for pending classification before ENOSPC (default: 10)"
     );
+    println!("    -o trash_exclude=P[:P...] trash: paths below these prefixes are never kept");
     println!(
         "    -o git_refs=REF[:REF...]   refs whose trees make trash content evictable (default: HEAD)"
     );

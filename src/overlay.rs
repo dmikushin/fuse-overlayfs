@@ -523,6 +523,16 @@ impl OverlayFs {
         if rel.is_empty() || rel == b"." {
             return Ok(None);
         }
+        // trash_exclude: nothing is kept, so nothing is classified or
+        // refused for the trash bound (every caller stages only a plan).
+        if self
+            .config
+            .trash_exclude
+            .iter()
+            .any(|p| rel.starts_with(p) && (rel.len() == p.len() || rel[p.len()] == b'/'))
+        {
+            return Ok(None);
+        }
         let src = std::path::Path::new(upperdir).join(OsStr::from_bytes(&rel));
         let meta = std::fs::symlink_metadata(&src).map_err(|e| {
             warn!(

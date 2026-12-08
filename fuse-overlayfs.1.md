@@ -116,6 +116,15 @@ by a rename) or truncated in place in _dir_, see TRASH.
 :   With trash_max: the refs whose trees decide that a trash entry is in git
 (default HEAD). Separated by `:`, as a comma ends the mount option.
 
+**-o trash_exclude**=_prefix_[_:prefix..._]
+:   Paths relative to the mount root (separated by `:`) whose files are never
+kept: a removal, rename-over or truncation of a path equal to or below a prefix
+makes no trash entry, is not classified and is never refused because of
+trash_max (meant for ignored build outputs that every rebuild replaces). The
+space still counts against max_upper_bytes until it is freed. A prefix that
+matches nothing is harmless; an empty prefix or the mount root itself is
+refused at mount time.
+
 **-o classify_wait**=_seconds_
 :   With trash_max: how long a removal that fits only once pending entries are
 classified waits for the classifier (default 10). When it expires the removal
