@@ -2320,6 +2320,15 @@ impl OverlayInner {
     }
 }
 
+/// The mode of an object a request creates: the caller's MODE minus the
+/// caller's UMASK (FUSE_DONT_MASK makes the kernel pass the umask instead of
+/// applying it). Set explicitly on the new object because the daemon's own
+/// process umask (inherited from whoever started it: 0077 from sudo made
+/// every agent file 0600) also stripped the creation mode.
+fn created_mode(mode: u32, umask: u32) -> u32 {
+    mode & !umask & 0o7777
+}
+
 impl Filesystem for OverlayFs {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
         debug!("init");
@@ -2927,7 +2936,7 @@ impl Filesystem for OverlayFs {
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         rdev: u32,
         reply: ReplyEntry,
     ) {
@@ -3003,6 +3012,14 @@ impl Filesystem for OverlayFs {
             inner.inherit_acl(pnode_id, wd_fd.as_raw_fd(), &self.config);
         }
 
+        if let Err(e) =
+            crate::sys::fs::fchmodat(inner.workdir_fd, &c_wd, created_mode(mode, umask), 0)
+        {
+            let _ = crate::sys::fs::unlinkat(inner.workdir_fd, &c_wd, 0);
+            reply.error(Errno::from_i32(e.0));
+            return;
+        }
+
         // Safely resolve destination parent for rename
         let (_dst_guard, dst_dirfd, c_dst_name) = match safe_parent(upper_fd, &child_path) {
             Ok(v) => v,
@@ -3032,7 +3049,7 @@ impl Filesystem for OverlayFs {
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         reply: ReplyEntry,
     ) {
         // max_upper_bytes (quota.rs): the inode/xattr this adds, reserved first.
@@ -3123,6 +3140,14 @@ impl Filesystem for OverlayFs {
             0,
         ) {
             inner.inherit_acl(pnode_id, fd.as_raw_fd(), &self.config);
+        }
+
+        if let Err(e) =
+            crate::sys::fs::fchmodat(inner.workdir_fd, &c_wd, created_mode(mode, umask), 0)
+        {
+            let _ = crate::sys::fs::unlinkat(inner.workdir_fd, &c_wd, libc::AT_REMOVEDIR);
+            reply.error(Errno::from_i32(e.0));
+            return;
         }
 
         // Safely resolve destination parent for rename
@@ -4316,7 +4341,7 @@ impl Filesystem for OverlayFs {
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         flags: i32,
         reply: ReplyCreate,
     ) {
@@ -4445,6 +4470,10 @@ impl Filesystem for OverlayFs {
         let host_gid = inner.map_gid(req.gid(), &self.config);
         let _ = crate::sys::fs::fchown(fd.as_raw_fd(), host_uid, host_gid);
         inner.inherit_acl(pnode_id, fd.as_raw_fd(), &self.config);
+        if let Err(e) = crate::sys::fs::fchmod(fd.as_raw_fd(), created_mode(mode, umask)) {
+            reply.error(Errno::from_i32(e.0));
+            return;
+        }
 
         let mut st =
             match inner.layers[0]
