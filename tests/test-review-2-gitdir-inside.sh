@@ -1,0 +1,27 @@
+#!/bin/bash
+# Review defect 2: trash classification ran git under the global inode lock;
+# with the worktree's gitdir inside the mount (`gitdir: inner.git`) git issued
+# FUSE requests that waited for that lock: rm and any unrelated stat
+# deadlocked.  Now git never runs under the lock and a gitdir inside the
+# mount is never handed to git (its entries count as tracked).
+. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+command -v git >/dev/null || { echo "SKIP git not installed"; exit 0; }
+
+fresh; mnt "trash=$T/trash,trash_max=100000"
+git init -q --bare mnt/inner.git; echo "gitdir: inner.git" > mnt/.git
+head -c 60000 /dev/urandom > mnt/a; head -c 60000 /dev/urandom > mnt/b
+rm mnt/a || fail "rm a"
+rm mnt/b & R=$!
+if ! finishes_within 5000 $R; then
+    stat mnt/inner.git >/dev/null & S=$!
+    finishes_within 1000 $S || echo "unrelated stat blocked too: whole mount frozen"
+    kill_daemon
+    fail "gitdir_inside: rm b still running after 5 s"
+fi
+wait $R || fail "gitdir_inside: rm b failed ($?)"
+stat mnt/inner.git >/dev/null & S=$!
+finishes_within 1000 $S || { kill_daemon; fail "gitdir_inside: stat blocked"; }
+grep -q "inside the mount" daemon.log || fail "gitdir_inside: no log line refusing the gitdir inside the mount"
+ok gitdir_inside
+umnt
+echo "$pass passed"

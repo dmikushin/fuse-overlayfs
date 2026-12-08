@@ -1,0 +1,19 @@
+#!/bin/bash
+# Review defect 9: removing one name of a hard-linked symlink kept a copy of
+# the file it points to (std::fs::copy follows symlinks).  The trash keeps
+# the symlink itself, with its target.
+. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+
+fresh
+echo secret-outside-the-mount > outside
+ln -s "$T/outside" up/s; ln -P up/s up/s2
+mnt "trash=$T/trash"
+rm mnt/s || fail "symlink: rm failed"
+e=$(find trash -name s)
+[ -n "$e" ] || fail "symlink: nothing kept"
+[ -L "$e" ] || fail "symlink: kept entry is not a symlink: $(stat -c %F "$e")"
+[ "$(readlink "$e")" = "$T/outside" ] || fail "symlink: target $(readlink "$e")"
+[ -L mnt/s2 ] || fail "symlink: other name lost"
+ok symlink_kept_as_link
+umnt
+echo "$pass passed"
