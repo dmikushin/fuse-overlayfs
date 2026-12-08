@@ -168,22 +168,23 @@ pub struct OverlayFs {
     notifier: Arc<OnceLock<fuser::Notifier>>,
     /// Bytes per entry (<ns>-<seq> directory) of the trash, oldest first;
     /// read from the trash directory at the first use.
-    trash_entries: parking_lot::Mutex<Option<TrashEntries>>,
-    /// Held by the one thread classifying trash entries (git runs).
-    trash_classifying: parking_lot::Mutex<()>,
-    /// Whether the git directory resolves inside the mount (gitdir_inside_mount).
-    gitdir_verdict: parking_lot::Mutex<Option<(std::path::PathBuf, bool)>>,
+    trash_shared: Arc<TrashShared>,
     /// lockfile=PATH: PATH.busy, held LOCK_EX while any file or directory
     /// handle is open (see [`BusyLock`]).
     busy: BusyLock,
 }
 
-/// `<lockfile>.busy`: flock(LOCK_EX) held while the daemon has at least one
-/// open file or directory handle (an mmap keeps its handle until munmap),
-/// released when the last one is released. A caller asks "is this mount in
-/// use?" with a non-blocking flock(LOCK_EX): it fails exactly while a handle
-/// is open, in any mount namespace and of any uid, without reading /proc.
+/// `<lockfile>.busy`: the daemon holds an OFD write lock (fcntl
+/// F_OFD_SETLK, F_WRLCK) on its own open file description of it while it
+/// has at least one open file or directory handle (an mmap keeps its handle
+/// until munmap), and releases it when the last one is released. A caller
+/// asks "is this mount in use?" with fcntl(F_OFD_GETLK): a query that never
+/// takes the lock, so it never contends with the daemon and never makes an
+/// open fail, in any mount namespace and of any uid that can open the file.
 /// A process whose only hold is its cwd opens no handle and is not seen.
+/// The daemon never waits for this lock and never fails an open because of
+/// it: when another process holds a conflicting lock the daemon logs it and
+/// the open proceeds (the file then reports "in use" anyway).
 pub struct BusyLock {
     fd: Option<OwnedFd>,
     open: parking_lot::Mutex<u64>,
@@ -197,34 +198,23 @@ impl BusyLock {
         }
     }
 
-    /// Count one more open handle, taking the lock at the 0 to 1 transition.
-    /// The lock is only tried (LOCK_NB): any process of the mount's uid can
-    /// hold it, and a blocking flock here froze every open of the mount for
-    /// as long as that process held it. When another process holds it, the
-    /// open fails with EBUSY at once. Called before the inode lock is
-    /// taken; the returned hold is handed to alloc_fh/alloc_dh, or released
-    /// when dropped (the open failed later).
-    fn hold(&self) -> Result<BusyHold<'_>, i32> {
+    /// Count one more open handle, taking the lock at the 0 to 1
+    /// transition. The returned hold is handed to alloc_fh/alloc_dh, or
+    /// released when dropped (the open failed later).
+    fn hold(&self) -> BusyHold<'_> {
         let mut n = self.open.lock();
         if *n == 0 {
             if let Some(fd) = &self.fd {
-                if let Err(e) = crate::sys::fs::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
-                {
-                    if e.0 == libc::EWOULDBLOCK {
-                        warn!(
-                            "busy lock: another process holds the lockfile's .busy lock; the open is refused (EBUSY)"
-                        );
-                        return Err(libc::EBUSY);
-                    }
-                    error!(
-                        "busy lock: flock: {}",
+                if let Err(e) = crate::sys::fs::ofd_setlk(fd.as_raw_fd(), libc::F_WRLCK) {
+                    warn!(
+                        "busy lock: taking the .busy lock failed ({}): another process holds a lock on it; the open proceeds",
                         std::io::Error::from_raw_os_error(e.0)
                     );
                 }
             }
         }
         *n += 1;
-        Ok(BusyHold(self))
+        BusyHold(self)
     }
 
     fn closed(&self) {
@@ -232,7 +222,7 @@ impl BusyLock {
         *n = n.saturating_sub(1);
         if *n == 0 {
             if let Some(fd) = &self.fd {
-                let _ = crate::sys::fs::flock(fd.as_raw_fd(), libc::LOCK_UN);
+                let _ = crate::sys::fs::ofd_setlk(fd.as_raw_fd(), libc::F_UNLCK);
             }
         }
     }
@@ -300,7 +290,24 @@ impl OverlayFs {
         let mut inodes = InodeTable::new();
         inodes.set_same_device(ino_passthrough);
         let sync_copyup = config.fsync;
-        let trash_entries = parking_lot::Mutex::new(None);
+        let trash_shared = Arc::new(TrashShared::new(
+            config.trash.clone(),
+            config.mountpoint.clone(),
+        ));
+        // Trash classification (in git or precious) runs on its own thread,
+        // never inside a request: it only orders eviction under trash_max.
+        if config.trash.is_some() && config.trash_max > 0 {
+            let shared = Arc::clone(&trash_shared);
+            if let Err(e) = std::thread::Builder::new()
+                .name("trash-classify".into())
+                .spawn(move || trash_classifier(shared))
+            {
+                error!(
+                    "trash: starting the classifying thread failed ({}); entries stay precious (never evicted)",
+                    e
+                );
+            }
+        }
 
         OverlayFs {
             config,
@@ -321,9 +328,7 @@ impl OverlayFs {
             open_dirs: RwLock::new(FxHashMap::default()),
             next_dh: AtomicU64::new(1),
             inode_backings: RwLock::new(FxHashMap::default()),
-            trash_entries,
-            trash_classifying: parking_lot::Mutex::new(()),
-            gitdir_verdict: parking_lot::Mutex::new(None),
+            trash_shared,
             fh_to_ino: RwLock::new(FxHashMap::default()),
             passthrough_enabled: AtomicBool::new(false),
             notifier,
@@ -541,91 +546,119 @@ impl OverlayFs {
     /// it otherwise (a link or a symlink: metadata only).
     ///
     /// No removal ever succeeds without its file in the trash. With
-    /// trash_max, room is made by evicting git-ignored, then untracked
-    /// entries (largest first); tracked entries, and unclassified ones
-    /// (classification failed or timed out: treated as tracked), are never
-    /// evicted. One entry larger than trash_max is kept whole when nothing
-    /// else would remain in the trash (the bound is then that entry's
-    /// size). Anything else that does not fit is refused with ENOSPC, the
-    /// log naming the bound, what the trash holds and how to clear it. The
-    /// entry is counted here, before its file is made, so concurrent
-    /// removals cannot all pass the same check. A failure keeps nothing,
-    /// removes nothing else from the trash, and is returned for the caller
-    /// to refuse its operation with.
+    /// trash_max, room is made by evicting entries whose content is in git
+    /// (oldest first); precious entries (content not in git) and entries not
+    /// classified yet are never evicted. One entry larger than trash_max is
+    /// kept whole when nothing else would remain in the trash. Anything else
+    /// that does not fit is refused with ENOSPC, the log saying what is full
+    /// and by how much. The entry is counted here, before its file is made,
+    /// so concurrent removals cannot all pass the same check. A failure
+    /// keeps nothing, removes nothing else from the trash, and is returned
+    /// for the caller to refuse its operation with. With fsync (the
+    /// default) the kept file and the directories leading to it are synced
+    /// before the caller removes or truncates the original.
     fn trash_stage(&self, plan: KeepPlan) -> Result<Staged, i32> {
         let Some(trash) = self.config.trash.as_deref() else {
-            return Ok(Staged {
-                plan,
-                stamp: None,
-                charged: 0,
-            });
+            return Ok(Staged { plan, stamp: None });
         };
         let stamp = self.trash_new_stamp(trash);
         {
-            let mut guard = self.trash_entries.lock();
+            let mut guard = self.trash_shared.entries.lock();
             let entries = guard.get_or_insert_with(|| trash_load(trash));
             trash_consume_expired(trash, entries);
             let max = self.config.trash_max;
             if max > 0 {
-                let kept = TrashHolding::of(entries);
-                let fits = kept.fixed_bytes() + plan.size <= max || kept.fixed_count() == 0;
-                if !fits {
+                let mut kept = TrashHolding::of(entries);
+                let fits =
+                    |k: &TrashHolding| k.fixed_bytes() + plan.size <= max || k.fixed_count() == 0;
+                // The new entry fits only if some entries not yet classified
+                // turn out to be in git: wait for the classifying thread
+                // (it runs git, this request never does), at most
+                // CLASSIFY_WAIT. Only a removal that would otherwise be
+                // refused waits.
+                let deadline = std::time::Instant::now() + CLASSIFY_WAIT;
+                while !fits(&kept)
+                    && kept.unclassified.0 > 0
+                    && kept.precious.1 + plan.size <= max
+                    && std::time::Instant::now() < deadline
+                {
+                    drop(guard);
+                    let mut rounds = self.trash_shared.rounds.lock();
+                    let seen = *rounds;
+                    self.trash_shared.notify(false);
+                    while *rounds == seen && std::time::Instant::now() < deadline {
+                        self.trash_shared
+                            .round_done
+                            .wait_until(&mut rounds, deadline);
+                    }
+                    drop(rounds);
+                    guard = self.trash_shared.entries.lock();
+                    let entries = guard.get_or_insert_with(|| trash_load(trash));
+                    trash_make_room(trash, entries, plan.size, max);
+                    kept = TrashHolding::of(entries);
+                }
+                let entries = guard.get_or_insert_with(|| trash_load(trash));
+                if !fits(&kept) {
                     warn!(
-                        "trash: keeping {} ({} bytes) does not fit in trash_max={}: the trash holds {} tracked entries ({} bytes) and {} unclassified ones ({} bytes), never evicted, and {} evictable ones ({} bytes); the removal is refused (ENOSPC). The owner clears it with `worktree trash --empty NAME` (audited), or entries leave by expiry",
+                        "trash: full: keeping {} ({} bytes) needs {} bytes more than trash_max={} allows; the trash holds {} precious entries ({} bytes, content not in git) and {} not yet classified ({} bytes), which are never evicted, and {} whose content is in git ({} bytes); the removal is refused (ENOSPC)",
                         String::from_utf8_lossy(&plan.rel),
                         plan.size,
+                        kept.short_by(plan.size, max),
                         max,
-                        kept.tracked.0,
-                        kept.tracked.1,
+                        kept.precious.0,
+                        kept.precious.1,
                         kept.unclassified.0,
                         kept.unclassified.1,
-                        kept.evictable.0,
-                        kept.evictable.1
+                        kept.in_git.0,
+                        kept.in_git.1
                     );
                     trash_log_refused(trash, &plan.rel, plan.size, max, &kept);
+                    drop(guard);
+                    // Content may have been committed since: check again.
+                    self.trash_shared.notify(true);
                     return Err(libc::ENOSPC);
                 }
                 trash_make_room(trash, entries, plan.size, max);
             }
-            entries.insert(
+            guard.get_or_insert_with(|| trash_load(trash)).insert(
                 stamp.clone(),
                 TrashEntry {
                     bytes: plan.size,
                     rel: plan.rel.clone(),
                     class: None,
-                    tried: false,
                 },
             );
         }
         let dir = std::path::Path::new(trash).join(&stamp);
         let dst = dir.join(OsStr::from_bytes(&plan.rel));
-        let made = (|| -> std::io::Result<u64> {
+        let sync = self.config.fsync;
+        let made = (|| -> std::io::Result<()> {
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             match plan.kind {
-                KeepKind::Link => std::fs::hard_link(&plan.src, &dst).map(|_| 0),
+                KeepKind::Link => std::fs::hard_link(&plan.src, &dst)?,
                 KeepKind::Symlink => {
                     let target = std::fs::read_link(&plan.src)?;
                     std::os::unix::fs::symlink(target, &dst)?;
-                    Ok(crate::quota::INODE_COST)
                 }
-                KeepKind::Copy => trash_copy_regular(&plan.src, &dst, plan.ident)
-                    .map(|n| crate::quota::size_charge(n) + crate::quota::INODE_COST),
+                KeepKind::Copy => {
+                    trash_copy_regular(&plan.src, &dst, plan.ident, sync)?;
+                }
             }
+            if sync {
+                trash_sync_dirs(std::path::Path::new(trash), &dst)?;
+            }
+            Ok(())
         })();
         match made {
-            Ok(charged) => {
-                crate::quota::charge(charged);
-                Ok(Staged {
-                    plan,
-                    stamp: Some(stamp),
-                    charged,
-                })
-            }
+            Ok(()) => Ok(Staged {
+                plan,
+                stamp: Some(stamp),
+            }),
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);
-                if let Some(entries) = self.trash_entries.lock().as_mut() {
+                if let Some(entries) = self.trash_shared.entries.lock().as_mut() {
                     entries.remove(&stamp);
                 }
                 warn!(
@@ -642,10 +675,9 @@ impl OverlayFs {
     fn trash_discard(&self, staged: Staged) {
         if let (Some(trash), Some(stamp)) = (self.config.trash.as_deref(), staged.stamp) {
             let _ = std::fs::remove_dir_all(std::path::Path::new(trash).join(&stamp));
-            if let Some(entries) = self.trash_entries.lock().as_mut() {
+            if let Some(entries) = self.trash_shared.entries.lock().as_mut() {
                 entries.remove(&stamp);
             }
-            crate::quota::release(staged.charged);
         }
     }
 
@@ -654,7 +686,8 @@ impl OverlayFs {
     /// wall clock stepping backwards (the ns part) cannot reorder them,
     /// across remounts too.
     fn trash_new_stamp(&self, trash: &str) -> String {
-        self.trash_entries
+        self.trash_shared
+            .entries
             .lock()
             .get_or_insert_with(|| trash_load(trash));
         let ns = std::time::SystemTime::now()
@@ -675,9 +708,6 @@ impl OverlayFs {
         if self.config.trash.is_none() {
             return Ok(None);
         }
-        // Entries still unclassified count as tracked (never evicted): the
-        // previous removals' are classified first, with no lock held.
-        self.trash_classify_pending(false);
         let plan = {
             let mut inner = self.inner.write();
             let Some(node_id) = inner.do_lookup_file(parent, Some(name), &self.config) else {
@@ -739,221 +769,33 @@ impl OverlayFs {
     /// Before a truncation of the caller's own (upper-only) file to
     /// NEW_SIZE (None: O_TRUNC): keep a copy of its content. The plan is
     /// taken under the read lock; the copy is made after it is dropped.
-    fn trash_before_truncate(&self, ino: u64, new_size: Option<u64>) -> Result<(), i32> {
+    /// The caller discards the returned entry when its truncation fails.
+    fn trash_before_truncate(
+        &self,
+        ino: u64,
+        new_size: Option<u64>,
+    ) -> Result<Option<Staged>, i32> {
         if self.config.trash.is_none() {
-            return Ok(());
+            return Ok(None);
         }
-        self.trash_classify_pending(true);
         let plan = {
             let inner = self.inner.read();
             let Some(nid) = inner.lookup_node_id(ino) else {
-                return Ok(());
+                return Ok(None);
             };
             if !self.upper_file(&inner, nid) {
-                return Ok(());
+                return Ok(None);
             }
             let size = self.upper_size(&inner, nid);
             if size == 0 || new_size.is_some_and(|n| n >= size) {
-                return Ok(());
+                return Ok(None);
             }
             self.trash_plan(&inner, nid, true)?
         };
-        if let Some(plan) = plan {
-            self.trash_stage(plan)?;
+        match plan {
+            Some(plan) => self.trash_stage(plan).map(Some),
+            None => Ok(None),
         }
-        Ok(())
-    }
-
-    /// Decide the class of the trash entries made since the last call, with
-    /// no inode lock held (git never runs under it: a git directory inside
-    /// the mount makes git issue requests to this mount). Tracked or not is
-    /// decided against the index as it is right after the removal (a later
-    /// `git rm --cached` does not make a changed tracked file evictable) and
-    /// recorded on the entry (an xattr; survives a remount). Ignored vs
-    /// untracked only orders the evictable entries: decided when the trash
-    /// is over half of trash_max. A git directory that resolves inside the
-    /// mount is never handed to git: its entries are kept as tracked.
-    ///
-    /// MAY_RESOLVE: symlinks in the git directory's path may be resolved
-    /// (lookups that can enter this mount). False while the kernel may hold
-    /// a directory lock of this mount for the caller's request (before an
-    /// unlink or rename): a lookup through that directory would wait for
-    /// it. Without a verdict cached from an earlier call, classification
-    /// then waits for a later call.
-    fn trash_classify_pending(&self, may_resolve: bool) {
-        let (Some(trash), max) = (self.config.trash.as_deref(), self.config.trash_max) else {
-            return;
-        };
-        if max == 0 {
-            return;
-        }
-        // One classifier at a time; a second caller waits for it (no inode
-        // lock is held here) and then takes what is still pending.
-        let _one = self.trash_classifying.lock();
-        let (unknown, split, pressure) = {
-            let mut guard = self.trash_entries.lock();
-            let Some(entries) = guard.as_mut() else {
-                return;
-            };
-            let unknown: Vec<(String, Vec<u8>)> = entries
-                .iter_mut()
-                .filter(|(_, e)| e.class.is_none() && !e.tried)
-                .map(|(k, e)| (k.clone(), e.rel.clone()))
-                .collect();
-            let pressure = trash_bytes(entries).saturating_mul(2) > max;
-            let split: Vec<(String, Vec<u8>)> = if pressure {
-                entries
-                    .iter()
-                    .filter(|(_, e)| e.class == Some(TrashClass::NotTracked))
-                    .map(|(k, e)| (k.clone(), e.rel.clone()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            (unknown, split, pressure)
-        };
-        if unknown.is_empty() && split.is_empty() {
-            return;
-        }
-        // The .git file and the .gitignore files, read from the layers under
-        // a short read lock (small files only, no git).
-        let (gitdir, gitignores) = {
-            let inner = self.inner.read();
-            let gitdir = self.trash_gitdir(&inner);
-            let mut gis = Vec::new();
-            if pressure && matches!(gitdir, Ok(Some(_))) {
-                let mut dirs = std::collections::BTreeSet::new();
-                for (_, rel) in unknown.iter().chain(split.iter()) {
-                    let mut d = std::path::Path::new(OsStr::from_bytes(rel)).parent();
-                    while let Some(p) = d {
-                        dirs.insert(p.to_path_buf());
-                        d = p.parent();
-                    }
-                }
-                for d in dirs {
-                    let gi = d.join(".gitignore");
-                    if let Some(bytes) = layer_read(&inner, gi.as_os_str().as_bytes()) {
-                        gis.push((gi, bytes));
-                    }
-                }
-            }
-            (gitdir, gis)
-        };
-        let inside = match &gitdir {
-            Ok(Some(g)) => match self.gitdir_inside_mount(g, may_resolve) {
-                Some(v) => v,
-                None => return,
-            },
-            _ => false,
-        };
-        let gitdir = match gitdir {
-            Ok(Some(g)) if inside => {
-                warn!(
-                    "trash: the git directory {} is inside the mount; git is never run on it and the trash entries are kept as tracked",
-                    g.display()
-                );
-                Err(())
-            }
-            other => other,
-        };
-        let mut set: Vec<(String, Option<TrashClass>)> = Vec::new();
-        let rels: Vec<Vec<u8>> = unknown.iter().map(|(_, r)| r.clone()).collect();
-        for ((stamp, _), t) in unknown.iter().zip(index_tracked(&gitdir, trash, &rels)) {
-            set.push((
-                stamp.clone(),
-                t.map(|t| {
-                    if t {
-                        TrashClass::Tracked
-                    } else {
-                        TrashClass::NotTracked
-                    }
-                }),
-            ));
-        }
-        let mut split = split;
-        if pressure {
-            split.extend(
-                unknown
-                    .iter()
-                    .zip(set.iter())
-                    .filter(|(_, (_, c))| *c == Some(TrashClass::NotTracked))
-                    .map(|(u, _)| u.clone()),
-            );
-        }
-        if !split.is_empty() {
-            let rels: Vec<Vec<u8>> = split.iter().map(|(_, r)| r.clone()).collect();
-            for ((stamp, _), c) in
-                split
-                    .iter()
-                    .zip(ignore_classify(&gitdir, trash, &rels, &gitignores))
-            {
-                if c.is_some() {
-                    set.push((stamp.clone(), c));
-                }
-            }
-        }
-        let mut guard = self.trash_entries.lock();
-        let Some(entries) = guard.as_mut() else {
-            return;
-        };
-        for (stamp, c) in set {
-            if let Some(e) = entries.get_mut(&stamp) {
-                e.tried = true;
-                if let Some(c) = c {
-                    e.class = Some(c);
-                    trash_store_class(trash, &stamp, c);
-                }
-            }
-        }
-    }
-
-    /// The worktree's git directory, from the root `.git` file of the
-    /// layers: Ok(None) without a root `.git` (nothing is tracked), Err when
-    /// it is not a `gitdir:` file. The path is kept as bytes.
-    fn trash_gitdir(&self, inner: &OverlayInner) -> Result<Option<std::path::PathBuf>, ()> {
-        let Some(dotgit) = layer_read(inner, b".git") else {
-            return Ok(None);
-        };
-        let text = dotgit.trim_ascii();
-        let Some(gitdir) = text.strip_prefix(b"gitdir:").map(|s| s.trim_ascii()) else {
-            warn!(
-                "trash: the root .git is not a `gitdir:` file; trash entries are kept as tracked"
-            );
-            return Err(());
-        };
-        let gitdir = std::path::Path::new(OsStr::from_bytes(gitdir));
-        Ok(Some(match self.config.mountpoint.as_deref() {
-            Some(m) if gitdir.is_relative() => std::path::Path::new(m).join(gitdir),
-            _ => gitdir.to_path_buf(),
-        }))
-    }
-
-    /// Whether GITDIR is the mount or below it: lexically (`..` resolved
-    /// against the path, no filesystem access) and, when it exists outside
-    /// the mount lexically, after resolving symlinks (called with no inode
-    /// lock held: the resolution may look up names in this mount).
-    /// The verdict after resolving symlinks is cached per git directory;
-    /// None: not known and MAY_RESOLVE is false.
-    fn gitdir_inside_mount(&self, gitdir: &std::path::Path, may_resolve: bool) -> Option<bool> {
-        let Some(mnt) = self.config.mountpoint.as_deref() else {
-            return Some(false);
-        };
-        let mnt = lexical_normalize(std::path::Path::new(mnt));
-        if lexical_normalize(gitdir).starts_with(&mnt) {
-            return Some(true);
-        }
-        let mut cached = self.gitdir_verdict.lock();
-        if let Some((g, v)) = cached.as_ref()
-            && g == gitdir
-        {
-            return Some(*v);
-        }
-        if !may_resolve {
-            return None;
-        }
-        let v = std::fs::canonicalize(gitdir).is_ok_and(|p| p.starts_with(&mnt));
-        *cached = Some((gitdir.to_path_buf(), v));
-        Some(v)
     }
 
     /// A protected entry: NAME directly below the mount root (FUSE inode 1).
@@ -1015,10 +857,11 @@ impl OverlayFs {
     }
 
     /// The max_upper_bytes charge the removal of the upper file behind
-    /// NODE_ID gives back: its whole charge when this is its last link and
-    /// the trash does not keep the inode (KEPT_BY_LINK), else nothing.
-    fn removal_release(&self, inner: &OverlayInner, node_id: NodeId, kept_by_link: bool) -> u64 {
-        if !crate::quota::active() || kept_by_link {
+    /// NODE_ID gives back: its whole charge when this is its last link in
+    /// the upper (a link the trash makes is the trash's, not counted by
+    /// max_upper_bytes), else nothing. Called before the trash links it.
+    fn removal_release(&self, inner: &OverlayInner, node_id: NodeId) -> u64 {
+        if !crate::quota::active() {
             return 0;
         }
         use std::os::unix::fs::MetadataExt;
@@ -1077,7 +920,7 @@ impl OverlayFs {
         {
             let _ = notifier.inval_inode(INodeNo(fuse_ino), 0, 0);
         }
-        self.trash_classify_pending(true);
+        self.trash_shared.notify(false);
     }
 
     /// do_rm under the write lock. None: the file changed since PRE was
@@ -1147,6 +990,7 @@ impl OverlayFs {
             return Some(Err(e.0));
         }
 
+        let release = self.removal_release(&inner, node_id);
         let staged = if keep {
             match self.trash_keep_locked(&inner, node_id, pre) {
                 Ok(s) => s,
@@ -1157,10 +1001,6 @@ impl OverlayFs {
             discard(pre);
             None
         };
-        let kept_by_link = staged
-            .as_ref()
-            .is_some_and(|s| s.stamp.is_some() && s.plan.kind == KeepKind::Link);
-        let release = self.removal_release(&inner, node_id, kept_by_link);
         if let Err(e) = inner.hide_node(node_id, true) {
             discard(staged);
             return Some(Err(e.0));
@@ -2644,14 +2484,6 @@ impl Filesystem for OverlayFs {
         _flags: Option<fuser::BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        // A truncation that shrinks the caller's own (upper-only) file keeps
-        // its old content in the trash first (copy-on-truncate).
-        if let Some(new_size) = size {
-            if let Err(e) = self.trash_before_truncate(u64::from(ino), Some(new_size)) {
-                reply.error(Errno::from_i32(e));
-                return;
-            }
-        }
         // The mount root's own mode and owner: a chmod 0 of the root made
         // the whole upper unreadable (the protected entries with it).
         if !self.config.protect.is_empty()
@@ -2669,27 +2501,47 @@ impl Filesystem for OverlayFs {
         }
         let ino = u64::from(ino);
         debug!("setattr(ino={})", ino);
+        // A truncation that shrinks the caller's own (upper-only) file keeps
+        // its old content in the trash first (copy-on-truncate), after the
+        // checks above: a refused truncation keeps nothing, and a failure
+        // below discards the entry.
+        let mut trunc_staged: Option<Staged> = None;
+        if let Some(new_size) = size {
+            match self.trash_before_truncate(ino, Some(new_size)) {
+                Ok(st) => trunc_staged = st,
+                Err(e) => {
+                    reply.error(Errno::from_i32(e));
+                    return;
+                }
+            }
+        }
+        macro_rules! bail {
+            ($e:expr) => {{
+                if let Some(s) = trunc_staged.take() {
+                    self.trash_discard(s);
+                }
+                reply.error($e);
+                return;
+            }};
+        }
         let mut inner = self.inner.write();
 
         let node_id = match inner.resolve_node(ino) {
             Ok(id) => id,
             Err(e) => {
-                reply.error(Errno::from_i32(e.0));
-                return;
+                bail!(Errno::from_i32(e.0));
             }
         };
 
         if let Err(e) = inner.get_node_up(node_id) {
-            reply.error(Errno::from_i32(e.0));
-            return;
+            bail!(Errno::from_i32(e.0));
         }
 
         let path = inner.node_path(node_id);
         let (_node, layer) = match inner.node_and_layer(node_id) {
             Ok(v) => v,
             Err(e) => {
-                reply.error(Errno::from_i32(e.0));
-                return;
+                bail!(Errno::from_i32(e.0));
             }
         };
 
@@ -2768,8 +2620,7 @@ impl Filesystem for OverlayFs {
                 }
             };
             if let Err(e) = result {
-                reply.error(Errno::from_i32(e.0));
-                return;
+                bail!(Errno::from_i32(e.0));
             }
         }
 
@@ -2827,13 +2678,11 @@ impl Filesystem for OverlayFs {
                         sxattr::lsetxattr(&full_path, xattr_name, override_val.as_bytes(), 0)
                     };
                     if let Err(e) = result {
-                        reply.error(Errno::from_i32(e.0));
-                        return;
+                        bail!(Errno::from_i32(e.0));
                     }
                 }
                 Err(e) => {
-                    reply.error(Errno::from_i32(e.0));
-                    return;
+                    bail!(Errno::from_i32(e.0));
                 }
             }
         } else {
@@ -2849,8 +2698,7 @@ impl Filesystem for OverlayFs {
                     }
                 };
                 if let Err(e) = result {
-                    reply.error(Errno::from_i32(e.0));
-                    return;
+                    bail!(Errno::from_i32(e.0));
                 }
             }
 
@@ -2876,8 +2724,7 @@ impl Filesystem for OverlayFs {
                     }
                 };
                 if let Err(e) = result {
-                    reply.error(Errno::from_i32(e.0));
-                    return;
+                    bail!(Errno::from_i32(e.0));
                 }
             }
         }
@@ -2898,8 +2745,7 @@ impl Filesystem for OverlayFs {
             ) {
                 Ok(t) => t,
                 Err(e) => {
-                    reply.error(Errno::from_i32(e));
-                    return;
+                    bail!(Errno::from_i32(e));
                 }
             };
             let result = if fd >= 0 {
@@ -2917,8 +2763,7 @@ impl Filesystem for OverlayFs {
                 }
             };
             if let Err(e) = result {
-                reply.error(Errno::from_i32(e.0));
-                return;
+                bail!(Errno::from_i32(e.0));
             }
             match (
                 before,
@@ -2937,8 +2782,7 @@ impl Filesystem for OverlayFs {
             }
             if fd >= 0 {
                 if let Err(e) = clear_suid_sgid(fd) {
-                    reply.error(Errno::from_i32(e.0));
-                    return;
+                    bail!(Errno::from_i32(e.0));
                 }
             }
         }
@@ -3359,8 +3203,12 @@ impl Filesystem for OverlayFs {
         // A file the rename replaces leaves the upper layer: keep it (a
         // copy is made with no lock held, see trash_prestage), and give
         // back its max_upper_bytes charge.
+        // RENAME_EXCHANGE removes nothing: no trash entry, nothing released.
         let mut release = 0;
-        if self.config.trash.is_some() || crate::quota::active() {
+        let mut rename_staged: Option<Staged> = None;
+        if (self.config.trash.is_some() || crate::quota::active())
+            && flags.bits() & libc::RENAME_EXCHANGE == 0
+        {
             let mut done = false;
             for _ in 0..8 {
                 let pre = match self.trash_prestage(u64::from(newparent), newname.as_bytes()) {
@@ -3389,6 +3237,9 @@ impl Filesystem for OverlayFs {
                     done = true;
                     break;
                 }
+                if !inner.nodes.get(&target).is_some_and(|n| n.is_dir()) {
+                    release = self.removal_release(&inner, target);
+                }
                 let staged = if self.upper_file(&inner, target) {
                     match self.trash_keep_locked(&inner, target, pre) {
                         Ok(s) => s,
@@ -3404,12 +3255,7 @@ impl Filesystem for OverlayFs {
                     }
                     None
                 };
-                let kept_by_link = staged
-                    .as_ref()
-                    .is_some_and(|s| s.stamp.is_some() && s.plan.kind == KeepKind::Link);
-                if !inner.nodes.get(&target).is_some_and(|n| n.is_dir()) {
-                    release = self.removal_release(&inner, target, kept_by_link);
-                }
+                rename_staged = staged;
                 done = true;
                 break;
             }
@@ -3421,6 +3267,17 @@ impl Filesystem for OverlayFs {
                 reply.error(Errno::EAGAIN);
                 return;
             }
+        }
+        // A rename that fails after the target was kept leaves no trash
+        // entry: every refusal below discards it.
+        macro_rules! bail {
+            ($e:expr) => {{
+                if let Some(s) = rename_staged.take() {
+                    self.trash_discard(s);
+                }
+                reply.error($e);
+                return;
+            }};
         }
         let parent = u64::from(parent);
         let newparent = u64::from(newparent);
@@ -3437,20 +3294,17 @@ impl Filesystem for OverlayFs {
 
         let mut inner = self.inner.write();
         if newname_bytes.len() > inner.get_fs_namemax() {
-            reply.error(Errno::ENAMETOOLONG);
-            return;
+            bail!(Errno::ENAMETOOLONG);
         }
 
         let src_id = match inner.do_lookup_file(parent, Some(name_bytes), &self.config) {
             Some(id) => id,
             None => {
-                reply.error(Errno::ENOENT);
-                return;
+                bail!(Errno::ENOENT);
             }
         };
         if inner.is_whiteout_or_missing(&src_id) {
-            reply.error(Errno::ENOENT);
-            return;
+            bail!(Errno::ENOENT);
         }
 
         if let Some(node) = inner.nodes.get(&src_id)
@@ -3460,43 +3314,36 @@ impl Filesystem for OverlayFs {
             let node = match inner.node(&src_id) {
                 Ok(n) => n,
                 Err(e) => {
-                    reply.error(Errno::from_i32(e.0));
-                    return;
+                    bail!(Errno::from_i32(e.0));
                 }
             };
             if node.layer_idx > 0 || node.last_layer_idx > 0 {
-                reply.error(Errno::from_i32(libc::EXDEV));
-                return;
+                bail!(Errno::from_i32(libc::EXDEV));
             }
         }
 
         if let Err(e) = inner.get_node_up(src_id) {
-            reply.error(Errno::from_i32(e.0));
-            return;
+            bail!(Errno::from_i32(e.0));
         }
 
         let sparent_id = match inner.do_lookup_file(parent, None, &self.config) {
             Some(id) => id,
             None => {
-                reply.error(Errno::ENOENT);
-                return;
+                bail!(Errno::ENOENT);
             }
         };
         if let Err(e) = inner.get_node_up(sparent_id) {
-            reply.error(Errno::from_i32(e.0));
-            return;
+            bail!(Errno::from_i32(e.0));
         }
 
         let dparent_id = match inner.do_lookup_file(newparent, None, &self.config) {
             Some(id) => id,
             None => {
-                reply.error(Errno::ENOENT);
-                return;
+                bail!(Errno::ENOENT);
             }
         };
         if let Err(e) = inner.get_node_up(dparent_id) {
-            reply.error(Errno::from_i32(e.0));
-            return;
+            bail!(Errno::from_i32(e.0));
         }
 
         let upper_fd = inner.layers[0].ds.root_fd();
@@ -3508,8 +3355,7 @@ impl Filesystem for OverlayFs {
             && !inner.is_whiteout_or_missing(&dst_id)
         {
             if flags & 1 != 0 {
-                reply.error(Errno::EEXIST);
-                return;
+                bail!(Errno::EEXIST);
             }
 
             if flags & 2 == 0
@@ -3524,8 +3370,7 @@ impl Filesystem for OverlayFs {
                         .values()
                         .any(|cid| inner.nodes.get(cid).map(|c| !c.hidden).unwrap_or(false));
                     if has_visible {
-                        reply.error(Errno::from_i32(libc::ENOTEMPTY));
-                        return;
+                        bail!(Errno::from_i32(libc::ENOTEMPTY));
                     }
                 }
                 // Clean up any remaining files (whiteouts, hidden entries) on
@@ -3551,15 +3396,13 @@ impl Filesystem for OverlayFs {
         let (_src_guard, src_dirfd, c_old) = match safe_parent(upper_fd, &src_path) {
             Ok(v) => v,
             Err(e) => {
-                reply.error(Errno::from_i32(e.0));
-                return;
+                bail!(Errno::from_i32(e.0));
             }
         };
         let (_dst_guard, dst_dirfd, c_new) = match safe_parent(upper_fd, &new_path) {
             Ok(v) => v,
             Err(e) => {
-                reply.error(Errno::from_i32(e.0));
-                return;
+                bail!(Errno::from_i32(e.0));
             }
         };
         let rename_result = if flags != 0 {
@@ -3568,8 +3411,7 @@ impl Filesystem for OverlayFs {
             crate::sys::fs::renameat(src_dirfd, &c_old, dst_dirfd, &c_new)
         };
         if let Err(e) = rename_result {
-            reply.error(Errno::from_i32(e.0));
-            return;
+            bail!(Errno::from_i32(e.0));
         }
 
         let src_last_layer = match inner.nodes.get(&src_id) {
@@ -3602,22 +3444,19 @@ impl Filesystem for OverlayFs {
                     error!(
                         "RENAME_EXCHANGE: in-memory children missing after successful renameat2"
                     );
-                    reply.error(Errno::EIO);
-                    return;
+                    bail!(Errno::EIO);
                 }
             };
             let (src_name_old, src_parent_old) = match inner.nodes.get(&sid) {
                 Some(n) => (n.name.clone(), n.parent),
                 None => {
-                    reply.error(Errno::EIO);
-                    return;
+                    bail!(Errno::EIO);
                 }
             };
             let (dst_name_old, dst_parent_old) = match inner.nodes.get(&did) {
                 Some(n) => (n.name.clone(), n.parent),
                 None => {
-                    reply.error(Errno::EIO);
-                    return;
+                    bail!(Errno::EIO);
                 }
             };
 
@@ -3693,7 +3532,7 @@ impl Filesystem for OverlayFs {
             crate::quota::release(release);
         }
         reply.ok();
-        self.trash_classify_pending(true);
+        self.trash_shared.notify(false);
     }
 
     fn link(
@@ -3820,21 +3659,29 @@ impl Filesystem for OverlayFs {
         let ino = u64::from(ino);
         let flags_raw: i32 = flags.0;
         debug!("open(ino={}, flags={:#x})", ino, flags_raw);
-        // Taken before any lock (BusyLock::hold never waits).
-        let busy = match self.busy.hold() {
-            Ok(b) => b,
-            Err(e) => {
-                reply.error(Errno::from_i32(e));
-                return;
-            }
-        };
+        // Counted before any lock (BusyLock::hold never waits or fails).
+        let busy = self.busy.hold();
         // A truncating open of the caller's own (upper-only) file keeps its
-        // old content in the trash first (copy-on-truncate).
+        // old content in the trash first (copy-on-truncate); an open that
+        // fails below discards it.
+        let mut trunc_staged: Option<Staged> = None;
         if (flags_raw & libc::O_TRUNC) != 0 {
-            if let Err(e) = self.trash_before_truncate(ino, None) {
-                reply.error(Errno::from_i32(e));
-                return;
+            match self.trash_before_truncate(ino, None) {
+                Ok(st) => trunc_staged = st,
+                Err(e) => {
+                    reply.error(Errno::from_i32(e));
+                    return;
+                }
             }
+        }
+        macro_rules! bail {
+            ($e:expr) => {{
+                if let Some(s) = trunc_staged.take() {
+                    self.trash_discard(s);
+                }
+                reply.error($e);
+                return;
+            }};
         }
 
         let mut open_flags = flags_raw | libc::O_NOFOLLOW;
@@ -3856,15 +3703,13 @@ impl Filesystem for OverlayFs {
             let node_id = match inner.resolve_node(ino) {
                 Ok(id) => id,
                 Err(e) => {
-                    reply.error(Errno::from_i32(e.0));
-                    return;
+                    bail!(Errno::from_i32(e.0));
                 }
             };
             let node = match inner.node(&node_id) {
                 Ok(n) => n,
                 Err(e) => {
-                    reply.error(Errno::from_i32(e.0));
-                    return;
+                    bail!(Errno::from_i32(e.0));
                 }
             };
             let layer_idx = node.layer_idx;
@@ -3876,8 +3721,7 @@ impl Filesystem for OverlayFs {
                 let layer = match inner.layer(layer_idx) {
                     Ok(l) => l,
                     Err(e) => {
-                        reply.error(Errno::from_i32(e.0));
-                        return;
+                        bail!(Errno::from_i32(e.0));
                     }
                 };
                 let before = trunc_charge(layer, &path, flags_raw);
@@ -3902,8 +3746,7 @@ impl Filesystem for OverlayFs {
                         return;
                     }
                     Err(e) => {
-                        reply.error(Errno::from_i32(e.0));
-                        return;
+                        bail!(Errno::from_i32(e.0));
                     }
                 }
             }
@@ -3915,21 +3758,18 @@ impl Filesystem for OverlayFs {
         let node_id = match inner.resolve_node(ino) {
             Ok(id) => id,
             Err(e) => {
-                reply.error(Errno::from_i32(e.0));
-                return;
+                bail!(Errno::from_i32(e.0));
             }
         };
 
         if let Err(e) = inner.get_node_up(node_id) {
-            reply.error(Errno::from_i32(e.0));
-            return;
+            bail!(Errno::from_i32(e.0));
         }
         let path = inner.node_path(node_id);
         let (_node, layer) = match inner.node_and_layer(node_id) {
             Ok(v) => v,
             Err(e) => {
-                reply.error(Errno::from_i32(e.0));
-                return;
+                bail!(Errno::from_i32(e.0));
             }
         };
         let before = trunc_charge(layer, &path, flags_raw);
@@ -3946,7 +3786,7 @@ impl Filesystem for OverlayFs {
                 drop(inner);
                 self.reply_open_maybe_passthrough(ino, owned_fd, may_passthrough, busy, reply);
             }
-            Err(e) => reply.error(Errno::from_i32(e.0)),
+            Err(e) => bail!(Errno::from_i32(e.0)),
         }
     }
 
@@ -4376,13 +4216,7 @@ impl Filesystem for OverlayFs {
             reply.error(Errno::EPERM);
             return;
         }
-        let busy = match self.busy.hold() {
-            Ok(b) => b,
-            Err(e) => {
-                reply.error(Errno::from_i32(e));
-                return;
-            }
-        };
+        let busy = self.busy.hold();
         let parent = u64::from(parent);
         let name_bytes = name.as_bytes();
         debug!(
@@ -4566,14 +4400,8 @@ impl Filesystem for OverlayFs {
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let ino = u64::from(ino);
         debug!("opendir(ino={})", ino);
-        // Taken before the inode lock (BusyLock::hold never waits).
-        let busy = match self.busy.hold() {
-            Ok(b) => b,
-            Err(e) => {
-                reply.error(Errno::from_i32(e));
-                return;
-            }
-        };
+        // Counted before the inode lock (BusyLock::hold never waits or fails).
+        let busy = self.busy.hold();
         let mut inner = self.inner.write();
 
         if ino == u64::from(INodeNo::ROOT) {
@@ -5406,24 +5234,23 @@ struct KeepPlan {
     ident: (u64, u64, u64, i64, i64),
 }
 
-/// A trash entry made (and counted) whose operation may still fail: then removed again
-/// (trash_discard). STAMP None: nothing was kept (larger than trash_max).
+/// A trash entry made (and counted) whose operation may still fail: then
+/// removed again (trash_discard). STAMP None: nothing was kept.
 #[derive(Debug)]
 struct Staged {
     plan: KeepPlan,
     stamp: Option<String>,
-    /// Bytes charged to max_upper_bytes for it.
-    charged: u64,
 }
 
 /// Copy the regular file SRC to the new file DST (same mode), checking that
 /// SRC is still the file planned (IDENT: dev, ino) and regular. Opened with
 /// O_NONBLOCK and O_NOFOLLOW: nothing here can wait for another process.
-/// Returns the bytes copied.
+/// SYNC: the copy's data reaches the disk before this returns.
 fn trash_copy_regular(
     src: &std::path::Path,
     dst: &std::path::Path,
     ident: (u64, u64, u64, i64, i64),
+    sync: bool,
 ) -> std::io::Result<u64> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut from = std::fs::OpenOptions::new()
@@ -5439,11 +5266,30 @@ fn trash_copy_regular(
         .create_new(true)
         .mode(m.mode() & 0o7777)
         .open(dst)?;
-    std::io::copy(&mut from, &mut to)
+    let n = std::io::copy(&mut from, &mut to)?;
+    if sync {
+        to.sync_all()?;
+    }
+    Ok(n)
+}
+
+/// fsync the directories from DST's parent up to TRASH (the entry's new
+/// names), so an unclean reset after the original's removal finds the kept
+/// file.
+fn trash_sync_dirs(trash: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    let mut d = dst.parent();
+    while let Some(dir) = d {
+        std::fs::File::open(dir)?.sync_all()?;
+        if dir == trash {
+            break;
+        }
+        d = dir.parent();
+    }
+    Ok(())
 }
 
 /// Record an eviction (an entry removed to make room) in <trash>.log.
-fn trash_log_eviction(trash: &str, stamp: &str, bytes: u64, class: Option<TrashClass>) {
+fn trash_log_eviction(trash: &str, stamp: &str, bytes: u64) {
     use std::io::Write;
     if let Ok(mut log) = std::fs::OpenOptions::new()
         .create(true)
@@ -5452,17 +5298,13 @@ fn trash_log_eviction(trash: &str, stamp: &str, bytes: u64, class: Option<TrashC
     {
         let _ = writeln!(
             log,
-            "{{\"evicted\": \"{}\", \"bytes\": {}, \"class\": \"{}\"}}",
-            stamp,
-            bytes,
-            class_name(class)
+            "{{\"evicted\": \"{}\", \"bytes\": {}, \"class\": \"in-git\"}}",
+            stamp, bytes
         );
     }
     warn!(
-        "trash: evicted {} ({} bytes, {}) to stay within trash_max",
-        stamp,
-        bytes,
-        class_name(class)
+        "trash: evicted {} ({} bytes, its content is in git) to stay within trash_max",
+        stamp, bytes
     );
 }
 
@@ -5477,39 +5319,40 @@ fn trash_log_refused(trash: &str, rel: &[u8], bytes: u64, max: u64, kept: &Trash
     {
         let _ = writeln!(
             log,
-            "{{\"refused\": {:?}, \"bytes\": {}, \"trash_max\": {}, \"tracked\": [{}, {}], \"unclassified\": [{}, {}], \"evictable\": [{}, {}], \"clear\": \"worktree trash --empty NAME\"}}",
+            "{{\"refused\": {:?}, \"bytes\": {}, \"trash_max\": {}, \"short_by\": {}, \"precious\": [{}, {}], \"unclassified\": [{}, {}], \"in_git\": [{}, {}]}}",
             shown,
             bytes,
             max,
-            kept.tracked.0,
-            kept.tracked.1,
+            kept.short_by(bytes, max),
+            kept.precious.0,
+            kept.precious.1,
             kept.unclassified.0,
             kept.unclassified.1,
-            kept.evictable.0,
-            kept.evictable.1
+            kept.in_git.0,
+            kept.in_git.1
         );
     }
 }
 
-/// What the trash holds, as (count, bytes) per kind of entry.
+/// What the trash holds, as (count, bytes) per class of entry.
 struct TrashHolding {
-    tracked: (u64, u64),
+    precious: (u64, u64),
     unclassified: (u64, u64),
-    evictable: (u64, u64),
+    in_git: (u64, u64),
 }
 
 impl TrashHolding {
     fn of(entries: &TrashEntries) -> Self {
         let mut h = TrashHolding {
-            tracked: (0, 0),
+            precious: (0, 0),
             unclassified: (0, 0),
-            evictable: (0, 0),
+            in_git: (0, 0),
         };
         for e in entries.values() {
             let slot = match e.class {
-                Some(TrashClass::Tracked) => &mut h.tracked,
+                Some(TrashClass::InGit) => &mut h.in_git,
+                Some(TrashClass::Precious) => &mut h.precious,
                 None => &mut h.unclassified,
-                Some(_) => &mut h.evictable,
             };
             slot.0 += 1;
             slot.1 += e.bytes;
@@ -5517,35 +5360,31 @@ impl TrashHolding {
         h
     }
 
-    /// Entries never evicted (tracked, unclassified).
+    /// Entries never evicted (precious, unclassified).
     fn fixed_count(&self) -> u64 {
-        self.tracked.0 + self.unclassified.0
+        self.precious.0 + self.unclassified.0
     }
 
     fn fixed_bytes(&self) -> u64 {
-        self.tracked.1 + self.unclassified.1
+        self.precious.1 + self.unclassified.1
+    }
+
+    /// How many bytes an entry of BYTES lacks under MAX once every
+    /// evictable entry is gone.
+    fn short_by(&self, bytes: u64, max: u64) -> u64 {
+        (self.fixed_bytes() + bytes).saturating_sub(max)
     }
 }
 
-fn class_name(class: Option<TrashClass>) -> &'static str {
-    match class {
-        Some(TrashClass::Ignored) => "ignored",
-        Some(TrashClass::Untracked) => "untracked",
-        Some(TrashClass::Tracked) => "tracked",
-        Some(TrashClass::NotTracked) => "nottracked",
-        None => "unclassified",
-    }
-}
-
-/// How git sees a trash entry's path (trash_classify_pending).
+/// A trash entry's class (trash_classifier).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TrashClass {
-    Ignored,
-    Untracked,
-    Tracked,
-    /// Not in the index at removal; ignored or untracked is decided under
-    /// trash pressure (it only orders the evictable entries).
-    NotTracked,
+    /// Its content is a blob in the worktree's git repository: evictable,
+    /// oldest first.
+    InGit,
+    /// Its content is not in git (a changed tracked file, an untracked or
+    /// ignored file, a symlink, a special file): never evicted.
+    Precious,
 }
 
 /// One trash entry (a <ns>-<seq> directory holding one file at REL).
@@ -5554,63 +5393,34 @@ struct TrashEntry {
     bytes: u64,
     /// The overlay path, as bytes (names need not be UTF-8).
     rel: Vec<u8>,
-    /// Decided after the removal (trash_classify_pending), or read back
-    /// from the entry's xattr. None: not decided (yet).
+    /// None: not classified yet, or git failed or timed out (retried on the
+    /// next round): precious until then.
     class: Option<TrashClass>,
-    /// Classification was attempted in this process (a git that timed out
-    /// is not rerun for it on every operation).
-    tried: bool,
 }
 
-/// The order of eviction: git-ignored entries first, then untracked ones,
-/// both largest first (ties: the oldest). Tracked and unclassified entries
-/// are never evicted: None.
-fn evict_rank(e: &TrashEntry) -> Option<u8> {
-    match e.class {
-        Some(TrashClass::Ignored) => Some(0),
-        Some(TrashClass::Untracked | TrashClass::NotTracked) => Some(1),
-        Some(TrashClass::Tracked) | None => None,
-    }
-}
-
-/// Evict evictable entries until NEED more bytes fit in MAX, or none is
-/// left.
+/// Evict in-git entries, oldest first, until NEED more bytes fit in MAX or
+/// none is left. Precious and unclassified entries are never evicted.
 fn trash_make_room(trash: &str, entries: &mut TrashEntries, need: u64, max: u64) {
     while trash_bytes(entries) + need > max {
         let Some(stamp) = entries
             .iter()
-            .filter_map(|(k, e)| evict_rank(e).map(|r| (k, e, r)))
-            .min_by(|a, b| {
-                a.2.cmp(&b.2)
-                    .then_with(|| b.1.bytes.cmp(&a.1.bytes))
-                    .then_with(|| stamp_order(a.0, b.0))
-            })
-            .map(|(k, _, _)| k.clone())
+            .filter(|(_, e)| e.class == Some(TrashClass::InGit))
+            .min_by(|a, b| stamp_order(a.0, b.0))
+            .map(|(k, _)| k.clone())
         else {
             return;
         };
         let Some(e) = entries.remove(&stamp) else {
             return;
         };
-        // The kept inode's max_upper_bytes charge, given back when this was
-        // its last link.
-        let kept = std::path::Path::new(trash)
-            .join(&stamp)
-            .join(OsStr::from_bytes(&e.rel));
-        let given_back = std::fs::symlink_metadata(&kept)
-            .ok()
-            .filter(|m| std::os::unix::fs::MetadataExt::nlink(m) <= 1)
-            .map(|m| crate::quota::meta_charge(&m))
-            .unwrap_or(0);
         match std::fs::remove_dir_all(std::path::Path::new(trash).join(&stamp)) {
-            Ok(()) => trash_log_eviction(trash, &stamp, e.bytes, e.class),
+            Ok(()) => trash_log_eviction(trash, &stamp, e.bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => warn!(
                 "trash: evicting {} failed ({}); it is no longer counted",
                 stamp, err
             ),
         }
-        crate::quota::release(given_back);
     }
 }
 
@@ -5676,162 +5486,290 @@ fn trash_consume_expired(trash: &str, entries: &mut TrashEntries) {
     }
 }
 
-/// Every git run of the trash is bounded; it runs with no inode lock held,
-/// but a git directory on a stalled filesystem must not stall the request.
-const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Every git run of the classifier is bounded: a git directory on a
+/// stalled disk must not hold the classification of later entries forever.
+const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The index listing: (git dir, the index file's identity, its paths).
-type IndexListing = (
-    std::path::PathBuf,
-    Option<(u64, u64, i64, i64, i64, i64)>,
-    std::collections::HashSet<Vec<u8>>,
-);
-static TRASH_INDEX: parking_lot::Mutex<Option<IndexListing>> = parking_lot::Mutex::new(None);
+/// How often entries left unclassified (git failed or timed out) are
+/// retried.
+const CLASSIFY_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Whether the index holds each of RELS now: Some(true|false), or None when
-/// git did not answer within GIT_LIMIT. GITDIR: trash_gitdir's answer (Err:
-/// every path counts as tracked). The paths of the index are listed once
-/// (`git ls-files`) and reused while the index file keeps its identity
-/// (inode, size, mtime, ctime), so a removal costs a stat, not a git run.
-fn index_tracked(
-    gitdir: &Result<Option<std::path::PathBuf>, ()>,
-    trash: &str,
-    rels: &[Vec<u8>],
-) -> Vec<Option<bool>> {
-    let gitdir = match gitdir {
-        Ok(Some(g)) => g,
-        Ok(None) => return rels.iter().map(|_| Some(false)).collect(),
-        Err(()) => return rels.iter().map(|_| Some(true)).collect(),
-    };
-    use std::os::unix::fs::MetadataExt;
-    let index = gitdir.join("index");
-    let key = std::fs::metadata(&index).ok().map(|m| {
-        (
-            m.ino(),
-            m.size(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        )
-    });
-    let mut cache = TRASH_INDEX.lock();
-    if key.is_none() || cache.as_ref().map(|c| (&c.0, c.1)) != Some((gitdir, key)) {
-        match git_run(
-            gitdir,
-            std::path::Path::new(trash),
-            &["ls-files", "-z", "--cached"],
-            b"",
-            std::time::Instant::now() + GIT_LIMIT,
-        ) {
-            Ok((0, out)) => {
-                let set = out
-                    .split(|b| *b == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_vec())
-                    .collect();
-                *cache = Some((gitdir.clone(), key, set));
-            }
-            Ok(_) | Err(Some(_)) => return rels.iter().map(|_| Some(true)).collect(),
-            Err(None) => return rels.iter().map(|_| None).collect(),
-        }
-    }
-    let Some(listing) = cache.as_ref() else {
-        return rels.iter().map(|_| None).collect();
-    };
-    rels.iter().map(|r| Some(listing.2.contains(r))).collect()
+/// How long a removal that fits only once pending entries are classified
+/// waits for the classifying thread before it is refused.
+const CLASSIFY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The trash state shared by the requests and the classifying thread.
+struct TrashShared {
+    entries: parking_lot::Mutex<Option<TrashEntries>>,
+    /// (work is waiting, precious entries should be checked again).
+    wake: parking_lot::Mutex<(bool, bool)>,
+    cv: parking_lot::Condvar,
+    /// Classification rounds completed (waited on by a removal that only
+    /// fits once pending entries are classified).
+    rounds: parking_lot::Mutex<u64>,
+    round_done: parking_lot::Condvar,
+    trash: Option<String>,
+    mountpoint: Option<String>,
 }
 
-/// Ignored or untracked, for paths the index does not hold: `git
-/// check-ignore` on the worktree's git directory with a work tree holding
-/// only GITIGNORES (the `.gitignore` files of the paths' directories, read
-/// from the layers by the caller). A path git fails on (a path inside a
-/// submodule: exit 128) is tracked (evicted last); a timeout leaves it
-/// undecided.
-fn ignore_classify(
-    gitdir: &Result<Option<std::path::PathBuf>, ()>,
-    trash: &str,
-    rels: &[Vec<u8>],
-    gitignores: &[(std::path::PathBuf, Vec<u8>)],
-) -> Vec<Option<TrashClass>> {
-    let gitdir = match gitdir {
-        Ok(Some(g)) => g,
-        Ok(None) => return rels.iter().map(|_| Some(TrashClass::Untracked)).collect(),
-        Err(()) => return rels.iter().map(|_| Some(TrashClass::Tracked)).collect(),
-    };
-    static VIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let view = std::path::PathBuf::from(format!(
-        "{}.gitview-{}",
-        trash,
-        VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&view);
-    let made = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(&view)?;
-        for (gi, bytes) in gitignores {
-            if let Some(d) = gi.parent() {
-                std::fs::create_dir_all(view.join(d))?;
-            }
-            std::fs::write(view.join(gi), bytes)?;
+impl TrashShared {
+    fn new(trash: Option<String>, mountpoint: Option<String>) -> Self {
+        TrashShared {
+            entries: parking_lot::Mutex::new(None),
+            wake: parking_lot::Mutex::new((false, false)),
+            cv: parking_lot::Condvar::new(),
+            rounds: parking_lot::Mutex::new(0),
+            round_done: parking_lot::Condvar::new(),
+            trash,
+            mountpoint,
         }
-        Ok(())
-    })();
-    if let Err(e) = made {
-        warn!(
-            "trash: preparing {} failed ({}); the entries stay not-tracked (evicted as untracked)",
-            view.display(),
-            e
-        );
-        let _ = std::fs::remove_dir_all(&view);
-        return rels.iter().map(|_| None).collect();
     }
-    let deadline = std::time::Instant::now() + GIT_LIMIT;
-    let ask = |batch: &[Vec<u8>]| -> Result<std::collections::HashSet<Vec<u8>>, Option<i32>> {
-        let mut input = Vec::new();
-        for r in batch {
-            input.extend_from_slice(r);
-            input.push(0);
+
+    /// Wake the classifier (RECHECK: also check precious entries again,
+    /// after a refusal: content may have been committed since).
+    fn notify(&self, recheck: bool) {
+        let mut w = self.wake.lock();
+        w.0 = true;
+        w.1 |= recheck;
+        self.cv.notify_one();
+    }
+}
+
+/// Where the worktree's git objects are, for the classifier.
+enum GitdirState {
+    /// No root `.git`: nothing is in git.
+    None,
+    /// A `.git` that is not a `gitdir:` file, or a git directory inside the
+    /// mount (git there would issue requests to this mount): never asked.
+    Refused(String),
+    Dir(std::path::PathBuf),
+}
+
+/// The git directory named by `<mountpoint>/.git`, read through the mount
+/// (the classifier holds no lock of the daemon's; no request waits for it).
+fn trash_gitdir(mountpoint: &str) -> Result<GitdirState, ()> {
+    let dotgit = std::path::Path::new(mountpoint).join(".git");
+    let m = match std::fs::symlink_metadata(&dotgit) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(GitdirState::None),
+        Err(_) => return Err(()),
+    };
+    if !m.is_file() {
+        return Ok(GitdirState::Refused(format!(
+            "{} is not a `gitdir:` file",
+            dotgit.display()
+        )));
+    }
+    let text = std::fs::read(&dotgit).map_err(|_| ())?;
+    let Some(g) = text
+        .trim_ascii()
+        .strip_prefix(b"gitdir:")
+        .map(|s| s.trim_ascii())
+    else {
+        return Ok(GitdirState::Refused(format!(
+            "{} is not a `gitdir:` file",
+            dotgit.display()
+        )));
+    };
+    let g = std::path::Path::new(OsStr::from_bytes(g));
+    let g = if g.is_relative() {
+        std::path::Path::new(mountpoint).join(g)
+    } else {
+        g.to_path_buf()
+    };
+    let mnt = lexical_normalize(std::path::Path::new(mountpoint));
+    if lexical_normalize(&g).starts_with(&mnt)
+        || std::fs::canonicalize(&g).is_ok_and(|p| p.starts_with(&mnt))
+    {
+        return Ok(GitdirState::Refused(format!(
+            "the git directory {} is inside the mount",
+            g.display()
+        )));
+    }
+    Ok(GitdirState::Dir(g))
+}
+
+/// The classifying thread: woken after removals (and after a refusal),
+/// and every CLASSIFY_RETRY while entries are unclassified.
+fn trash_classifier(shared: Arc<TrashShared>) {
+    let (Some(trash), Some(mountpoint)) = (shared.trash.clone(), shared.mountpoint.clone()) else {
+        return;
+    };
+    let mut refused_logged = false;
+    loop {
+        let recheck = {
+            let mut w = shared.wake.lock();
+            if !w.0 {
+                let unknown = shared
+                    .entries
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|e| e.values().any(|e| e.class.is_none()));
+                if unknown {
+                    shared.cv.wait_for(&mut w, CLASSIFY_RETRY);
+                } else {
+                    shared.cv.wait(&mut w);
+                }
+            }
+            let r = w.1;
+            *w = (false, false);
+            r
+        };
+        // Every pass ends a round, classified or not (a waiting removal
+        // re-checks and stops waiting).
+        struct Round<'a>(&'a TrashShared);
+        impl Drop for Round<'_> {
+            fn drop(&mut self) {
+                *self.0.rounds.lock() += 1;
+                self.0.round_done.notify_all();
+            }
         }
-        let (_, out) = git_run(
-            gitdir,
-            &view,
-            &["check-ignore", "-z", "--stdin"],
-            &input,
-            deadline,
-        )?;
-        Ok(out
-            .split(|b| *b == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_vec())
-            .collect())
+        let _round = Round(&shared);
+        let todo: Vec<(String, Vec<u8>)> = {
+            let guard = shared.entries.lock();
+            let Some(entries) = guard.as_ref() else {
+                continue;
+            };
+            entries
+                .iter()
+                .filter(|(_, e)| {
+                    e.class.is_none() || (recheck && e.class == Some(TrashClass::Precious))
+                })
+                .map(|(k, e)| (k.clone(), e.rel.clone()))
+                .collect()
+        };
+        if todo.is_empty() {
+            continue;
+        }
+        let classes = match trash_gitdir(&mountpoint) {
+            Err(()) => continue, // .git unreadable now: retried
+            Ok(GitdirState::None) => todo.iter().map(|_| Some(TrashClass::Precious)).collect(),
+            Ok(GitdirState::Refused(why)) => {
+                if !refused_logged {
+                    warn!(
+                        "trash: {}; git is never run on it and every trash entry is precious",
+                        why
+                    );
+                    refused_logged = true;
+                }
+                todo.iter().map(|_| Some(TrashClass::Precious)).collect()
+            }
+            Ok(GitdirState::Dir(gitdir)) => trash_in_git(&gitdir, &trash, &todo),
+        };
+        let mut guard = shared.entries.lock();
+        let Some(entries) = guard.as_mut() else {
+            continue;
+        };
+        for ((stamp, _), c) in todo.iter().zip(classes) {
+            if let (Some(c), Some(e)) = (c, entries.get_mut(stamp)) {
+                if e.class != Some(c) {
+                    e.class = Some(c);
+                    trash_store_class(&trash, stamp, c);
+                }
+            }
+        }
+    }
+}
+
+/// For each entry (stamp, rel): Some(InGit) when its content is a blob in
+/// GITDIR's object store (`git hash-object` of the kept file, then `git
+/// cat-file --batch-check`), Some(Precious) when it is not (or is not a
+/// regular file), None when git failed or timed out (retried later).
+fn trash_in_git(
+    gitdir: &std::path::Path,
+    trash: &str,
+    todo: &[(String, Vec<u8>)],
+) -> Vec<Option<TrashClass>> {
+    let mut out: Vec<Option<TrashClass>> = vec![Some(TrashClass::Precious); todo.len()];
+    let mut idx = Vec::new();
+    let mut input = Vec::new();
+    for (i, (stamp, rel)) in todo.iter().enumerate() {
+        let path = std::path::Path::new(trash)
+            .join(stamp)
+            .join(OsStr::from_bytes(rel));
+        let bytes = path.as_os_str().as_bytes();
+        let regular = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+        if !regular || bytes.contains(&b'\n') {
+            continue;
+        }
+        input.extend_from_slice(bytes);
+        input.push(b'\n');
+        idx.push(i);
+    }
+    if idx.is_empty() {
+        return out;
+    }
+    let cwd = std::path::Path::new(trash);
+    let deadline = std::time::Instant::now() + GIT_LIMIT;
+    let hashes = match git_run(
+        gitdir,
+        cwd,
+        &["hash-object", "--no-filters", "--stdin-paths"],
+        &input,
+        deadline,
+    ) {
+        Ok((0, o)) => o,
+        _ => {
+            for &i in &idx {
+                out[i] = None;
+            }
+            return out;
+        }
     };
-    let classify = |ignored: &std::collections::HashSet<Vec<u8>>, r: &Vec<u8>| {
-        Some(if ignored.contains(r) {
-            TrashClass::Ignored
+    let hashes: Vec<&[u8]> = hashes
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
+    if hashes.len() != idx.len() {
+        for &i in &idx {
+            out[i] = None;
+        }
+        return out;
+    }
+    let mut q = Vec::new();
+    for h in &hashes {
+        q.extend_from_slice(h);
+        q.push(b'\n');
+    }
+    let answers = match git_run(
+        gitdir,
+        cwd,
+        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        &q,
+        deadline,
+    ) {
+        Ok((0, o)) => o,
+        _ => {
+            for &i in &idx {
+                out[i] = None;
+            }
+            return out;
+        }
+    };
+    let answers: Vec<&[u8]> = answers
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
+    if answers.len() != idx.len() {
+        for &i in &idx {
+            out[i] = None;
+        }
+        return out;
+    }
+    for (k, &i) in idx.iter().enumerate() {
+        out[i] = Some(if answers[k].ends_with(b" blob") {
+            TrashClass::InGit
         } else {
-            TrashClass::Untracked
-        })
-    };
-    let out = match ask(rels) {
-        Ok(ignored) => rels.iter().map(|r| classify(&ignored, r)).collect(),
-        Err(None) => rels.iter().map(|_| None).collect(),
-        Err(Some(_)) => rels
-            .iter()
-            .map(|r| match ask(std::slice::from_ref(r)) {
-                Ok(ignored) => classify(&ignored, r),
-                Err(Some(_)) => Some(TrashClass::Tracked),
-                Err(None) => None,
-            })
-            .collect(),
-    };
-    let _ = std::fs::remove_dir_all(&view);
+            TrashClass::Precious
+        });
+    }
     out
 }
 
 /// Run git on GITDIR with work tree WORKTREE, INPUT on stdin, killed at
 /// DEADLINE. Ok((exit code 0 or 1, stdout)); Err(Some(code)) when it
-/// failed, Err(None) when it did not finish in time. Never called with the
-/// inode lock held.
+/// failed, Err(None) when it did not finish in time. Only the classifying
+/// thread runs git, never a request.
 fn git_run(
     gitdir: &std::path::Path,
     worktree: &std::path::Path,
@@ -5843,7 +5781,6 @@ fn git_run(
     let mut child = std::process::Command::new("git")
         .args(args)
         .env("GIT_DIR", gitdir)
-        .env("GIT_WORK_TREE", worktree)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .current_dir(worktree)
         .stdin(std::process::Stdio::piped())
@@ -5891,7 +5828,7 @@ fn git_run(
                 return Ok((code, out));
             }
             Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(1))
+                std::thread::sleep(std::time::Duration::from_millis(10))
             }
             _ => {
                 let _ = child.kill();
@@ -5914,17 +5851,23 @@ fn stamp_seq(stamp: &str) -> Option<u64> {
     stamp.split_once('-').and_then(|(_, s)| s.parse().ok())
 }
 
-const TRASH_CLASS_XATTR: &str = "user.overlayfs-pipeline.trash-class";
+/// The xattr on an entry's directory recording its class (`in-git` or
+/// `precious`), read back at a remount. Unclassified entries have none.
+const TRASH_CLASS_XATTR: &str = "user.trash.class";
 
-/// Record CLASS on the entry's directory (an xattr), so a remount reads the
-/// class decided at removal time. Where xattrs are not supported the entry
-/// is unclassified after a remount (classified again).
+fn class_name(class: TrashClass) -> &'static str {
+    match class {
+        TrashClass::InGit => "in-git",
+        TrashClass::Precious => "precious",
+    }
+}
+
 fn trash_store_class(trash: &str, stamp: &str, class: TrashClass) {
     let path = std::path::Path::new(trash).join(stamp);
     if let Err(e) = sxattr::lsetxattr(
         path.as_os_str().as_bytes(),
         TRASH_CLASS_XATTR,
-        class_name(Some(class)).as_bytes(),
+        class_name(class).as_bytes(),
         0,
     ) {
         warn!(
@@ -5939,62 +5882,10 @@ fn trash_load_class(dir: &std::path::Path) -> Option<TrashClass> {
     let mut buf = [0u8; 16];
     let n = sxattr::lgetxattr(dir.as_os_str().as_bytes(), TRASH_CLASS_XATTR, &mut buf).ok()?;
     match &buf[..n] {
-        b"ignored" => Some(TrashClass::Ignored),
-        b"untracked" => Some(TrashClass::Untracked),
-        b"tracked" => Some(TrashClass::Tracked),
-        b"nottracked" => Some(TrashClass::NotTracked),
+        b"in-git" => Some(TrashClass::InGit),
+        b"precious" => Some(TrashClass::Precious),
         _ => None,
     }
-}
-
-/// The content of the regular file REL as the mount shows it, read from
-/// the layers directly (top first; whiteouts and opaque directories hide
-/// the layers below). Only for small metadata files (.git, .gitignore).
-fn layer_read(inner: &OverlayInner, rel: &[u8]) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let (dir, name) = match rel.iter().rposition(|b| *b == b'/') {
-        Some(i) => (&rel[..i], &rel[i + 1..]),
-        None => (&b"."[..], rel),
-    };
-    for layer in &inner.layers {
-        let mut wh = if dir == b"." {
-            Vec::new()
-        } else {
-            [dir, b"/"].concat()
-        };
-        wh.extend_from_slice(b".wh.");
-        wh.extend_from_slice(name);
-        if matches!(layer.ds.file_exists(&wh), Ok(true)) {
-            return None;
-        }
-        if let Ok(st) = layer
-            .ds
-            .statat(rel, libc::AT_SYMLINK_NOFOLLOW, libc::STATX_TYPE)
-        {
-            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                return None; // a whiteout device, a directory, a symlink
-            }
-            let fd = layer
-                .ds
-                .openat(rel, libc::O_RDONLY | libc::O_NOFOLLOW, 0)
-                .ok()?;
-            let mut out = Vec::new();
-            std::fs::File::from(fd.into_owned())
-                .take(1 << 20)
-                .read_to_end(&mut out)
-                .ok()?;
-            return Some(out);
-        }
-        if dir != b"."
-            && matches!(
-                crate::whiteout::is_directory_opaque(layer.ds.as_ref(), dir),
-                Ok(true)
-            )
-        {
-            return None;
-        }
-    }
-    None
 }
 
 /// The trash's entries (<ns>-<seq> directories): their bytes, the path of
@@ -6048,7 +5939,6 @@ fn trash_scan(trash: &str) -> TrashEntries {
                         bytes,
                         rel: rel.unwrap_or_default(),
                         class,
-                        tried: false,
                     },
                 );
             }
@@ -6076,57 +5966,48 @@ mod review_tests {
             bytes,
             rel: b"f".to_vec(),
             class,
-            tried: true,
         }
     }
 
-    /// Defect 6: room is made from git-ignored, then untracked entries
-    /// (largest first); tracked and unclassified entries are never evicted,
-    /// not even the oldest one.
+    /// F-1: room is made from entries whose content is in git, oldest
+    /// first; precious and unclassified entries are never evicted.
     #[test]
-    fn make_room_never_evicts_tracked_or_unclassified() {
+    fn make_room_evicts_in_git_oldest_first_only() {
         let d = scratch("room");
         let t = d.to_str().unwrap();
         let mut e = TrashEntries::new();
         e.insert(
             "00000000000000000001-1".into(),
-            entry(100, Some(TrashClass::Tracked)),
+            entry(100, Some(TrashClass::Precious)),
         );
         e.insert("00000000000000000002-2".into(), entry(100, None));
         e.insert(
             "00000000000000000003-3".into(),
-            entry(50, Some(TrashClass::Untracked)),
+            entry(50, Some(TrashClass::InGit)),
         );
         e.insert(
             "00000000000000000004-4".into(),
-            entry(80, Some(TrashClass::NotTracked)),
+            entry(80, Some(TrashClass::InGit)),
         );
-        e.insert(
-            "00000000000000000005-5".into(),
-            entry(10, Some(TrashClass::Ignored)),
-        );
-        // 340 held, max 340: 10 more evicts the ignored one only.
-        trash_make_room(t, &mut e, 10, 340);
-        assert!(!e.contains_key("00000000000000000005-5"));
-        assert_eq!(e.len(), 4);
-        // 1000 more: every evictable entry goes, largest first; the tracked
-        // and the unclassified one stay although the room is still short.
-        trash_make_room(t, &mut e, 1000, 340);
-        assert!(!e.contains_key("00000000000000000004-4"));
+        // 330 held, max 330: 10 more evicts the oldest in-git entry only.
+        trash_make_room(t, &mut e, 10, 330);
         assert!(!e.contains_key("00000000000000000003-3"));
+        assert!(e.contains_key("00000000000000000004-4"));
+        // 1000 more: the other in-git entry goes; precious and unclassified
+        // stay although the room is still short.
+        trash_make_room(t, &mut e, 1000, 330);
+        assert!(!e.contains_key("00000000000000000004-4"));
         assert!(
             e.contains_key("00000000000000000001-1"),
-            "the oldest, tracked entry is never evicted"
+            "the oldest, precious entry is never evicted"
         );
         assert!(
             e.contains_key("00000000000000000002-2"),
             "an unclassified entry is never evicted"
         );
         let h = TrashHolding::of(&e);
-        assert_eq!(
-            (h.fixed_count(), h.fixed_bytes(), h.evictable.0),
-            (2, 200, 0)
-        );
+        assert_eq!((h.fixed_count(), h.fixed_bytes(), h.in_git.0), (2, 200, 0));
+        assert_eq!(h.short_by(150, 300), 50);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -6141,7 +6022,7 @@ mod review_tests {
         crate::sys::fs::mknodat(libc::AT_FDCWD, &c, libc::S_IFIFO | 0o644, 0).unwrap();
         let m = std::fs::symlink_metadata(&p).unwrap();
         assert!(m.file_type().is_fifo());
-        let r = trash_copy_regular(&p, &d.join("q"), (m.dev(), m.ino(), 0, 0, 0));
+        let r = trash_copy_regular(&p, &d.join("q"), (m.dev(), m.ino(), 0, 0, 0), true);
         assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
         assert!(!d.join("q").exists());
         let _ = std::fs::remove_dir_all(&d);
@@ -6180,30 +6061,59 @@ mod review_tests {
         assert_eq!(trim_rel(b"//a/b"), b"a/b");
     }
 
-    /// Defect 7: the busy lock is only tried: held by another open file
-    /// description, hold() fails with EBUSY at once instead of waiting.
+    fn ofd_getlk_type(fd: RawFd) -> i32 {
+        // The query a client makes: F_OFD_GETLK never takes the lock.
+        let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+        fl.l_type = libc::F_WRLCK as libc::c_short;
+        fl.l_whence = libc::SEEK_SET as libc::c_short;
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_OFD_GETLK, &mut fl as *mut libc::flock) },
+            0
+        );
+        fl.l_type as i32
+    }
+
+    /// F-6: busy-ness is queried, not fought over: another process's lock
+    /// on the file never makes hold() wait or fail, and a client's
+    /// F_OFD_GETLK sees the daemon's lock exactly while a handle is open.
     #[test]
-    fn busy_hold_is_a_try_lock() {
+    fn busy_is_an_ofd_lock_queried_with_getlk() {
         let d = scratch("busy");
         let path = d.join("lk.busy");
         let mine = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
+            .read(true)
             .write(true)
             .open(&path)
             .unwrap();
-        let other = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        crate::sys::fs::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        let client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
         let busy = BusyLock::new(Some(OwnedFd::from(mine)));
-        let t0 = std::time::Instant::now();
-        assert_eq!(busy.hold().err(), Some(libc::EBUSY));
-        assert!(t0.elapsed() < std::time::Duration::from_millis(100));
-        assert_eq!(*busy.open.lock(), 0, "a refused hold is not counted");
-        drop(other);
-        let h = busy.hold().unwrap();
+        assert_eq!(ofd_getlk_type(client.as_raw_fd()), libc::F_UNLCK);
+        let h = busy.hold();
         h.keep();
-        assert_eq!(*busy.open.lock(), 1);
+        assert_eq!(
+            ofd_getlk_type(client.as_raw_fd()),
+            libc::F_WRLCK,
+            "in use while a handle is open"
+        );
         busy.closed();
+        assert_eq!(
+            ofd_getlk_type(client.as_raw_fd()),
+            libc::F_UNLCK,
+            "free after the last close"
+        );
+        // A client holding a conflicting lock: hold() neither waits nor fails.
+        crate::sys::fs::ofd_setlk(client.as_raw_fd(), libc::F_WRLCK).unwrap();
+        let t0 = std::time::Instant::now();
+        let h = busy.hold();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100));
+        drop(h);
+        assert_eq!(*busy.open.lock(), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

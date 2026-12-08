@@ -36,7 +36,7 @@ pub struct OverlayConfig {
 
     pub squash_to_uid: Option<u32>,
     pub squash_to_gid: Option<u32>,
-    /// FUSE worker threads (0: one per CPU). Each worker holds a cloned
+    /// FUSE worker threads (0: the default, 8). Each worker holds a cloned
     /// /dev/fuse descriptor, so many small mounts need a small count.
     pub threads: usize,
     /// Entries directly below the mount root that cannot be removed,
@@ -50,12 +50,13 @@ pub struct OverlayConfig {
     /// through the mount can be undone. Expiry is the caller's business.
     pub trash: Option<String>,
     /// Bytes the trash may hold (0: unbounded). No removal succeeds
-    /// without its file in the trash. Room is made by evicting git-ignored,
-    /// then untracked entries (largest first), each eviction a JSON line in
-    /// <trash>.log; tracked and unclassified entries are never evicted. One
+    /// without its file in the trash. Room is made by evicting entries whose
+    /// content is a blob in the worktree's git repository (oldest first),
+    /// each eviction a JSON line in <trash>.log; precious entries (content
+    /// not in git) and entries not classified yet are never evicted. One
     /// entry larger than trash_max is kept whole when nothing else would
-    /// remain. A removal that still does not fit fails with ENOSPC; the log
-    /// names the bound, the holdings and `worktree trash --empty NAME`.
+    /// remain. A removal that still does not fit fails with ENOSPC, logged
+    /// with what is full and by how much. See fuse-overlayfs(1), TRASH.
     pub trash_max: u64,
     /// Bytes the upper layer may allocate (0: unbounded); growth beyond it
     /// fails with ENOSPC, see quota.rs.
@@ -64,11 +65,12 @@ pub struct OverlayConfig {
     /// from before the mount until the daemon exits (the kernel drops it when
     /// the process dies, a crash too); a non-blocking flock(LOCK_SH) on it
     /// tells, across uids and mount namespaces, whether a daemon still serves
-    /// this mount; taken already, the mount fails. PATH.busy: flock(LOCK_EX)
-    /// held while the daemon has an open file or directory handle (an mmap
-    /// keeps one until munmap); a non-blocking flock(LOCK_EX) on it tells
-    /// whether anything uses the mount. The daemon only tries this lock: an
-    /// open while another process holds it fails with EBUSY at once.
+    /// this mount; taken already, the mount fails. PATH.busy: an OFD write
+    /// lock (fcntl F_OFD_SETLK) held by the daemon while it has an open file
+    /// or directory handle (an mmap keeps one until munmap); fcntl
+    /// F_OFD_GETLK on it tells whether anything uses the mount, without
+    /// taking the lock. The daemon never waits for it nor fails an open
+    /// because of it.
     pub lockfile: Option<String>,
 
     // Boolean flags
@@ -550,7 +552,7 @@ fn print_help(program: &str) {
     println!("    -o squash_to_root          squash all UIDs/GIDs to root");
     println!("    -o squash_to_uid=UID       squash all UIDs to UID");
     println!("    -o squash_to_gid=GID       squash all GIDs to GID");
-    println!("    -o threads=N               FUSE worker threads (default: one per CPU)");
+    println!("    -o threads=N               FUSE worker threads (default: 8)");
     println!("    -o xattr_permissions=MODE  xattr permission mode (0, 1, 2)");
     println!("    -o static_nlink            use static nlink=1");
     println!("    -o private_lower_links     lower regular files: nlink 1, st_ino from the path");

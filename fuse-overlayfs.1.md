@@ -102,11 +102,75 @@ exists solely for compatibility with older 32‑bit userspaces that cannot
 correctly handle 64‑bit inode numbers. It has no functional benefit on modern
 systems and should not be used unless required for legacy compatibility.
 
+**-o threads**=_N_
+:   FUSE worker threads, 1-1024 (default 8).
+
+**-o trash**=_dir_
+:   Keep every upper-layer file removed through the mount (unlink, or replaced
+by a rename) or truncated in place in _dir_, see TRASH.
+
+**-o trash_max**=_bytes_
+:   Bound of the trash, see TRASH (0: unbounded).
+
+**-o max_upper_bytes**=_bytes_
+:   Bytes the upper layer may hold (the trash is not counted). Growth beyond it
+fails with ENOSPC in the call that asks for it: write, fallocate,
+copy_file_range, copy-up, and ftruncate (a hole is charged as data, because
+a store into a shared mapping reaches the daemon only at writeback, too late
+to refuse). The writeback cache is off while the bound is set. Removing a
+file gives its bytes back at once.
+
+**-o lockfile**=_path_
+:   The daemon holds flock(LOCK_EX) on _path_.alive from before the mount
+until it exits; a second mount with the same lockfile fails. While the daemon
+has any open file or directory handle it holds an open-file-description write
+lock (fcntl **F_OFD_SETLK**) on _path_.busy. To ask whether the mount is in
+use, open _path_.busy and query with fcntl **F_OFD_GETLK**: the query never
+takes the lock, so it cannot disturb the daemon. The daemon never waits for
+that lock and never fails an open because another process holds one.
+
+**-o protect**=_name_[_:name..._]
+:   Entries directly below the root that cannot be removed, renamed or changed.
+
 **-h**, **--help**
 :   Show additional options, provided by FUSE.
 
 **-V**, **--version**
 :   Show versions of fuse-overlayfs and FUSE.
+
+# TRASH
+
+With **-o trash**=_dir_, an upper-layer file leaves the worktree only after it
+has been kept as _dir_/_ns_-_seq_/_path_ (a hard link, or a copy when other
+names could still change it, or when it is truncated in place). _ns_ is the
+time in nanoseconds and _seq_ a sequence number that orders the versions. With
+fsync (the default) the kept file and its directories are synced before the
+original is removed. A file of a lower layer that was never changed is not
+kept (it is committed content). A rename that fails, and an exchange, keep
+nothing.
+
+With **-o trash_max**, the daemon classifies each entry on a background thread
+(never inside a request): an entry is *in git* when its content is a blob of
+the worktree's git repository (the root `.git` file names it: `git
+hash-object`, then `git cat-file --batch-check`), *precious* otherwise
+(changed or untracked work, symlinks, special files, or no repository).
+Entries start unclassified; an entry git could not classify (failure,
+timeout) is retried. The class is recorded in the xattr `user.trash.class`
+(`in-git` or `precious`). A git directory inside the mount is never given to
+git; its entries are precious.
+
+To make room, entries in git are evicted, oldest first; each eviction is a
+line `{"evicted": STAMP, "bytes": N, "class": "in-git"}` in _dir_.log.
+Precious and unclassified entries are never evicted. One entry larger than
+trash_max is kept whole when nothing else would remain. A removal that still
+does not fit fails with ENOSPC: the daemon log and a line
+`{"refused": PATH, "bytes": N, "trash_max": M, "short_by": K, ...}` in
+_dir_.log say what is full and by how much.
+
+Expiry is outside the daemon. A process that removes entries reports it as
+files in _dir_.expired.d/, one `{"expired": STAMP, "bytes": N}` per file,
+written under a name starting with `.` and renamed into place; the daemon
+reads and deletes each report and stops counting those bytes.
 
 # DYNAMIC UID AND GID MAPPING
 

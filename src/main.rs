@@ -46,6 +46,9 @@ fn take_mount_lock(path: &str, mode: u32) -> Result<std::fs::File, String> {
     Ok(f)
 }
 
+/// FUSE worker threads without -o threads=N.
+const DEFAULT_THREADS: usize = 8;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let config = match config::parse_args(&args) {
@@ -166,12 +169,12 @@ fn main() {
     let foreground = config.foreground;
 
     // Configure multithreading
+    // A fixed default, not one per CPU: a host runs ~150 mounts, and one
+    // worker per CPU (88) made ~13k threads; a client that needs more says so.
     let n_threads = if config.threads > 0 {
         config.threads
     } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        DEFAULT_THREADS
     };
 
     let mut fuse_config = fuser::Config::default();
@@ -189,9 +192,9 @@ fn main() {
 
     // lockfile=PATH: PATH.alive held from before the mount until this process
     // exits (the descriptor is inherited by the daemonized child and never
-    // closed); PATH.busy (0600: only the mount's owner may probe it, so no
-    // other uid can hold it and stall opens) is opened here and held while a
-    // handle is open (overlay::BusyLock).
+    // closed); PATH.busy is opened here: the daemon's own open file
+    // description, OFD-write-locked while a handle is open (overlay::BusyLock);
+    // callers query it with F_OFD_GETLK.
     let mut busy_fd = None;
     if let Some(path) = config.lockfile.clone() {
         use std::os::unix::fs::OpenOptionsExt;
@@ -223,11 +226,7 @@ fn main() {
     }
 
     let notifier_lock = std::sync::Arc::new(std::sync::OnceLock::new());
-    quota::init(
-        config.max_upper_bytes,
-        config.upperdir.as_deref(),
-        config.trash.as_deref(),
-    );
+    quota::init(config.max_upper_bytes, config.upperdir.as_deref());
     let fs = overlay::OverlayFs::new(
         config,
         layers,

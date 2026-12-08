@@ -1,15 +1,14 @@
 #!/bin/bash
 # Review defect 6: with trash_max the worktree wedged with ENOSPC: a file
-# larger than trash_max could not be removed or truncated even with the
-# trash empty, and editor-style saves failed once the trash filled, with
-# nothing in the message telling what to do.  The rules now:
+# larger than trash_max could not be removed even with the trash empty.
+# The rules (coordinator, after the fix review):
 # - no removal ever succeeds without its file in the trash;
-# - git-ignored, then untracked entries are evicted to make room; tracked
-#   and unclassified entries are never evicted, not even the oldest;
+# - entries whose content is in git are evicted, oldest first; precious
+#   entries (content not in git) and unclassified ones never are;
 # - one entry larger than trash_max is kept whole when nothing else would
 #   remain in the trash;
 # - anything else that does not fit is refused with ENOSPC, and the daemon
-#   log names the bound, what the trash holds and the command that clears it.
+#   log says what is full and by how much.
 . "$(dirname "$(readlink -f "$0")")/review-lib.sh"
 
 fresh; mnt "trash=$T/trash,trash_max=1048576"
@@ -17,13 +16,13 @@ head -c 2097152 /dev/urandom > mnt/big.log; cp mnt/big.log want1
 rm mnt/big.log || fail "oversize_empty: rm of a 2 MiB file under trash_max=1 MiB with the trash empty failed"
 k=$(find trash -name big.log -type f); [ -n "$k" ] && cmp -s "$k" want1 || fail "oversize_empty: the file is not in the trash whole"
 ok oversize_kept_when_trash_empty
-# The kept entry is untracked (no git): evicted for the next oversize one.
+# Without a repository nothing is in git: the kept entry is precious, so a
+# second oversize truncation cannot be kept and is refused.
 head -c 2097152 /dev/urandom > mnt/big2.log; cp mnt/big2.log want2
-: > mnt/big2.log || fail "oversize_truncate: truncation failed"
-k=$(find trash -name big2.log -type f); [ -n "$k" ] && cmp -s "$k" want2 || fail "oversize_truncate: the old content is not in the trash"
-[ -z "$(find trash -name big.log)" ] || fail "oversize_truncate: the untracked entry was not evicted"
-grep -q '"evicted"' trash.log || fail "oversize_truncate: eviction not logged"
-ok oversize_truncate_evicts_untracked
+: > mnt/big2.log 2>/dev/null && fail "oversize_second: truncation succeeded although a precious entry fills the trash"
+cmp -s mnt/big2.log want2 || fail "oversize_second: big2.log changed by the refused truncation"
+k=$(find trash -name big.log -type f); [ -n "$k" ] && cmp -s "$k" want1 || fail "oversize_second: the precious entry was evicted"
+ok oversize_second_refused
 umnt
 
 command -v git >/dev/null || { echo "SKIP tracked: git not installed"; echo "$pass passed"; exit 0; }
@@ -45,12 +44,12 @@ head -c 300000 /dev/urandom > mnt/.f1.tmp
 out=$(mv mnt/.f1.tmp mnt/f1 2>&1) && fail "tracked: save #5 succeeded although only tracked entries fill the trash"
 case "$out" in *"No space left"*) ;; *) fail "tracked: expected ENOSPC, got: $out";; esac
 cmp -s mnt/f1 want_f1 || fail "tracked: f1 changed by the refused save"
-[ -d "trash/$first" ] || fail "tracked: the oldest tracked entry was evicted"
+[ -d "trash/$first" ] || fail "tracked: the oldest precious entry was evicted"
 [ "$(ls trash | wc -l)" = 3 ] || fail "tracked: trash holds $(ls trash | wc -l) entries, expected 3"
-grep -q 'trash_max=1000000.*3 tracked entries (900000 bytes).*worktree trash --empty NAME' daemon.log \
-    || fail "tracked: the refusal does not name the bound, the holdings and the command"
-grep -q '"clear": "worktree trash --empty NAME"' trash.log || fail "tracked: trash.log does not record the refusal"
-ok tracked_never_evicted
+grep -q 'trash: full: keeping f1 (300000 bytes) needs 200000 bytes more than trash_max=1000000' daemon.log \
+    || fail "tracked: the refusal does not say what is full and by how much"
+grep -q '"short_by": 200000' trash.log || fail "tracked: trash.log does not record the refusal"
+ok precious_never_evicted
 # (An unchanged lower file is committed content and is never trash: f2 is
 # changed first, so it is the worktree's own.)
 echo changed >> mnt/f2

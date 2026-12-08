@@ -1,8 +1,9 @@
 //! `-o max_upper_bytes=N`: a bound on what the worktree costs its filesystem.
 //!
-//! The measure is, over the distinct inodes below the upper directory and
-//! the trash directory (hard links counted once, so a trash entry linked to
-//! an upper file costs nothing extra): the data charge (see [`allocated`]:
+//! The measure is, over the distinct inodes below the upper directory
+//! (hard links counted once; the trash is not counted: it has its own bound,
+//! trash_max, so deleting a file always gives its charge back): the data
+//! charge (see [`allocated`]:
 //! for a regular file its size rounded up to pages, or its allocation when
 //! that is larger; holes inside the size are charged as data) + INODE_COST
 //! (the inode and its directory entry, a fixed cost) + the bytes of its
@@ -21,7 +22,7 @@
 //! estimated growth: the reservation is a check-and-add under one lock, so
 //! concurrent callers cannot all pass the same check. After the call the
 //! reservation is replaced by the measured growth. Releases (unlink, rename
-//! over, truncation, hole punch, trash eviction) subtract their measured
+//! over, truncation, hole punch) subtract their measured
 //! charge at once, so deleting files makes writes work again immediately.
 //!
 //! The counter lives in memory: no refusal ever walks a directory. A
@@ -82,12 +83,11 @@ pub struct Ticket(u64);
 /// Arm the bound for this process (one mount per process).  `cap == 0` or no
 /// upper directory leaves every operation unmetered. The first measurement
 /// runs on a background thread.
-pub fn init(cap: u64, upperdir: Option<&str>, trash: Option<&str>) {
+pub fn init(cap: u64, upperdir: Option<&str>) {
     let (Some(upperdir), true) = (upperdir, cap > 0) else {
         return;
     };
-    let mut roots = vec![upperdir.to_string()];
-    roots.extend(trash.map(str::to_string));
+    let roots = vec![upperdir.to_string()];
     let q = UpperQuota {
         cap,
         roots,
@@ -223,7 +223,7 @@ pub fn reserve(growth: u64) -> Result<Ticket, i32> {
     }
     request_measure(q, &mut s);
     log::warn!(
-        "max_upper_bytes: refused {} bytes (ENOSPC): {:?} charge {} bytes{}, {} more reserved by calls in progress, cap {}; nothing is evicted, the trash counts until it is expired or emptied",
+        "max_upper_bytes: refused {} bytes (ENOSPC): {:?} charge {} bytes{}, {} more reserved by calls in progress, cap {}; the trash is not counted",
         growth,
         q.roots,
         s.used,
@@ -261,12 +261,6 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         apply(self.0, 0);
     }
-}
-
-/// Growth that is never refused (trash copies): counted so the next
-/// reservation sees it.
-pub fn charge(bytes: u64) {
-    apply(0, bytes);
 }
 
 /// BYTES measured as given back (a removal, a truncation, an eviction).

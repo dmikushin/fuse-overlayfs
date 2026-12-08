@@ -83,3 +83,15 @@ finishes_within() {
 
 fail() { echo "FAIL $*"; [ -f "$T/daemon.log" ] && tail -5 "$T/daemon.log"; exit 1; }
 ok() { echo "PASS $1"; pass=$((pass + 1)); }
+
+# busy_state PATH: "busy" when a process holds an OFD/POSIX write lock on
+# PATH (queried with F_OFD_GETLK, which never takes the lock), else "free".
+busy_state() {
+    python3 - "$1" <<'PY'
+import fcntl, struct, sys, os
+fd = os.open(sys.argv[1], os.O_RDWR)
+F_OFD_GETLK = getattr(fcntl, "F_OFD_GETLK", 36)
+r = fcntl.fcntl(fd, F_OFD_GETLK, struct.pack("hhxxxxqqi4x", fcntl.F_WRLCK, 0, 0, 0, 0))
+print("free" if struct.unpack("hhxxxxqqi4x", r)[0] == fcntl.F_UNLCK else "busy")
+PY
+}

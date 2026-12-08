@@ -259,9 +259,13 @@ pub fn fallocate(fd: RawFd, mode: i32, offset: i64, len: i64) -> FsResult<()> {
     }
 }
 
-/// flock(2) on FD with OP (LOCK_EX, LOCK_SH, LOCK_UN, optionally | LOCK_NB).
-pub fn flock(fd: RawFd, op: i32) -> FsResult<()> {
-    let ret = unsafe { libc::flock(fd, op) };
+/// An open-file-description lock (fcntl F_OFD_SETLK, never waiting) of
+/// type L_TYPE (F_WRLCK, F_RDLCK or F_UNLCK) over the whole file FD.
+pub fn ofd_setlk(fd: RawFd, l_type: i32) -> FsResult<()> {
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = l_type as libc::c_short;
+    fl.l_whence = libc::SEEK_SET as libc::c_short;
+    let ret = unsafe { libc::fcntl(fd, libc::F_OFD_SETLK, &fl as *const libc::flock) };
     if ret < 0 {
         Err(FsError::last())
     } else {

@@ -148,25 +148,17 @@ a=$(alloc upper); [ "$a" -le $((64 * MiB)) ] || { echo "FAIL parallel fallocate:
 ok parallel_fallocate_bounded
 umnt
 
-# 10. the trash counts against the cap and nothing is evicted at it: a
-# removed file stays in the trash and its bytes keep a new write out (ENOSPC,
-# the daemon logs the numbers); emptying the trash makes writes work again
+# 10. the trash is not counted (it has its own bound, trash_max): a removed
+# file is kept in the trash and its bytes are free for new writes at once
 fresh; mnt "max_upper_bytes=$((8 * MiB)),trash=$TESTDIR/trash,trash_max=$((1024 * MiB))" 2>daemon.err
 expect_ok "$(wr f1 6)" "write below cap"
 rm merged/f1
 ls -R trash | grep -q '^f1$' || { echo "FAIL trash entry missing"; exit 1; }
-expect_enospc "$(wr f2 6)" "write with the trash holding the cap"
-ls -R trash | grep -q '^f1$' || { echo "FAIL trash entry evicted at the cap"; exit 1; }
-[ ! -s trash.log ] || { echo "FAIL eviction logged at the cap"; cat trash.log; exit 1; }
+expect_ok "$(wr f2 6)" "write after rm with the trash holding f1"
+expect_enospc "$(wr f3 6)" "the cap still holds for the upper"
 grep -q 'max_upper_bytes: refused .* cap 8388608' daemon.err || { echo "FAIL ENOSPC does not name the numbers"; cat daemon.err; exit 1; }
-a=$(alloc upper trash); [ "$a" -le $((8 * MiB)) ] || { echo "FAIL upper+trash $a > cap"; exit 1; }
-rm -rf trash/*
-# A release outside the mount reaches the counter through the background
-# measurement a refusal asks for (at most RECONCILE = 1 s later); the refusal
-# itself never walks the trees.
-for _ in $(seq 30); do r=$(wr f3 6); [ "$r" = ok ] && break; sleep 0.2; done
-expect_ok "$r" "write after the trash is emptied"
-ok trash_counted_not_evicted
+a=$(alloc upper); [ "$a" -le $((8 * MiB)) ] || { echo "FAIL upper $a > cap"; exit 1; }
+ok trash_not_counted
 umnt
 
 # 11. metadata: inodes (a fixed cost each), symlink targets and xattr bytes

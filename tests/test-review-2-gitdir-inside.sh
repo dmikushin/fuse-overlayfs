@@ -24,6 +24,7 @@ wait $R && fail "gitdir_inside: rm b succeeded although a tracked entry fills th
 grep -q "No space left" rm_b.err || fail "gitdir_inside: expected ENOSPC, got: $(cat rm_b.err)"
 stat mnt/inner.git >/dev/null & S=$!
 finishes_within 1000 $S || { kill_daemon; fail "gitdir_inside: stat blocked"; }
+for _ in $(seq 50); do grep -q "inside the mount" daemon.log && break; sleep 0.1; done
 grep -q "inside the mount" daemon.log || fail "gitdir_inside: no log line refusing the gitdir inside the mount"
 ok gitdir_inside
 umnt
