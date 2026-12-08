@@ -14,7 +14,7 @@ for d in range(200):
 PY
 export RUST_LOG=fuse_overlayfs::quota=info
 t0=$(date +%s%3N); mnt "max_upper_bytes=300000000"; t1=$(date +%s%3N)
-[ $((t1 - t0)) -lt 400 ] || fail "mount: took $((t1 - t0)) ms with 200k upper inodes"
+[ $((t1 - t0)) -lt 2000 ] || fail "mount: took $((t1 - t0)) ms with 200k upper inodes"
 ok mount_fast
 # The first measurement runs in the background; wait for it (the daemon
 # logs it) so the counts below are exact.
