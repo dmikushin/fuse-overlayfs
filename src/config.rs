@@ -56,6 +56,15 @@ pub struct OverlayConfig {
     /// Bytes the upper layer may allocate (0: unbounded); growth beyond it
     /// fails with ENOSPC, see quota.rs.
     pub max_upper_bytes: u64,
+    /// Lock files PATH.alive and PATH.busy. PATH.alive: flock(LOCK_EX) held
+    /// from before the mount until the daemon exits (the kernel drops it when
+    /// the process dies, a crash too); a non-blocking flock(LOCK_SH) on it
+    /// tells, across uids and mount namespaces, whether a daemon still serves
+    /// this mount; taken already, the mount fails. PATH.busy: flock(LOCK_EX)
+    /// held while the daemon has an open file or directory handle (an mmap
+    /// keeps one until munmap); a non-blocking flock(LOCK_EX) on it tells
+    /// whether anything uses the mount.
+    pub lockfile: Option<String>,
 
     // Boolean flags
     pub debug: bool,
@@ -106,6 +115,7 @@ impl Default for OverlayConfig {
             trash: None,
             trash_max: 0,
             max_upper_bytes: 0,
+            lockfile: None,
             debug: false,
             foreground: false,
             squash_to_root: false,
@@ -360,6 +370,12 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
                     return Err(format!("invalid trash value: {} (an absolute directory)", value));
                 }
                 config.trash = Some(value.to_string());
+            }
+            "lockfile" => {
+                if !value.starts_with('/') {
+                    return Err(format!("invalid lockfile value: {} (an absolute path)", value));
+                }
+                config.lockfile = Some(value.to_string());
             }
             "trash_max" => {
                 config.trash_max = value.parse::<u64>().map_err(|_| format!("invalid trash_max value: {} (bytes)", value))?;

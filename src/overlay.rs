@@ -143,6 +143,51 @@ pub struct OverlayFs {
     /// Bytes per entry (<ns>-<seq> directory) of the trash, oldest first;
     /// read from the trash directory at the first use.
     trash_entries: parking_lot::Mutex<Option<TrashEntries>>,
+    /// lockfile=PATH: PATH.busy, held LOCK_EX while any file or directory
+    /// handle is open (see [`BusyLock`]).
+    busy: BusyLock,
+}
+
+/// `<lockfile>.busy`: flock(LOCK_EX) held while the daemon has at least one
+/// open file or directory handle (an mmap keeps its handle until munmap),
+/// released when the last one is released. A caller asks "is this mount in
+/// use?" with a non-blocking flock(LOCK_EX): it fails exactly while a handle
+/// is open, in any mount namespace and of any uid, without reading /proc.
+/// A process whose only hold is its cwd opens no handle and is not seen.
+pub struct BusyLock {
+    fd: Option<OwnedFd>,
+    open: parking_lot::Mutex<u64>,
+}
+
+impl BusyLock {
+    pub fn new(fd: Option<OwnedFd>) -> Self {
+        BusyLock { fd, open: parking_lot::Mutex::new(0) }
+    }
+
+    fn opened(&self) {
+        let mut n = self.open.lock();
+        if *n == 0 {
+            if let Some(fd) = &self.fd {
+                // Blocking: a caller's probe holds it only for an instant.
+                // SAFETY: flock on a descriptor this struct owns.
+                if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                    error!("busy lock: flock: {}", std::io::Error::last_os_error());
+                }
+            }
+        }
+        *n += 1;
+    }
+
+    fn closed(&self) {
+        let mut n = self.open.lock();
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            if let Some(fd) = &self.fd {
+                // SAFETY: as above.
+                unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_UN) };
+            }
+        }
+    }
 }
 
 struct OverlayInner {
@@ -177,6 +222,7 @@ impl OverlayFs {
         layers: Vec<OvlLayer>,
         workdir_fd: RawFd,
         notifier: Arc<OnceLock<fuser::Notifier>>,
+        busy: BusyLock,
     ) -> Self {
         let ino_passthrough = crate::layer::all_same_device(&layers);
         let overflow = OverflowIds::read();
@@ -213,6 +259,7 @@ impl OverlayFs {
             fh_to_ino: RwLock::new(FxHashMap::default()),
             passthrough_enabled: AtomicBool::new(false),
             notifier,
+            busy,
         }
     }
 
@@ -223,6 +270,7 @@ impl OverlayFs {
     /// Allocate a file handle and store the fd.
     fn alloc_fh(&self, fd: OwnedFd) -> u64 {
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        self.busy.opened();
         self.open_files.write().insert(fh, Arc::new(fd));
         fh
     }
@@ -230,6 +278,7 @@ impl OverlayFs {
     /// Allocate a directory handle and store it.
     fn alloc_dh(&self, handle: DirHandle) -> u64 {
         let dh = self.next_dh.fetch_add(1, Ordering::Relaxed);
+        self.busy.opened();
         self.open_dirs.write().insert(dh, Arc::new(handle));
         dh
     }
@@ -268,6 +317,7 @@ impl OverlayFs {
                     let backing_id = Arc::clone(backing_id);
                     *count += 1;
                     drop(backings);
+                    self.busy.opened();
                     self.open_files.write().insert(fh, Arc::new(fd));
                     self.fh_to_ino.write().insert(fh, ino);
                     debug!("open: reusing passthrough for fh={}, ino={}", fh, ino);
@@ -292,6 +342,7 @@ impl OverlayFs {
                         let existing_id = Arc::clone(existing_id);
                         *count += 1;
                         drop(backings);
+                        self.busy.opened();
                         self.open_files.write().insert(fh, Arc::new(fd));
                         self.fh_to_ino.write().insert(fh, ino);
                         debug!(
@@ -302,6 +353,7 @@ impl OverlayFs {
                     } else {
                         backings.insert(ino, (Arc::clone(&backing_id), 1));
                         drop(backings);
+                        self.busy.opened();
                         self.open_files.write().insert(fh, Arc::new(fd));
                         self.fh_to_ino.write().insert(fh, ino);
                         debug!("open: using passthrough for fh={}, ino={}", fh, ino);
@@ -3488,6 +3540,9 @@ impl Filesystem for OverlayFs {
             false
         };
         let had_file = self.open_files.write().remove(&fh).is_some();
+        if had_file {
+            self.busy.closed();
+        }
         debug!(
             "release(fh={}, had_backing={}, had_file={})",
             fh, had_backing, had_file
@@ -3935,6 +3990,7 @@ impl Filesystem for OverlayFs {
                             self.inode_backings
                                 .write()
                                 .insert(fuse_ino, (Arc::clone(&backing_id), 1));
+                            self.busy.opened();
                             self.open_files.write().insert(fh, Arc::new(owned_fd));
                             self.fh_to_ino.write().insert(fh, fuse_ino);
                             // FOPEN_KEEP_CACHE is incompatible with passthrough
@@ -4154,7 +4210,9 @@ impl Filesystem for OverlayFs {
     ) {
         let fh = u64::from(fh);
         debug!("releasedir(fh={})", fh);
-        self.open_dirs.write().remove(&fh);
+        if self.open_dirs.write().remove(&fh).is_some() {
+            self.busy.closed();
+        }
         reply.ok();
     }
 
