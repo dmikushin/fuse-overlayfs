@@ -7,6 +7,16 @@
 
 set -euo pipefail
 
+# Twice: with the daemon in the foreground (-f) and daemonized (no -f, as
+# every real caller mounts; the log then goes to FUSE_OVERLAYFS_DEBUG_LOG).
+if [ -z "${MAXUP_MODE:-}" ]; then
+    for m in ${MAXUP_MODES:-foreground daemonized}; do
+        echo "== mode $m"
+        MAXUP_MODE=$m bash "$0" "$@" || exit 1
+    done
+    exit 0
+fi
+
 BIN=${FUSE_OVERLAYFS:-fuse-overlayfs}
 TESTDIR=$(mktemp -d "${TMPDIR:-/tmp}/test-max-upper.XXXXXX")
 cleanup() {
@@ -22,11 +32,29 @@ fresh() {
     rm -rf lower upper workdir merged trash
     mkdir -p lower upper workdir merged trash
 }
-# Foreground daemon, waited for at unmount: a remount right after a
-# daemonized mount's fusermount3 -u was observed to vanish (the old daemon
-# still exiting), so each mount's own process is reaped before the next one.
+# The daemon's own process is waited for at unmount: a remount right after
+# fusermount3 -u was observed to vanish (the old daemon still exiting), so
+# each mount's daemon has exited before the next one.
 DPID=
+daemon_pid() {
+    local p a
+    for p in /proc/[0-9]*; do
+        a=$(tr '\0' ' ' 2>/dev/null < "$p/cmdline") || continue
+        case "$a" in *fuse-overlayfs*"$TESTDIR/merged"*|*fuse-overlayfs*" merged "*)
+            [ "$(readlink "$p/cwd" 2>/dev/null)" = / ] || [ "$(readlink "$p/cwd" 2>/dev/null)" = "$TESTDIR" ] || continue
+            grep -q "lowerdir=lower" "$p/cmdline" 2>/dev/null || continue
+            case "${a%% *}" in *fuse-overlayfs) echo "${p#/proc/}"; return;; esac;;
+        esac
+    done
+}
 mnt() {
+    if [ "$MAXUP_MODE" = daemonized ]; then
+        FUSE_OVERLAYFS_DEBUG_LOG=$TESTDIR/daemon.err "$BIN" -o "lowerdir=lower,upperdir=upper,workdir=workdir${1:+,$1}" merged || return 1
+        for _ in $(seq 100); do grep -q " $TESTDIR/merged " /proc/mounts && break; sleep 0.05; done
+        grep -q " $TESTDIR/merged " /proc/mounts || { echo "FAIL mount did not appear"; exit 1; }
+        DPID=$(daemon_pid); [ -n "$DPID" ] || { echo "FAIL no daemon process"; exit 1; }
+        return 0
+    fi
     "$BIN" -f -o "lowerdir=lower,upperdir=upper,workdir=workdir${1:+,$1}" merged & DPID=$!
     for _ in $(seq 100); do
         grep -q " $TESTDIR/merged " /proc/mounts && return 0
@@ -35,7 +63,14 @@ mnt() {
     done
     echo "FAIL mount did not appear"; exit 1
 }
-umnt() { fusermount3 -u merged; wait "$DPID"; }
+umnt() {
+    fusermount3 -u merged
+    if [ "$MAXUP_MODE" = daemonized ]; then
+        while kill -0 "$DPID" 2>/dev/null; do sleep 0.02; done
+    else
+        wait "$DPID"
+    fi
+}
 # write N MiB to merged/$1; prints ok or the error
 wr() { if dd if=/dev/zero of="merged/$1" bs=1M count="$2" conv=fsync status=none 2>err; then echo ok; else cat err; fi; }
 expect_enospc() { case "$1" in *"No space left"*) ;; *) echo "FAIL $2: expected ENOSPC, got: $1"; exit 1;; esac; }

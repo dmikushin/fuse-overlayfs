@@ -3,8 +3,12 @@
 #
 # Each test re-executes itself in a new user and mount namespace
 # (unshare -rm), so it runs unprivileged and its FUSE mounts, and any tmpfs it
-# mounts, vanish with it.  The daemon runs in the foreground (-f) with
-# lockfile=$T/lk; umnt unmounts, reaps the daemon and then waits for
+# mounts, vanish with it.  It runs twice: with the daemon in the foreground
+# (-f, its log on stderr) and daemonized (no -f, as every real caller mounts;
+# the log goes to FUSE_OVERLAYFS_DEBUG_LOG, the same daemon.log).  A daemon
+# thread started before the daemonizing fork was lost in the child with any
+# lock it held, and only the daemonized run sees that (d6c5c7f).  The mount
+# uses lockfile=$T/lk; umnt unmounts, waits for the daemon to exit and for
 # $T/lk.alive to be released, so the next mount never races the exit of the
 # previous daemon.
 #
@@ -15,8 +19,14 @@
 set -u
 
 if [ -z "${REVIEW_IN_NS:-}" ]; then
-    REVIEW_IN_NS=1 exec unshare -rm "$0" "$@"
+    rc=0
+    for mode in ${REVIEW_MODES:-foreground daemonized}; do
+        echo "== mode $mode"
+        REVIEW_IN_NS=1 REVIEW_MODE=$mode unshare -rm "$0" "$@" || rc=1
+    done
+    exit $rc
 fi
+REVIEW_MODE=${REVIEW_MODE:-foreground}
 
 BIN=${FUSE_OVERLAYFS:-fuse-overlayfs}
 BIN=$(command -v "$BIN" || echo "$BIN")
@@ -30,6 +40,7 @@ cleanup() {
         fusermount3 -u "$T/mnt" 2>/dev/null || umount -l "$T/mnt" 2>/dev/null
         kill "$DPID" 2>/dev/null
         wait "$DPID" 2>/dev/null
+        while kill -0 "$DPID" 2>/dev/null; do sleep 0.02; done
     fi
     umount -l "$T/mnt" 2>/dev/null
     umount -l "$T/trash" 2>/dev/null
@@ -44,9 +55,31 @@ fresh() {
     mkdir -p l1 up wd mnt trash
 }
 
+# daemon_pid: the PID of this test's daemon (argv[0] fuse-overlayfs, its
+# options naming this test's directory): identification only.
+daemon_pid() {
+    local p a
+    for p in /proc/[0-9]*; do
+        a=$(tr '\0' ' ' 2>/dev/null < "$p/cmdline") || continue
+        case "$a" in *fuse-overlayfs*"lowerdir=$T/l1,"*"$T/mnt"*)
+            case "${a%% *}" in *fuse-overlayfs) echo "${p#/proc/}"; return;; esac;;
+        esac
+    done
+}
+
 # mnt OPTS: mount l1 (lower) + up (upper) on mnt, daemon log in daemon.log.
 mnt() {
-    "$BIN" -f -o "lowerdir=$T/l1,upperdir=$T/up,workdir=$T/wd,lockfile=$T/lk${1:+,$1}" "$T/mnt" 2>>"$T/daemon.log" &
+    local o="lowerdir=$T/l1,upperdir=$T/up,workdir=$T/wd,lockfile=$T/lk${1:+,$1}"
+    if [ "$REVIEW_MODE" = daemonized ]; then
+        FUSE_OVERLAYFS_DEBUG_LOG=$T/daemon.log "$BIN" -o "$o" "$T/mnt" 2>>"$T/daemon.log" \
+            || { echo "FAIL mount: daemonized mount failed"; cat "$T/daemon.log"; exit 1; }
+        for _ in $(seq 200); do grep -q " $T/mnt " /proc/mounts && break; sleep 0.02; done
+        grep -q " $T/mnt " /proc/mounts || { echo "FAIL mount did not appear"; exit 1; }
+        DPID=$(daemon_pid)
+        [ -n "$DPID" ] || { echo "FAIL mount: no daemon process found"; exit 1; }
+        return 0
+    fi
+    "$BIN" -f -o "$o" "$T/mnt" 2>>"$T/daemon.log" &
     DPID=$!
     for _ in $(seq 200); do
         grep -q " $T/mnt " /proc/mounts && return 0
@@ -56,9 +89,15 @@ mnt() {
     echo "FAIL mount did not appear"; exit 1
 }
 
+# umnt: unmount, wait for the daemon to exit (reaped when it is a child)
+# and for lk.alive to be free.
 umnt() {
     fusermount3 -u "$T/mnt" 2>/dev/null || umount "$T/mnt"
-    wait "$DPID"
+    if [ "$REVIEW_MODE" = daemonized ]; then
+        while kill -0 "$DPID" 2>/dev/null; do sleep 0.02; done
+    else
+        wait "$DPID"
+    fi
     DPID=
     flock -x "$T/lk.alive" true
 }
@@ -67,6 +106,7 @@ umnt() {
 kill_daemon() {
     kill -9 "$DPID" 2>/dev/null
     wait "$DPID" 2>/dev/null
+    while kill -0 "$DPID" 2>/dev/null; do sleep 0.02; done
     umount -l "$T/mnt" 2>/dev/null
     DPID=
 }

@@ -101,7 +101,15 @@ pub fn init(cap: u64, upperdir: Option<&str>) {
         }),
         wake: parking_lot::Condvar::new(),
     };
-    if QUOTA.set(q).is_err() {
+    let _ = QUOTA.set(q);
+}
+
+/// Start the measuring thread. Called after the daemonizing fork: fork
+/// copies only the calling thread, so a thread started before it is lost in
+/// the daemon, with any lock it held at that instant (the daemon's quota
+/// state mutex: every growth then waits forever).
+pub fn start() {
+    if QUOTA.get().is_none() {
         return;
     }
     if let Err(e) = std::thread::Builder::new()

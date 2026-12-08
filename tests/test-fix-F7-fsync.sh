@@ -7,9 +7,14 @@
 command -v strace >/dev/null || { echo "SKIP strace not installed"; exit 0; }
 
 REAL=$BIN
+# Daemonized, strace follows the daemon and lives as long as it: the
+# wrapper then returns at once (mnt waits for the mount to appear).
 cat > straced <<SH
 #!/bin/sh
-exec strace -f -y -qq -e trace=fsync,fdatasync,unlinkat,renameat,renameat2,ftruncate,truncate,openat -o $T/strace.log $REAL "\$@"
+case " \$* " in
+*" -f "*) exec strace -f -y -qq -e trace=fsync,fdatasync,unlinkat,renameat,renameat2,ftruncate,truncate,openat -o $T/strace.log $REAL "\$@" ;;
+esac
+strace -f -y -qq -e trace=fsync,fdatasync,unlinkat,renameat,renameat2,ftruncate,truncate,openat -o $T/strace.log $REAL "\$@" </dev/null >/dev/null 2>&1 &
 SH
 chmod +x straced; BIN=$T/straced
 fresh; echo data > up/multi; ln up/multi up/multi2; head -c 4096 /dev/urandom > up/big
@@ -17,6 +22,7 @@ mnt "trash=$T/trash"
 rm mnt/multi
 : > mnt/big
 umnt
+sleep 0.2 # strace writes its last lines as the daemon exits
 # The copy of multi (two links) is synced, then its directories, before the
 # upper's unlink of multi.
 python3 - strace.log "$T" <<'PY' || fail "fsync order: see strace.log"

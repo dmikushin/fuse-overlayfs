@@ -51,13 +51,32 @@ const DEFAULT_THREADS: usize = 8;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let config = match config::parse_args(&args) {
+    let mut config = match config::parse_args(&args) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("fuse-overlayfs: {}", e);
             std::process::exit(1);
         }
     };
+    // Paths kept as strings and used after the daemonizing fork, which
+    // changes the directory to /: made absolute now (lexically, against the
+    // caller's directory), or the quota would measure, and the trash would
+    // write, relative to / (a daemonized mount with upperdir=upper counted
+    // nothing).
+    for p in [
+        &mut config.upperdir,
+        &mut config.trash,
+        &mut config.mountpoint,
+        &mut config.workdir,
+    ] {
+        if let Some(s) = p.as_mut() {
+            if let Ok(a) = std::path::absolute(&*s) {
+                if let Some(a) = a.to_str() {
+                    *s = a.to_string();
+                }
+            }
+        }
+    }
 
     // Initialize logger after config parsing so --debug can set the level.
     if let Ok(log_path) = std::env::var("FUSE_OVERLAYFS_DEBUG_LOG") {
@@ -255,6 +274,8 @@ fn main() {
 
     // Register SIGUSR1 handler after daemonize (fork kills non-calling threads)
     setup_sigusr1();
+    // Threads of our own start only now, for the same reason.
+    quota::start();
 
     // Run the FUSE event loop (spawns worker threads internally)
     let bg = match session.spawn() {
