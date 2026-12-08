@@ -16,18 +16,22 @@ for n in $(seq 1 40); do
 done
 snap() { (cd wd && for n in $(seq 1 40); do find $n -exec stat -c '%n %i %s %Y' {} + ; cat $n $n/inside 2>/dev/null; done) | sha256sum; }
 before=$(snap)
-rm -rf mnt/rmd 2>err || fail "rm -rf rmd: $(cat err)"
-rm -f mnt/rmf 2>err || fail "rm rmf: $(cat err)"
-mkdir mnt/nd 2>err || fail "mkdir: $(cat err)"
-mkfifo mnt/np 2>err || fail "mkfifo: $(cat err)"
-ln -s nd mnt/ns 2>err || fail "symlink: $(cat err)"
-rm -f mnt/wh && echo new > mnt/wh 2>err || fail "create over whiteout: $(cat err)"
-chmod 600 mnt/cpf 2>err || fail "copy-up file: $(cat err)"
-touch mnt/cpd/k2 2>err || fail "copy-up dir: $(cat err)"
-chown -h 0:0 mnt/cpl 2>err || fail "copy-up symlink: $(cat err)"
+errs=
+op() { local what=$1; shift; "$@" 2>err || errs="$errs; $what: $(cat err)"; }
+op "rm -rf rmd" rm -rf mnt/rmd
+op "rm rmf" rm -f mnt/rmf
+op mkdir mkdir mnt/nd
+op mkfifo mkfifo mnt/np
+op symlink ln -s nd mnt/ns
+op "create over whiteout" sh -c "rm -f mnt/wh && echo new > mnt/wh"
+op "copy-up file" chmod 600 mnt/cpf
+op "copy-up dir" touch mnt/cpd/k2
+op "copy-up symlink" chown -h 0:0 mnt/cpl
+[ -z "$errs" ] || echo "operation errors$errs"
 [ "$(cat mnt/wh)" = new ] && [ "$(cat mnt/cpf)" = c ] && [ -d mnt/nd ] && [ -p mnt/np ] \
-    && [ ! -e mnt/rmd ] && [ ! -e mnt/rmf ] || fail "operations did not take effect"
+    && [ ! -e mnt/rmd ] && [ ! -e mnt/rmf ] || errs="$errs; operations did not take effect"
 umnt
-[ "$(snap)" = "$before" ] || fail "a planted workdir entry was replaced, moved or modified"
+[ "$(snap)" = "$before" ] || fail "a planted workdir entry was replaced, moved or modified (missing: $(cd wd; for n in $(seq 1 40); do [ -e $n ] || printf '%s ' $n; done))"
+[ -z "$errs" ] || fail "operations failed on planted numbers$errs"
 ok workdir_entries_never_replaced
 echo "$pass passed"
