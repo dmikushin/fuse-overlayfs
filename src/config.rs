@@ -49,12 +49,13 @@ pub struct OverlayConfig {
     /// hard-linked there first, as <trash>/<ns>-<seq>/<path>, so a removal
     /// through the mount can be undone. Expiry is the caller's business.
     pub trash: Option<String>,
-    /// Bytes the trash may hold (0: unbounded). The daemon itself makes room
-    /// for every entry that fits: git-ignored, then untracked entries are
-    /// evicted (largest first), then tracked and unclassified ones (oldest
-    /// first); each eviction is a JSON line in <trash>.log. A file larger
-    /// than trash_max is not kept (logged, naming the bound, in the daemon
-    /// log and <trash>.log); its removal proceeds.
+    /// Bytes the trash may hold (0: unbounded). No removal succeeds
+    /// without its file in the trash. Room is made by evicting git-ignored,
+    /// then untracked entries (largest first), each eviction a JSON line in
+    /// <trash>.log; tracked and unclassified entries are never evicted. One
+    /// entry larger than trash_max is kept whole when nothing else would
+    /// remain. A removal that still does not fit fails with ENOSPC; the log
+    /// names the bound, the holdings and `worktree trash --empty NAME`.
     pub trash_max: u64,
     /// Bytes the upper layer may allocate (0: unbounded); growth beyond it
     /// fails with ENOSPC, see quota.rs.

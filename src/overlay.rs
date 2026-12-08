@@ -171,6 +171,8 @@ pub struct OverlayFs {
     trash_entries: parking_lot::Mutex<Option<TrashEntries>>,
     /// Held by the one thread classifying trash entries (git runs).
     trash_classifying: parking_lot::Mutex<()>,
+    /// Whether the git directory resolves inside the mount (gitdir_inside_mount).
+    gitdir_verdict: parking_lot::Mutex<Option<(std::path::PathBuf, bool)>>,
     /// lockfile=PATH: PATH.busy, held LOCK_EX while any file or directory
     /// handle is open (see [`BusyLock`]).
     busy: BusyLock,
@@ -321,6 +323,7 @@ impl OverlayFs {
             inode_backings: RwLock::new(FxHashMap::default()),
             trash_entries,
             trash_classifying: parking_lot::Mutex::new(()),
+            gitdir_verdict: parking_lot::Mutex::new(None),
             fh_to_ino: RwLock::new(FxHashMap::default()),
             passthrough_enabled: AtomicBool::new(false),
             notifier,
@@ -535,11 +538,20 @@ impl OverlayFs {
 
     /// Make the trash entry PLAN describes, as <trash>/<ns>-<seq>/<rel>.
     /// Called with no inode lock held when PLAN copies data (Copy), under
-    /// it otherwise (a link or a symlink: metadata only). An entry larger
-    /// than trash_max is not kept: logged, naming the bound, in the daemon
-    /// log and <trash>.log, and the operation proceeds. A failure keeps
-    /// nothing, removes nothing else from the trash, and is returned for the
-    /// caller to refuse its operation with.
+    /// it otherwise (a link or a symlink: metadata only).
+    ///
+    /// No removal ever succeeds without its file in the trash. With
+    /// trash_max, room is made by evicting git-ignored, then untracked
+    /// entries (largest first); tracked entries, and unclassified ones
+    /// (classification failed or timed out: treated as tracked), are never
+    /// evicted. One entry larger than trash_max is kept whole when nothing
+    /// else would remain in the trash (the bound is then that entry's
+    /// size). Anything else that does not fit is refused with ENOSPC, the
+    /// log naming the bound, what the trash holds and how to clear it. The
+    /// entry is counted here, before its file is made, so concurrent
+    /// removals cannot all pass the same check. A failure keeps nothing,
+    /// removes nothing else from the trash, and is returned for the caller
+    /// to refuse its operation with.
     fn trash_stage(&self, plan: KeepPlan) -> Result<Staged, i32> {
         let Some(trash) = self.config.trash.as_deref() else {
             return Ok(Staged {
@@ -548,16 +560,43 @@ impl OverlayFs {
                 charged: 0,
             });
         };
-        let max = self.config.trash_max;
-        if max > 0 && plan.size > max {
-            trash_log_refused(trash, &plan.rel, plan.size, max);
-            return Ok(Staged {
-                plan,
-                stamp: None,
-                charged: 0,
-            });
-        }
         let stamp = self.trash_new_stamp(trash);
+        {
+            let mut guard = self.trash_entries.lock();
+            let entries = guard.get_or_insert_with(|| trash_load(trash));
+            trash_consume_expired(trash, entries);
+            let max = self.config.trash_max;
+            if max > 0 {
+                let kept = TrashHolding::of(entries);
+                let fits = kept.fixed_bytes() + plan.size <= max || kept.fixed_count() == 0;
+                if !fits {
+                    warn!(
+                        "trash: keeping {} ({} bytes) does not fit in trash_max={}: the trash holds {} tracked entries ({} bytes) and {} unclassified ones ({} bytes), never evicted, and {} evictable ones ({} bytes); the removal is refused (ENOSPC). The owner clears it with `worktree trash --empty NAME` (audited), or entries leave by expiry",
+                        String::from_utf8_lossy(&plan.rel),
+                        plan.size,
+                        max,
+                        kept.tracked.0,
+                        kept.tracked.1,
+                        kept.unclassified.0,
+                        kept.unclassified.1,
+                        kept.evictable.0,
+                        kept.evictable.1
+                    );
+                    trash_log_refused(trash, &plan.rel, plan.size, max, &kept);
+                    return Err(libc::ENOSPC);
+                }
+                trash_make_room(trash, entries, plan.size, max);
+            }
+            entries.insert(
+                stamp.clone(),
+                TrashEntry {
+                    bytes: plan.size,
+                    rel: plan.rel.clone(),
+                    class: None,
+                    tried: false,
+                },
+            );
+        }
         let dir = std::path::Path::new(trash).join(&stamp);
         let dst = dir.join(OsStr::from_bytes(&plan.rel));
         let made = (|| -> std::io::Result<u64> {
@@ -586,6 +625,9 @@ impl OverlayFs {
             }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);
+                if let Some(entries) = self.trash_entries.lock().as_mut() {
+                    entries.remove(&stamp);
+                }
                 warn!(
                     "trash: keeping {} failed ({}); the operation is refused and the trash is left as it was",
                     String::from_utf8_lossy(&plan.rel),
@@ -599,34 +641,12 @@ impl OverlayFs {
     /// A staged entry whose operation did not happen: removed again.
     fn trash_discard(&self, staged: Staged) {
         if let (Some(trash), Some(stamp)) = (self.config.trash.as_deref(), staged.stamp) {
-            let _ = std::fs::remove_dir_all(std::path::Path::new(trash).join(stamp));
+            let _ = std::fs::remove_dir_all(std::path::Path::new(trash).join(&stamp));
+            if let Some(entries) = self.trash_entries.lock().as_mut() {
+                entries.remove(&stamp);
+            }
             crate::quota::release(staged.charged);
         }
-    }
-
-    /// Count a staged entry in the trash: with trash_max, entries are
-    /// evicted first until it fits (trash_make_room). Its class is decided
-    /// after the operation, outside the inode lock (trash_classify_pending).
-    fn trash_commit(&self, staged: Staged) {
-        let (Some(trash), Some(stamp)) = (self.config.trash.as_deref(), staged.stamp) else {
-            return;
-        };
-        let mut guard = self.trash_entries.lock();
-        let entries = guard.get_or_insert_with(|| trash_load(trash));
-        trash_consume_expired(trash, entries);
-        let max = self.config.trash_max;
-        if max > 0 {
-            trash_make_room(trash, entries, staged.plan.size, max);
-        }
-        entries.insert(
-            stamp,
-            TrashEntry {
-                bytes: staged.plan.size,
-                rel: staged.plan.rel,
-                class: None,
-                tried: false,
-            },
-        );
     }
 
     /// The next stamp <ns>-<seq>. The sequence orders the versions
@@ -655,6 +675,9 @@ impl OverlayFs {
         if self.config.trash.is_none() {
             return Ok(None);
         }
+        // Entries still unclassified count as tracked (never evicted): the
+        // previous removals' are classified first, with no lock held.
+        self.trash_classify_pending(false);
         let plan = {
             let mut inner = self.inner.write();
             let Some(node_id) = inner.do_lookup_file(parent, Some(name), &self.config) else {
@@ -720,6 +743,7 @@ impl OverlayFs {
         if self.config.trash.is_none() {
             return Ok(());
         }
+        self.trash_classify_pending(true);
         let plan = {
             let inner = self.inner.read();
             let Some(nid) = inner.lookup_node_id(ino) else {
@@ -735,8 +759,7 @@ impl OverlayFs {
             self.trash_plan(&inner, nid, true)?
         };
         if let Some(plan) = plan {
-            let staged = self.trash_stage(plan)?;
-            self.trash_commit(staged);
+            self.trash_stage(plan)?;
         }
         Ok(())
     }
@@ -750,16 +773,23 @@ impl OverlayFs {
     /// untracked only orders the evictable entries: decided when the trash
     /// is over half of trash_max. A git directory that resolves inside the
     /// mount is never handed to git: its entries are kept as tracked.
-    fn trash_classify_pending(&self) {
+    ///
+    /// MAY_RESOLVE: symlinks in the git directory's path may be resolved
+    /// (lookups that can enter this mount). False while the kernel may hold
+    /// a directory lock of this mount for the caller's request (before an
+    /// unlink or rename): a lookup through that directory would wait for
+    /// it. Without a verdict cached from an earlier call, classification
+    /// then waits for a later call.
+    fn trash_classify_pending(&self, may_resolve: bool) {
         let (Some(trash), max) = (self.config.trash.as_deref(), self.config.trash_max) else {
             return;
         };
         if max == 0 {
             return;
         }
-        let Some(_one) = self.trash_classifying.try_lock() else {
-            return; // another thread is classifying; its next pass takes these
-        };
+        // One classifier at a time; a second caller waits for it (no inode
+        // lock is held here) and then takes what is still pending.
+        let _one = self.trash_classifying.lock();
         let (unknown, split, pressure) = {
             let mut guard = self.trash_entries.lock();
             let Some(entries) = guard.as_mut() else {
@@ -809,8 +839,15 @@ impl OverlayFs {
             }
             (gitdir, gis)
         };
+        let inside = match &gitdir {
+            Ok(Some(g)) => match self.gitdir_inside_mount(g, may_resolve) {
+                Some(v) => v,
+                None => return,
+            },
+            _ => false,
+        };
         let gitdir = match gitdir {
-            Ok(Some(g)) if self.gitdir_inside_mount(&g) => {
+            Ok(Some(g)) if inside => {
                 warn!(
                     "trash: the git directory {} is inside the mount; git is never run on it and the trash entries are kept as tracked",
                     g.display()
@@ -895,15 +932,28 @@ impl OverlayFs {
     /// against the path, no filesystem access) and, when it exists outside
     /// the mount lexically, after resolving symlinks (called with no inode
     /// lock held: the resolution may look up names in this mount).
-    fn gitdir_inside_mount(&self, gitdir: &std::path::Path) -> bool {
+    /// The verdict after resolving symlinks is cached per git directory;
+    /// None: not known and MAY_RESOLVE is false.
+    fn gitdir_inside_mount(&self, gitdir: &std::path::Path, may_resolve: bool) -> Option<bool> {
         let Some(mnt) = self.config.mountpoint.as_deref() else {
-            return false;
+            return Some(false);
         };
         let mnt = lexical_normalize(std::path::Path::new(mnt));
         if lexical_normalize(gitdir).starts_with(&mnt) {
-            return true;
+            return Some(true);
         }
-        std::fs::canonicalize(gitdir).is_ok_and(|p| p.starts_with(&mnt))
+        let mut cached = self.gitdir_verdict.lock();
+        if let Some((g, v)) = cached.as_ref()
+            && g == gitdir
+        {
+            return Some(*v);
+        }
+        if !may_resolve {
+            return None;
+        }
+        let v = std::fs::canonicalize(gitdir).is_ok_and(|p| p.starts_with(&mnt));
+        *cached = Some((gitdir.to_path_buf(), v));
+        Some(v)
     }
 
     /// A protected entry: NAME directly below the mount root (FUSE inode 1).
@@ -1027,7 +1077,7 @@ impl OverlayFs {
         {
             let _ = notifier.inval_inode(INodeNo(fuse_ino), 0, 0);
         }
-        self.trash_classify_pending();
+        self.trash_classify_pending(true);
     }
 
     /// do_rm under the write lock. None: the file changed since PRE was
@@ -1116,9 +1166,6 @@ impl OverlayFs {
             return Some(Err(e.0));
         }
         crate::quota::release(release);
-        if let Some(s) = staged {
-            self.trash_commit(s);
-        }
 
         // Remove from parent's children, clean up inode table, and drop from arena.
         // If other hardlink names still reference the same inode, remember the
@@ -3363,9 +3410,6 @@ impl Filesystem for OverlayFs {
                 if !inner.nodes.get(&target).is_some_and(|n| n.is_dir()) {
                     release = self.removal_release(&inner, target, kept_by_link);
                 }
-                if let Some(s) = staged {
-                    self.trash_commit(s);
-                }
                 done = true;
                 break;
             }
@@ -3649,7 +3693,7 @@ impl Filesystem for OverlayFs {
             crate::quota::release(release);
         }
         reply.ok();
-        self.trash_classify_pending();
+        self.trash_classify_pending(true);
     }
 
     fn link(
@@ -5362,7 +5406,7 @@ struct KeepPlan {
     ident: (u64, u64, u64, i64, i64),
 }
 
-/// A trash entry made but not yet counted (trash_commit) or removed again
+/// A trash entry made (and counted) whose operation may still fail: then removed again
 /// (trash_discard). STAMP None: nothing was kept (larger than trash_max).
 #[derive(Debug)]
 struct Staged {
@@ -5422,8 +5466,8 @@ fn trash_log_eviction(trash: &str, stamp: &str, bytes: u64, class: Option<TrashC
     );
 }
 
-/// Record a file not kept because it is larger than trash_max.
-fn trash_log_refused(trash: &str, rel: &[u8], bytes: u64, max: u64) {
+/// Record a removal refused because its file does not fit in the trash.
+fn trash_log_refused(trash: &str, rel: &[u8], bytes: u64, max: u64, kept: &TrashHolding) {
     use std::io::Write;
     let shown = String::from_utf8_lossy(rel);
     if let Ok(mut log) = std::fs::OpenOptions::new()
@@ -5433,14 +5477,54 @@ fn trash_log_refused(trash: &str, rel: &[u8], bytes: u64, max: u64) {
     {
         let _ = writeln!(
             log,
-            "{{\"refused\": {:?}, \"bytes\": {}, \"trash_max\": {}}}",
-            shown, bytes, max
+            "{{\"refused\": {:?}, \"bytes\": {}, \"trash_max\": {}, \"tracked\": [{}, {}], \"unclassified\": [{}, {}], \"evictable\": [{}, {}], \"clear\": \"worktree trash --empty NAME\"}}",
+            shown,
+            bytes,
+            max,
+            kept.tracked.0,
+            kept.tracked.1,
+            kept.unclassified.0,
+            kept.unclassified.1,
+            kept.evictable.0,
+            kept.evictable.1
         );
     }
-    warn!(
-        "trash: {} ({} bytes) is larger than trash_max={} and is not kept; the operation proceeds without a copy",
-        shown, bytes, max
-    );
+}
+
+/// What the trash holds, as (count, bytes) per kind of entry.
+struct TrashHolding {
+    tracked: (u64, u64),
+    unclassified: (u64, u64),
+    evictable: (u64, u64),
+}
+
+impl TrashHolding {
+    fn of(entries: &TrashEntries) -> Self {
+        let mut h = TrashHolding {
+            tracked: (0, 0),
+            unclassified: (0, 0),
+            evictable: (0, 0),
+        };
+        for e in entries.values() {
+            let slot = match e.class {
+                Some(TrashClass::Tracked) => &mut h.tracked,
+                None => &mut h.unclassified,
+                Some(_) => &mut h.evictable,
+            };
+            slot.0 += 1;
+            slot.1 += e.bytes;
+        }
+        h
+    }
+
+    /// Entries never evicted (tracked, unclassified).
+    fn fixed_count(&self) -> u64 {
+        self.tracked.0 + self.unclassified.0
+    }
+
+    fn fixed_bytes(&self) -> u64 {
+        self.tracked.1 + self.unclassified.1
+    }
 }
 
 fn class_name(class: Option<TrashClass>) -> &'static str {
@@ -5478,36 +5562,30 @@ struct TrashEntry {
     tried: bool,
 }
 
-/// The order of eviction: ignored entries first, then untracked ones (both
-/// largest first, ties: the oldest); tracked and unclassified entries last,
-/// oldest first. The trash never refuses an entry that fits in trash_max:
-/// the worktree must stay writable without any other process.
-fn evict_rank(e: &TrashEntry) -> u8 {
+/// The order of eviction: git-ignored entries first, then untracked ones,
+/// both largest first (ties: the oldest). Tracked and unclassified entries
+/// are never evicted: None.
+fn evict_rank(e: &TrashEntry) -> Option<u8> {
     match e.class {
-        Some(TrashClass::Ignored) => 0,
-        Some(TrashClass::Untracked | TrashClass::NotTracked) => 1,
-        Some(TrashClass::Tracked) | None => 2,
+        Some(TrashClass::Ignored) => Some(0),
+        Some(TrashClass::Untracked | TrashClass::NotTracked) => Some(1),
+        Some(TrashClass::Tracked) | None => None,
     }
 }
 
-/// Evict entries until NEED more bytes fit in MAX (NEED <= MAX).
+/// Evict evictable entries until NEED more bytes fit in MAX, or none is
+/// left.
 fn trash_make_room(trash: &str, entries: &mut TrashEntries, need: u64, max: u64) {
     while trash_bytes(entries) + need > max {
         let Some(stamp) = entries
             .iter()
+            .filter_map(|(k, e)| evict_rank(e).map(|r| (k, e, r)))
             .min_by(|a, b| {
-                let (ra, rb) = (evict_rank(a.1), evict_rank(b.1));
-                ra.cmp(&rb).then_with(|| {
-                    if ra < 2 {
-                        b.1.bytes
-                            .cmp(&a.1.bytes)
-                            .then_with(|| stamp_order(a.0, b.0))
-                    } else {
-                        stamp_order(a.0, b.0)
-                    }
-                })
+                a.2.cmp(&b.2)
+                    .then_with(|| b.1.bytes.cmp(&a.1.bytes))
+                    .then_with(|| stamp_order(a.0, b.0))
             })
-            .map(|(k, _)| k.clone())
+            .map(|(k, _, _)| k.clone())
         else {
             return;
         };
@@ -6002,11 +6080,11 @@ mod review_tests {
         }
     }
 
-    /// Defect 6: a full trash of tracked (and unclassified) entries still
-    /// makes room for an entry that fits: ignored first, then untracked
-    /// (largest first), then tracked and unclassified, oldest first.
+    /// Defect 6: room is made from git-ignored, then untracked entries
+    /// (largest first); tracked and unclassified entries are never evicted,
+    /// not even the oldest one.
     #[test]
-    fn make_room_evicts_tracked_last_oldest_first() {
+    fn make_room_never_evicts_tracked_or_unclassified() {
         let d = scratch("room");
         let t = d.to_str().unwrap();
         let mut e = TrashEntries::new();
@@ -6027,20 +6105,28 @@ mod review_tests {
             "00000000000000000005-5".into(),
             entry(10, Some(TrashClass::Ignored)),
         );
-        // 340 held, max 340: 10 more needs one eviction: the ignored one.
+        // 340 held, max 340: 10 more evicts the ignored one only.
         trash_make_room(t, &mut e, 10, 340);
         assert!(!e.contains_key("00000000000000000005-5"));
-        // 160 more: the untracked ones, largest first (80 then 50), then the
-        // oldest tracked/unclassified one.
-        trash_make_room(t, &mut e, 160, 340);
+        assert_eq!(e.len(), 4);
+        // 1000 more: every evictable entry goes, largest first; the tracked
+        // and the unclassified one stay although the room is still short.
+        trash_make_room(t, &mut e, 1000, 340);
         assert!(!e.contains_key("00000000000000000004-4"));
         assert!(!e.contains_key("00000000000000000003-3"));
         assert!(
-            !e.contains_key("00000000000000000001-1"),
-            "the oldest tracked entry goes first"
+            e.contains_key("00000000000000000001-1"),
+            "the oldest, tracked entry is never evicted"
         );
-        assert!(e.contains_key("00000000000000000002-2"));
-        assert!(trash_bytes(&e) + 160 <= 340);
+        assert!(
+            e.contains_key("00000000000000000002-2"),
+            "an unclassified entry is never evicted"
+        );
+        let h = TrashHolding::of(&e);
+        assert_eq!(
+            (h.fixed_count(), h.fixed_bytes(), h.evictable.0),
+            (2, 200, 0)
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
