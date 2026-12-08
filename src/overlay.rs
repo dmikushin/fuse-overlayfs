@@ -5160,6 +5160,35 @@ fn parse_device(s: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// first_free_wd_number: one past the highest all-digit name, other names
+    /// ignored; the scan of 10 000 entries is timed (printed, see the
+    /// folder-fixes report: the mount-time cost of the scan).
+    #[test]
+    fn test_first_free_wd_number() {
+        use std::os::fd::AsRawFd;
+        let dir = std::env::temp_dir().join(format!("wd-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || std::fs::File::open(&dir).unwrap();
+        assert_eq!(first_free_wd_number(open().as_raw_fd()), 1);
+        for n in 1..=10_000u32 {
+            if n % 2 == 0 {
+                std::fs::create_dir(dir.join(n.to_string())).unwrap();
+            } else {
+                std::fs::File::create(dir.join(n.to_string())).unwrap();
+            }
+        }
+        std::fs::File::create(dir.join("99999x")).unwrap();
+        std::fs::File::create(dir.join("index")).unwrap();
+        let f = open();
+        let t = std::time::Instant::now();
+        let next = first_free_wd_number(f.as_raw_fd());
+        let took = t.elapsed();
+        eprintln!("first_free_wd_number: 10002 entries scanned in {:?}", took);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(next, 10_001);
+        assert_eq!(first_free_wd_number(-1), 1);
+    }
+
     #[test]
     fn test_parse_override_3_fields() {
         let mut st = crate::sys::fs::zeroed_stat();
