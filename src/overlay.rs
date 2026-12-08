@@ -424,13 +424,20 @@ impl OverlayFs {
         // link) could still change or empty the kept version. Such a file is
         // copied; a file with one link is linked (no copy, same bytes).
         let copy = copy || meta.as_ref().map(|m| std::os::unix::fs::MetadataExt::nlink(m) > 1).unwrap_or(false);
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut entries = self.trash_entries.lock();
+        let entries = entries.get_or_insert_with(|| {
+            let scanned = trash_scan(trash);
+            // The sequence orders the versions (undelete --version): it
+            // continues after the highest one kept, so a wall clock stepping
+            // backwards (the ns part) cannot reorder them, across remounts too.
+            let next = scanned.keys().filter_map(|k| stamp_seq(k)).max().map(|m| m + 1).unwrap_or(0);
+            TRASH_SEQ.fetch_max(next, std::sync::atomic::Ordering::Relaxed);
+            scanned
+        });
         let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let seq = TRASH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stamp = format!("{:020}-{}", ns, seq);
         let dst = std::path::Path::new(trash).join(&stamp).join(&rel);
-        let mut entries = self.trash_entries.lock();
-        let entries = entries.get_or_insert_with(|| trash_scan(trash));
         trash_consume_expired(trash, entries);
         let max = self.config.trash_max;
         if max > 0 && trash_bytes(entries) + size > max {
@@ -477,7 +484,23 @@ impl OverlayFs {
         }
         match result {
             Ok(()) => {
-                entries.insert(stamp, TrashEntry { bytes: size, rel, class: None });
+                // Classified now, against the index as it is when the file
+                // leaves the worktree: a later `git rm --cached`, `git rm`
+                // or `git switch` does not make a changed tracked file
+                // evictable. Recorded on the entry (survives a remount).
+                let class = if max > 0 {
+                    match self.index_tracked(inner, std::slice::from_ref(&rel)).pop().flatten() {
+                        Some(true) => Some(TrashClass::Tracked),
+                        Some(false) => Some(TrashClass::NotTracked),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(c) = class {
+                    trash_store_class(trash, &stamp, c);
+                }
+                entries.insert(stamp, TrashEntry { bytes: size, rel, class });
                 Ok(())
             }
             Err(e) => {
@@ -515,44 +538,112 @@ impl OverlayFs {
         trash_log_eviction(trash, &stamp, bytes);
     }
 
-    /// Classify the trash entries not yet classified, by git: ignored
-    /// (`git check-ignore`), tracked (in the index: `git ls-files`) or
-    /// untracked. Git runs on the worktree's own git directory (named by the
-    /// root `.git` file of the layers) with a work tree holding only the
-    /// `.gitignore` files of the entries' directories, read from the layers
-    /// directly: never through this mount, whose directory the caller's
-    /// unlink or rename holds locked. Without a git directory at the root
-    /// every entry is untracked; when git fails the entries stay
-    /// unclassified (never evicted).
+    /// Before an eviction: entries a timeout left unclassified get their
+    /// tracked/not-tracked decided against the index now (their state at
+    /// removal could not be read), and every not-tracked entry is split
+    /// into ignored and untracked (`git check-ignore`, one batch; per path
+    /// when the batch fails, so one bad path decides only itself).
     fn trash_classify(&self, inner: &OverlayInner, trash: &str, entries: &mut TrashEntries) {
-        let todo: Vec<String> = entries.values().filter(|e| e.class.is_none()).map(|e| e.rel.clone()).collect();
-        if todo.is_empty() {
+        let unknown: Vec<String> = entries.iter().filter(|(_, e)| e.class.is_none()).map(|(k, _)| k.clone()).collect();
+        if !unknown.is_empty() {
+            let rels: Vec<String> = unknown.iter().map(|k| entries[k].rel.clone()).collect();
+            for (stamp, t) in unknown.iter().zip(self.index_tracked(inner, &rels)) {
+                let c = match t {
+                    Some(true) => TrashClass::Tracked,
+                    Some(false) => TrashClass::NotTracked,
+                    None => continue,
+                };
+                if let Some(e) = entries.get_mut(stamp) {
+                    e.class = Some(c);
+                    trash_store_class(trash, stamp, c);
+                }
+            }
+        }
+        let split: Vec<String> = entries.iter().filter(|(_, e)| e.class == Some(TrashClass::NotTracked)).map(|(k, _)| k.clone()).collect();
+        if split.is_empty() {
             return;
         }
-        let set = |entries: &mut TrashEntries, class: &dyn Fn(&str) -> TrashClass| {
-            for e in entries.values_mut().filter(|e| e.class.is_none()) {
-                e.class = Some(class(&e.rel));
+        let rels: Vec<String> = split.iter().map(|k| entries[k].rel.clone()).collect();
+        for (stamp, c) in split.iter().zip(self.ignore_classify(inner, &rels)) {
+            if let (Some(c), Some(e)) = (c, entries.get_mut(stamp)) {
+                e.class = Some(c);
+                trash_store_class(trash, stamp, c);
             }
-        };
+        }
+    }
+
+    /// The worktree's git directory, from the root `.git` file of the
+    /// layers: Ok(None) without a root `.git` (nothing is tracked), Err when
+    /// it is not a `gitdir:` file.
+    fn trash_gitdir(&self, inner: &OverlayInner) -> Result<Option<String>, ()> {
         let Some(dotgit) = layer_read(inner, b".git") else {
-            set(entries, &|_| TrashClass::Untracked);
-            return;
+            return Ok(None);
         };
         let text = String::from_utf8_lossy(&dotgit);
         let Some(gitdir) = text.trim().strip_prefix("gitdir:").map(|s| s.trim().to_string()) else {
-            warn!("trash: the root .git is not a `gitdir:` file; trash entries stay unclassified");
-            return;
+            warn!("trash: the root .git is not a `gitdir:` file; trash entries are kept as tracked");
+            return Err(());
         };
-        let gitdir = match self.config.mountpoint.as_deref() {
+        Ok(Some(match self.config.mountpoint.as_deref() {
             Some(m) if !gitdir.starts_with('/') => format!("{}/{}", m, gitdir),
             _ => gitdir,
+        }))
+    }
+
+    /// Whether the index holds each of RELS now: Some(true|false), or None
+    /// when git did not answer within GIT_LIMIT. The paths of the index are
+    /// listed once (`git ls-files`) and reused while the index file keeps
+    /// its identity (inode, size, mtime, ctime), so a removal costs a stat,
+    /// not a git run.
+    fn index_tracked(&self, inner: &OverlayInner, rels: &[String]) -> Vec<Option<bool>> {
+        let gitdir = match self.trash_gitdir(inner) {
+            Ok(Some(g)) => g,
+            Ok(None) => return rels.iter().map(|_| Some(false)).collect(),
+            Err(()) => return rels.iter().map(|_| Some(true)).collect(),
+        };
+        use std::os::unix::fs::MetadataExt;
+        let index = std::path::Path::new(&gitdir).join("index");
+        let key = std::fs::metadata(&index).ok().map(|m| (m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()));
+        let mut cache = TRASH_INDEX.lock();
+        if key.is_none() || cache.as_ref().map(|c| (c.0.as_str(), c.1)) != Some((gitdir.as_str(), key)) {
+            let Some(trash) = self.config.trash.as_deref() else {
+                return rels.iter().map(|_| None).collect();
+            };
+            match git_run(&gitdir, trash, &["ls-files", "-z", "--cached"], b"", std::time::Instant::now() + GIT_LIMIT) {
+                Ok((0, out)) => {
+                    let set = out.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+                    *cache = Some((gitdir.clone(), key, set));
+                }
+                Ok(_) | Err(Some(_)) => return rels.iter().map(|_| Some(true)).collect(),
+                Err(None) => return rels.iter().map(|_| None).collect(),
+            }
+        }
+        let set = &cache.as_ref().expect("filled above").2;
+        rels.iter().map(|r| Some(set.contains(r))).collect()
+    }
+
+    /// Ignored or untracked, for paths the index does not hold: `git
+    /// check-ignore` on the worktree's git directory with a work tree
+    /// holding only the `.gitignore` files of the paths' directories, read
+    /// from the layers directly (never through this mount, whose directory
+    /// the caller's unlink or rename holds locked). A path git fails on (a
+    /// path inside a submodule: exit 128) is tracked (never evicted); a
+    /// timeout leaves the paths not-tracked (evictable as untracked).
+    fn ignore_classify(&self, inner: &OverlayInner, rels: &[String]) -> Vec<Option<TrashClass>> {
+        let gitdir = match self.trash_gitdir(inner) {
+            Ok(Some(g)) => g,
+            Ok(None) => return rels.iter().map(|_| Some(TrashClass::Untracked)).collect(),
+            Err(()) => return rels.iter().map(|_| Some(TrashClass::Tracked)).collect(),
+        };
+        let Some(trash) = self.config.trash.as_deref() else {
+            return rels.iter().map(|_| None).collect();
         };
         static VIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let view = format!("{}.gitview-{}", trash, VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let view_path = std::path::Path::new(&view);
         let _ = std::fs::remove_dir_all(view_path);
         let mut dirs = std::collections::BTreeSet::new();
-        for rel in &todo {
+        for rel in rels {
             let mut d = std::path::Path::new(rel.as_str()).parent();
             while let Some(p) = d {
                 dirs.insert(p.to_path_buf());
@@ -570,66 +661,38 @@ impl OverlayFs {
             }
             Ok(())
         })();
-        // check-ignore reads the paths from stdin; ls-files takes them as
-        // literal pathspecs, in chunks (ARG_MAX).
-        let run = |args: &[&str], paths: &[String]| -> Option<Vec<String>> {
-            use std::io::Write;
-            let stdin_paths = paths.is_empty();
-            let mut child = std::process::Command::new("git")
-                .args(args)
-                .args(paths)
-                .env("GIT_DIR", &gitdir)
-                .env("GIT_WORK_TREE", &view)
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .current_dir(&view)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| warn!("trash: running git {} failed: {}", args[0], e))
-                .ok()?;
-            let mut stdin = child.stdin.take()?;
-            if stdin_paths {
-                for rel in &todo {
-                    let _ = stdin.write_all(rel.as_bytes());
-                    let _ = stdin.write_all(b"\0");
-                }
+        if let Err(e) = made {
+            warn!("trash: preparing {} failed ({}); the entries stay not-tracked (evicted as untracked)", view, e);
+            let _ = std::fs::remove_dir_all(view_path);
+            return rels.iter().map(|_| None).collect();
+        }
+        let deadline = std::time::Instant::now() + GIT_LIMIT;
+        let ask = |batch: &[String]| -> Result<std::collections::HashSet<String>, Option<i32>> {
+            let mut input = Vec::new();
+            for r in batch {
+                input.extend_from_slice(r.as_bytes());
+                input.push(0);
             }
-            drop(stdin);
-            let out = child.wait_with_output().ok()?;
-            // check-ignore exits 1 when no path is ignored.
-            if !(out.status.success() || (args[0] == "check-ignore" && out.status.code() == Some(1))) {
-                warn!("trash: git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-                return None;
-            }
-            Some(out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
+            let (_, out) = git_run(&gitdir, &view, &["check-ignore", "-z", "--stdin"], &input, deadline)?;
+            Ok(out.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
         };
-        let classes = match made {
-            Ok(()) => run(&["check-ignore", "-z", "--stdin"], &[]).zip(
-                todo.chunks(256)
-                    .map(|c| run(&["--literal-pathspecs", "ls-files", "-z", "--cached", "--"], c))
-                    .collect::<Option<Vec<_>>>()
-                    .map(|v| v.concat()),
-            ),
-            Err(e) => {
-                warn!("trash: preparing {} failed ({}); trash entries stay unclassified", view, e);
-                None
-            }
+        let classify = |ignored: &std::collections::HashSet<String>, r: &String| {
+            Some(if ignored.contains(r) { TrashClass::Ignored } else { TrashClass::Untracked })
+        };
+        let out = match ask(rels) {
+            Ok(ignored) => rels.iter().map(|r| classify(&ignored, r)).collect(),
+            Err(None) => rels.iter().map(|_| None).collect(),
+            Err(Some(_)) => rels
+                .iter()
+                .map(|r| match ask(std::slice::from_ref(r)) {
+                    Ok(ignored) => classify(&ignored, r),
+                    Err(Some(_)) => Some(TrashClass::Tracked),
+                    Err(None) => None,
+                })
+                .collect(),
         };
         let _ = std::fs::remove_dir_all(view_path);
-        if let Some((ignored, tracked)) = classes {
-            let ignored: std::collections::HashSet<String> = ignored.into_iter().collect();
-            let tracked: std::collections::HashSet<String> = tracked.into_iter().collect();
-            set(entries, &|rel| {
-                if tracked.contains(rel) {
-                    TrashClass::Tracked
-                } else if ignored.contains(rel) {
-                    TrashClass::Ignored
-                } else {
-                    TrashClass::Untracked
-                }
-            });
-        }
+        out
     }
 
     /// A protected entry: NAME directly below the mount root (FUSE inode 1).
@@ -4812,6 +4875,9 @@ enum TrashClass {
     Ignored,
     Untracked,
     Tracked,
+    /// Not in the index at removal; ignored or untracked is decided at
+    /// the next eviction (it only orders the evictable entries).
+    NotTracked,
 }
 
 /// One trash entry (a <ns>-<seq> directory holding one file at REL).
@@ -4819,13 +4885,14 @@ enum TrashClass {
 struct TrashEntry {
     bytes: u64,
     rel: String,
-    /// None: not classified yet (or git failed): not evictable.
+    /// Decided when the entry was made (trash_store_class). None: git
+    /// timed out (or a remount lost it): not evictable.
     class: Option<TrashClass>,
 }
 
 impl TrashEntry {
     fn evictable(&self) -> bool {
-        matches!(self.class, Some(TrashClass::Ignored | TrashClass::Untracked))
+        matches!(self.class, Some(TrashClass::Ignored | TrashClass::Untracked | TrashClass::NotTracked))
     }
 }
 
@@ -4836,35 +4903,151 @@ fn trash_bytes(entries: &TrashEntries) -> u64 {
     entries.values().map(|e| e.bytes).sum()
 }
 
-/// Consume <trash>.expired: the entries the client's expiry removed, one
-/// `{"expired": "<stamp>", "bytes": N}` line each (N: the bytes it removed).
-/// The reported bytes leave the accounting; an entry whose bytes are all
-/// reported (or whose directory is gone) leaves it entirely.
+/// Consume the reports of the client's expiry: <trash>.expired.d/<name>,
+/// each file one `{"expired": "<stamp>", "bytes": N}` (N: the bytes it
+/// removed), written whole and renamed into place, so no report is lost
+/// or read half-written; names starting with '.' are still being written.
+/// A file is removed after it is read. The reported bytes leave the
+/// accounting; an entry whose bytes are all reported (or whose directory
+/// is gone) leaves it entirely.
 fn trash_consume_expired(trash: &str, entries: &mut TrashEntries) {
-    let report = format!("{}.expired", trash);
-    let taken = format!("{}.expired.taken", trash);
-    if std::fs::rename(&report, &taken).is_err() {
+    let dir = format!("{}.expired.d", trash);
+    let Ok(rd) = std::fs::read_dir(&dir) else {
         return;
-    }
-    let text = std::fs::read_to_string(&taken).unwrap_or_default();
-    let _ = std::fs::remove_file(&taken);
-    for line in text.lines() {
-        let field = |key: &str| -> Option<&str> {
-            let at = line.find(&format!("\"{}\":", key))? + key.len() + 3;
-            let rest = line[at..].trim_start().trim_start_matches('"');
-            Some(&rest[..rest.find(|c: char| c == '"' || c == ',' || c == '}').unwrap_or(rest.len())])
-        };
-        let (Some(stamp), Some(bytes)) = (field("expired"), field("bytes").and_then(|b| b.trim().parse::<u64>().ok())) else {
-            warn!("trash: ignoring a malformed line of {}: {}", report, line);
+    };
+    for f in rd.flatten() {
+        if f.file_name().to_string_lossy().starts_with('.') {
             continue;
-        };
-        let gone = !std::path::Path::new(trash).join(stamp).exists();
-        if let Some(e) = entries.get_mut(stamp) {
-            e.bytes = e.bytes.saturating_sub(bytes);
-            if e.bytes == 0 || gone {
-                entries.remove(stamp);
+        }
+        let text = std::fs::read_to_string(f.path()).unwrap_or_default();
+        let _ = std::fs::remove_file(f.path());
+        for line in text.lines() {
+            let field = |key: &str| -> Option<&str> {
+                let at = line.find(&format!("\"{}\":", key))? + key.len() + 3;
+                let rest = line[at..].trim_start().trim_start_matches('"');
+                Some(&rest[..rest.find(|c: char| c == '"' || c == ',' || c == '}').unwrap_or(rest.len())])
+            };
+            let (Some(stamp), Some(bytes)) = (field("expired"), field("bytes").and_then(|b| b.trim().parse::<u64>().ok())) else {
+                warn!("trash: ignoring a malformed expiry report {}: {}", f.path().display(), line);
+                continue;
+            };
+            let gone = !std::path::Path::new(trash).join(stamp).exists();
+            if let Some(e) = entries.get_mut(stamp) {
+                e.bytes = e.bytes.saturating_sub(bytes);
+                if e.bytes == 0 || gone {
+                    entries.remove(stamp);
+                }
             }
         }
+    }
+}
+
+/// Every git run of the trash is bounded: it runs under the overlay's lock.
+const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The index listing: (git dir, the index file's identity, its paths).
+type IndexListing = (String, Option<(u64, u64, i64, i64, i64, i64)>, std::collections::HashSet<String>);
+static TRASH_INDEX: parking_lot::Mutex<Option<IndexListing>> = parking_lot::Mutex::new(None);
+
+/// Run git on GITDIR with work tree WORKTREE, INPUT on stdin, killed at
+/// DEADLINE. Ok((exit code 0 or 1, stdout)); Err(Some(code)) when it
+/// failed, Err(None) when it did not finish in time.
+fn git_run(gitdir: &str, worktree: &str, args: &[&str], input: &[u8], deadline: std::time::Instant) -> Result<(i32, Vec<u8>), Option<i32>> {
+    use std::io::{Read, Write};
+    let mut child = std::process::Command::new("git")
+        .args(args)
+        .env("GIT_DIR", gitdir)
+        .env("GIT_WORK_TREE", worktree)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .current_dir(worktree)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            warn!("trash: running git {} failed: {}", args.join(" "), e);
+            Some(-1)
+        })?;
+    // Output is read on threads: a large listing must not block the child.
+    let mut stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = stdout.read_to_end(&mut b);
+        b
+    });
+    let err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = stderr.read_to_end(&mut b);
+        b
+    });
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input);
+    }
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = out.join().unwrap_or_default();
+                let err = err.join().unwrap_or_default();
+                let code = status.code().unwrap_or(-1);
+                if code != 0 && code != 1 {
+                    warn!("trash: git {} exited {}: {}", args.join(" "), code, String::from_utf8_lossy(&err).trim());
+                    return Err(Some(code));
+                }
+                return Ok((code, out));
+            }
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(1)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                warn!("trash: git {} did not finish within {:?}; its entries stay unclassified", args.join(" "), GIT_LIMIT);
+                return Err(None);
+            }
+        }
+    }
+}
+
+/// The next sequence number of a trash stamp (<ns>-<seq>).
+static TRASH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn stamp_seq(stamp: &str) -> Option<u64> {
+    stamp.split_once('-').and_then(|(_, s)| s.parse().ok())
+}
+
+const TRASH_CLASS_XATTR: &str = "user.overlayfs-pipeline.trash-class";
+
+/// Record CLASS on the entry's directory (an xattr), so a remount reads the
+/// class decided at removal time. Where xattrs are not supported the entry
+/// is unclassified after a remount (not evictable until re-classified).
+fn trash_store_class(trash: &str, stamp: &str, class: TrashClass) {
+    let v: &[u8] = match class {
+        TrashClass::Ignored => b"ignored",
+        TrashClass::Untracked => b"untracked",
+        TrashClass::Tracked => b"tracked",
+        TrashClass::NotTracked => b"nottracked",
+    };
+    let (Ok(path), Ok(name)) = (
+        std::ffi::CString::new(std::path::Path::new(trash).join(stamp).as_os_str().as_encoded_bytes()),
+        std::ffi::CString::new(TRASH_CLASS_XATTR),
+    ) else {
+        return;
+    };
+    if unsafe { libc::lsetxattr(path.as_ptr(), name.as_ptr(), v.as_ptr() as *const libc::c_void, v.len(), 0) } != 0 {
+        warn!("trash: recording the class of {} failed ({}); after a remount it is not evictable until classified again", stamp, std::io::Error::last_os_error());
+    }
+}
+
+fn trash_load_class(dir: &std::path::Path) -> Option<TrashClass> {
+    let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    let name = std::ffi::CString::new(TRASH_CLASS_XATTR).ok()?;
+    let mut buf = [0u8; 16];
+    let n = unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    match &buf[..usize::try_from(n).ok()?] {
+        b"ignored" => Some(TrashClass::Ignored),
+        b"untracked" => Some(TrashClass::Untracked),
+        b"tracked" => Some(TrashClass::Tracked),
+        b"nottracked" => Some(TrashClass::NotTracked),
+        _ => None,
     }
 }
 
@@ -4927,7 +5110,8 @@ fn trash_scan(trash: &str) -> TrashEntries {
             if let Some(name) = e.file_name().to_str() {
                 let mut rel = None;
                 let bytes = walk(&e.path(), &e.path(), &mut rel);
-                out.insert(name.to_string(), TrashEntry { bytes, rel: rel.unwrap_or_default(), class: None });
+                let class = trash_load_class(&e.path());
+                out.insert(name.to_string(), TrashEntry { bytes, rel: rel.unwrap_or_default(), class });
             }
         }
     }
