@@ -12,6 +12,10 @@
 # $T/lk.alive to be released, so the next mount never races the exit of the
 # previous daemon.
 #
+# A test may set, before sourcing: REVIEW_UNSHARE (the namespace command,
+# default "unshare -rm") and REVIEW_WRAP (a command prefix the daemon runs
+# under, e.g. setpriv dropping capabilities).
+#
 # A test that probes for a frozen mount never waits for the freeze to end: it
 # polls the probed command for a deadline, reports FAIL when it is still
 # running, and then recovers by killing its own daemon (by PID).
@@ -22,7 +26,7 @@ if [ -z "${REVIEW_IN_NS:-}" ]; then
     rc=0
     for mode in ${REVIEW_MODES:-foreground daemonized}; do
         echo "== mode $mode"
-        REVIEW_IN_NS=1 REVIEW_MODE=$mode unshare -rm "$0" "$@" || rc=1
+        REVIEW_IN_NS=1 REVIEW_MODE=$mode ${REVIEW_UNSHARE:-unshare -rm} "$0" "$@" || rc=1
     done
     exit $rc
 fi
@@ -71,7 +75,7 @@ daemon_pid() {
 mnt() {
     local o="lowerdir=$T/l1,upperdir=$T/up,workdir=$T/wd,lockfile=$T/lk${1:+,$1}"
     if [ "$REVIEW_MODE" = daemonized ]; then
-        FUSE_OVERLAYFS_DEBUG_LOG=$T/daemon.log "$BIN" -o "$o" "$T/mnt" 2>>"$T/daemon.log" \
+        FUSE_OVERLAYFS_DEBUG_LOG=$T/daemon.log ${REVIEW_WRAP:-} "$BIN" -o "$o" "$T/mnt" 2>>"$T/daemon.log" \
             || { echo "FAIL mount: daemonized mount failed"; cat "$T/daemon.log"; exit 1; }
         for _ in $(seq 200); do grep -q " $T/mnt " /proc/mounts && break; sleep 0.02; done
         grep -q " $T/mnt " /proc/mounts || { echo "FAIL mount did not appear"; exit 1; }
@@ -79,7 +83,7 @@ mnt() {
         [ -n "$DPID" ] || { echo "FAIL mount: no daemon process found"; exit 1; }
         return 0
     fi
-    "$BIN" -f -o "$o" "$T/mnt" 2>>"$T/daemon.log" &
+    ${REVIEW_WRAP:-} "$BIN" -f -o "$o" "$T/mnt" 2>>"$T/daemon.log" &
     DPID=$!
     for _ in $(seq 200); do
         grep -q " $T/mnt " /proc/mounts && return 0
