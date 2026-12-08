@@ -52,6 +52,14 @@ expect_ok "$(wr c 3)" "write after delete"
 ok cap_enospc_then_usable
 umnt
 
+# 1b. reopening an upper file: its writes are metered too (a FUSE passthrough
+# fd would write the upper without reaching the daemon)
+fresh; mnt "max_upper_bytes=$((4 * MiB))"
+echo x > merged/p
+r=$( (dd if=/dev/zero of=merged/p bs=1M count=6 oflag=append conv=notrunc,fsync status=none) 2>&1 || true); expect_enospc "$r" "append to reopened upper file"
+ok reopened_upper_file_metered
+umnt
+
 # 2. no option (and =0) -> no limit
 for opt in "" "max_upper_bytes=0"; do
     fresh; mnt "$opt"
