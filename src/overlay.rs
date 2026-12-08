@@ -1300,32 +1300,62 @@ impl OverlayInner {
         )
     }
 
-    /// Inherit POSIX ACL from parent directory to a newly created file/dir.
-    fn inherit_acl(&self, parent_id: NodeId, target_fd: RawFd, config: &OverlayConfig) {
+    /// The parent's default ACL (system.posix_acl_default xattr bytes), if
+    /// it has one and ACLs are on.
+    fn parent_default_acl(&self, parent_id: NodeId, config: &OverlayConfig) -> Option<Vec<u8>> {
         if config.noacl {
-            return;
+            return None;
         }
         let parent_path = self.node_path(parent_id);
-        let parent = match self.nodes.get(&parent_id) {
-            Some(n) => n,
-            None => return,
-        };
-        let layer = match self.layers.get(parent.layer_idx) {
-            Some(l) => l,
-            None => return,
-        };
-        // Read default ACL from parent directory
-        const ACL_XATTR: &str = "system.posix_acl_default";
+        let layer = self.layers.get(self.nodes.get(&parent_id)?.layer_idx)?;
         let mut buf = vec![0u8; 4096];
-        let len = match layer.ds.getxattr(&parent_path, ACL_XATTR, &mut buf) {
-            Ok(n) => n,
-            Err(_) => return,
-        };
-        if len == 0 {
-            return;
+        match layer.ds.getxattr(&parent_path, ACL_DEFAULT_XATTR, &mut buf) {
+            Ok(n) if n > 0 => {
+                buf.truncate(n);
+                Some(buf)
+            }
+            _ => None,
         }
-        // Apply to target
-        let _ = crate::sys::xattr::fsetxattr(target_fd, ACL_XATTR, &buf[..len], 0);
+    }
+
+    /// Give an object a request just created (FD, still owned by the daemon,
+    /// before any chown) the mode and ACLs the kernel gives an object created
+    /// in the parent directly: without a default ACL on the parent, MODE minus
+    /// the caller's UMASK; with one, the umask is ignored and the access ACL
+    /// is the default ACL masked by MODE (posix_acl_create), and a directory
+    /// inherits the default ACL. Set explicitly because the object may be
+    /// created in the workdir (no default ACL there) and because the daemon's
+    /// own process umask also stripped the creation mode (sudo's 0077 made
+    /// every agent file 0600). It runs before the chown: afterwards a daemon
+    /// without CAP_FOWNER may no longer change the mode or the ACLs.
+    fn init_created_object(
+        &self,
+        parent_id: NodeId,
+        fd: RawFd,
+        mode: u32,
+        umask: u32,
+        is_dir: bool,
+        config: &OverlayConfig,
+    ) -> FsResult<()> {
+        let default = match self.parent_default_acl(parent_id, config) {
+            None => return crate::sys::fs::fchmod(fd, mode & !umask & 0o7777),
+            Some(d) => d,
+        };
+        match acl_create_masq(&default, mode & 0o7777) {
+            Some((access, new_mode, extended)) => {
+                crate::sys::fs::fchmod(fd, new_mode)?;
+                if extended {
+                    crate::sys::xattr::fsetxattr(fd, ACL_ACCESS_XATTR, &access, 0)?;
+                }
+            }
+            // An unparsable default ACL: the mode the kernel would give
+            // without one, and no ACL rather than a guessed one.
+            None => crate::sys::fs::fchmod(fd, mode & !umask & 0o7777)?,
+        }
+        if is_dir {
+            crate::sys::xattr::fsetxattr(fd, ACL_DEFAULT_XATTR, &default, 0)?;
+        }
+        Ok(())
     }
 
     /// Insert a child node into the arena and register it under the parent.
@@ -2320,13 +2350,68 @@ impl OverlayInner {
     }
 }
 
-/// The mode of an object a request creates: the caller's MODE minus the
-/// caller's UMASK (FUSE_DONT_MASK makes the kernel pass the umask instead of
-/// applying it). Set explicitly on the new object because the daemon's own
-/// process umask (inherited from whoever started it: 0077 from sudo made
-/// every agent file 0600) also stripped the creation mode.
-fn created_mode(mode: u32, umask: u32) -> u32 {
-    mode & !umask & 0o7777
+const ACL_ACCESS_XATTR: &str = "system.posix_acl_access";
+const ACL_DEFAULT_XATTR: &str = "system.posix_acl_default";
+
+/// posix_acl_create_masq of the kernel (fs/posix_acl.c) on the xattr form of
+/// an ACL (u32 version 2, then entries u16 tag, u16 perm, u32 id, little
+/// endian): the access ACL of a new object from the parent's DEFAULT ACL and
+/// the requested MODE (permission bits), and the resulting mode. The third
+/// value is true when the ACL has entries beyond owner/group/other (it must
+/// be stored; otherwise the mode alone says it all). None: malformed.
+fn acl_create_masq(default: &[u8], mode: u32) -> Option<(Vec<u8>, u32, bool)> {
+    const USER_OBJ: u16 = 0x01;
+    const USER: u16 = 0x02;
+    const GROUP_OBJ: u16 = 0x04;
+    const GROUP: u16 = 0x08;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+    if default.len() < 4 || (default.len() - 4) % 8 != 0 {
+        return None;
+    }
+    if u32::from_le_bytes(default[..4].try_into().ok()?) != 2 {
+        return None;
+    }
+    let mut acl = default.to_vec();
+    let mut mode = mode;
+    let mut extended = false;
+    let (mut group_obj, mut mask) = (None, None);
+    for off in (4..acl.len()).step_by(8) {
+        let tag = u16::from_le_bytes([acl[off], acl[off + 1]]);
+        let perm = u16::from_le_bytes([acl[off + 2], acl[off + 3]]) as u32;
+        let new_perm = match tag {
+            USER_OBJ => {
+                let p = perm & (mode >> 6) & 7;
+                mode &= (p << 6) | !0o700;
+                p
+            }
+            USER | GROUP => {
+                extended = true;
+                perm
+            }
+            GROUP_OBJ => {
+                group_obj = Some(off);
+                perm
+            }
+            MASK => {
+                extended = true;
+                mask = Some(off);
+                perm
+            }
+            OTHER => {
+                let p = perm & mode & 7;
+                mode &= p | !0o007;
+                p
+            }
+            _ => return None,
+        };
+        acl[off + 2..off + 4].copy_from_slice(&(new_perm as u16).to_le_bytes());
+    }
+    let off = mask.or(group_obj)?;
+    let perm = u16::from_le_bytes([acl[off + 2], acl[off + 3]]) as u32 & (mode >> 3) & 7;
+    mode &= (perm << 3) | !0o070;
+    acl[off + 2..off + 4].copy_from_slice(&(perm as u16).to_le_bytes());
+    Some((acl, mode, extended))
 }
 
 impl Filesystem for OverlayFs {
@@ -2993,6 +3078,30 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
+        // Mode and ACLs while the daemon still owns the node (see
+        // init_created_object). A node that cannot be opened (a device
+        // without a driver) gets the umask-masked mode by path.
+        let init = match crate::sys::openat2::safe_openat(
+            inner.workdir_fd,
+            wd_name.as_bytes(),
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        ) {
+            Ok(fd) => inner.init_created_object(
+                pnode_id,
+                fd.as_raw_fd(),
+                mode,
+                umask,
+                false,
+                &self.config,
+            ),
+            Err(_) => crate::sys::fs::fchmodat(inner.workdir_fd, &c_wd, mode & !umask & 0o7777, 0),
+        };
+        if let Err(e) = init {
+            let _ = crate::sys::fs::unlinkat(inner.workdir_fd, &c_wd, 0);
+            reply.error(Errno::from_i32(e.0));
+            return;
+        }
         let host_uid = inner.map_uid(req.uid(), &self.config);
         let host_gid = inner.map_gid(req.gid(), &self.config);
         let _ = crate::sys::fs::fchownat(
@@ -3002,23 +3111,6 @@ impl Filesystem for OverlayFs {
             host_gid,
             libc::AT_SYMLINK_NOFOLLOW,
         );
-
-        if let Ok(wd_fd) = crate::sys::openat2::safe_openat(
-            inner.workdir_fd,
-            wd_name.as_bytes(),
-            libc::O_RDONLY | libc::O_NONBLOCK,
-            0,
-        ) {
-            inner.inherit_acl(pnode_id, wd_fd.as_raw_fd(), &self.config);
-        }
-
-        if let Err(e) =
-            crate::sys::fs::fchmodat(inner.workdir_fd, &c_wd, created_mode(mode, umask), 0)
-        {
-            let _ = crate::sys::fs::unlinkat(inner.workdir_fd, &c_wd, 0);
-            reply.error(Errno::from_i32(e.0));
-            return;
-        }
 
         // Safely resolve destination parent for rename
         let (_dst_guard, dst_dirfd, c_dst_name) = match safe_parent(upper_fd, &child_path) {
@@ -3112,15 +3204,6 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
-        let host_uid = inner.map_uid(req.uid(), &self.config);
-        let host_gid = inner.map_gid(req.gid(), &self.config);
-        let _ = crate::sys::fs::fchownat(
-            inner.workdir_fd,
-            &c_wd,
-            host_uid,
-            host_gid,
-            libc::AT_SYMLINK_NOFOLLOW,
-        );
 
         if pnode_last_layer > 0
             && let Ok(fd) = crate::sys::openat2::safe_openat(
@@ -3133,22 +3216,32 @@ impl Filesystem for OverlayFs {
             let _ = whiteout::set_fd_opaque(fd.as_raw_fd());
         }
 
-        if let Ok(fd) = crate::sys::openat2::safe_openat(
+        // Mode and ACLs while the daemon still owns the directory (see
+        // init_created_object).
+        let init = crate::sys::openat2::safe_openat(
             inner.workdir_fd,
             wd_name.as_bytes(),
             libc::O_RDONLY | libc::O_DIRECTORY,
             0,
-        ) {
-            inner.inherit_acl(pnode_id, fd.as_raw_fd(), &self.config);
-        }
-
-        if let Err(e) =
-            crate::sys::fs::fchmodat(inner.workdir_fd, &c_wd, created_mode(mode, umask), 0)
-        {
+        )
+        .and_then(|fd| {
+            inner.init_created_object(pnode_id, fd.as_raw_fd(), mode, umask, true, &self.config)
+        });
+        if let Err(e) = init {
             let _ = crate::sys::fs::unlinkat(inner.workdir_fd, &c_wd, libc::AT_REMOVEDIR);
             reply.error(Errno::from_i32(e.0));
             return;
         }
+
+        let host_uid = inner.map_uid(req.uid(), &self.config);
+        let host_gid = inner.map_gid(req.gid(), &self.config);
+        let _ = crate::sys::fs::fchownat(
+            inner.workdir_fd,
+            &c_wd,
+            host_uid,
+            host_gid,
+            libc::AT_SYMLINK_NOFOLLOW,
+        );
 
         // Safely resolve destination parent for rename
         let (_dst_guard, dst_dirfd, c_dst_name) = match safe_parent(upper_fd, &child_path) {
@@ -4466,14 +4559,17 @@ impl Filesystem for OverlayFs {
             // into O_RDWR (writeback is off with max_upper_bytes).
             wd_file
         };
-        let host_uid = inner.map_uid(req.uid(), &self.config);
-        let host_gid = inner.map_gid(req.gid(), &self.config);
-        let _ = crate::sys::fs::fchown(fd.as_raw_fd(), host_uid, host_gid);
-        inner.inherit_acl(pnode_id, fd.as_raw_fd(), &self.config);
-        if let Err(e) = crate::sys::fs::fchmod(fd.as_raw_fd(), created_mode(mode, umask)) {
+        // Mode and ACLs while the daemon still owns the file (see
+        // init_created_object), then the owner.
+        if let Err(e) =
+            inner.init_created_object(pnode_id, fd.as_raw_fd(), mode, umask, false, &self.config)
+        {
             reply.error(Errno::from_i32(e.0));
             return;
         }
+        let host_uid = inner.map_uid(req.uid(), &self.config);
+        let host_gid = inner.map_gid(req.gid(), &self.config);
+        let _ = crate::sys::fs::fchown(fd.as_raw_fd(), host_uid, host_gid);
 
         let mut st =
             match inner.layers[0]
@@ -5184,6 +5280,58 @@ fn parse_device(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut v = 2u32.to_le_bytes().to_vec();
+        for &(tag, perm, id) in entries {
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&perm.to_le_bytes());
+            v.extend_from_slice(&id.to_le_bytes());
+        }
+        v
+    }
+
+    /// acl_create_masq follows the kernel's posix_acl_create_masq; the
+    /// expected values are what tmpfs gives for the same default ACL
+    /// (tests/test-cap-recreate-5-default-acl.sh compares the two live).
+    #[test]
+    fn acl_create_masq_like_kernel() {
+        const ID: u32 = u32::MAX; // ACL_UNDEFINED_ID
+        // u::rwx,u:0:rwx,g::r-x,m::rwx,o::--- ; file 0666 -> 0660, mask rw-
+        let d = acl(&[
+            (1, 7, ID),
+            (2, 7, 0),
+            (4, 5, ID),
+            (0x10, 7, ID),
+            (0x20, 0, ID),
+        ]);
+        let (a, mode, ext) = acl_create_masq(&d, 0o666).unwrap();
+        assert_eq!((mode, ext), (0o660, true));
+        assert_eq!(
+            a,
+            acl(&[
+                (1, 6, ID),
+                (2, 7, 0),
+                (4, 5, ID),
+                (0x10, 6, ID),
+                (0x20, 0, ID)
+            ])
+        );
+        // directory 0777 -> 0770, mask rwx
+        assert_eq!(acl_create_masq(&d, 0o777).unwrap().1, 0o770);
+        // minimal ACL u::rwx,g::rwx,o::r-x: file 0666 -> 0664, no ACL stored
+        let m = acl(&[(1, 7, ID), (4, 7, ID), (0x20, 5, ID)]);
+        assert_eq!(
+            acl_create_masq(&m, 0o666).map(|r| (r.1, r.2)),
+            Some((0o664, false))
+        );
+        // malformed: wrong version, truncated entry, unknown tag
+        let mut bad = m.clone();
+        bad[0] = 1;
+        assert!(acl_create_masq(&bad, 0o666).is_none());
+        assert!(acl_create_masq(&m[..m.len() - 1], 0o666).is_none());
+        assert!(acl_create_masq(&acl(&[(0x40, 7, ID)]), 0o666).is_none());
+    }
 
     /// first_free_wd_number: one past the highest all-digit name, other names
     /// ignored; the scan of 10 000 entries is timed (printed, see the
