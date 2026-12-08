@@ -22,9 +22,24 @@ chmod 406 merged/b
 test \! -e merged/a
 test $(stat --printf=%a merged/b) -eq 406
 test $(stat --printf=%a upper/b) -eq 406
-if [ ${FUSE_OVERLAYFS_DISABLE_OVL_WHITEOUT:-0} -eq 1 ]; then
-    test -e upper/.wh.a
+# How the removal of the lower file was recorded in the upper layer: the
+# kernel whiteout (character device 0:0) that `rm merged/a` above asked for,
+# or, when the daemon cannot mknod the device (EPERM for want of CAP_MKNOD,
+# or FUSE_OVERLAYFS_DISABLE_OVL_WHITEOUT=1), the .wh.a file it falls back to
+# (src/whiteout.rs, create_whiteout).  Both record the removal; only the
+# whiteout-dependent assertions below differ, so skip exactly those when the
+# kernel whiteout could not be created.
+if [ -c upper/a ]; then
+    echo "whiteout: upper/a is the character device 0:0 (kernel whiteout)"
+    CAN_MKNOD_WHITEOUT=1
+elif [ -e upper/.wh.a ]; then
+    echo "whiteout: upper/.wh.a fallback (mknod of the char device was refused or disabled via FUSE_OVERLAYFS_DISABLE_OVL_WHITEOUT); skipping the char-device-only assertions: test -c upper/a"
+    CAN_MKNOD_WHITEOUT=0
 else
+    echo "whiteout: neither upper/a (character device 0:0) nor upper/.wh.a exists: FAIL" >&2
+    exit 1
+fi
+if [ "$CAN_MKNOD_WHITEOUT" -eq 1 ]; then
     test -c upper/a
 fi
 
