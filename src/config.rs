@@ -367,21 +367,31 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
             }
             "trash" => {
                 if !value.starts_with('/') {
-                    return Err(format!("invalid trash value: {} (an absolute directory)", value));
+                    return Err(format!(
+                        "invalid trash value: {} (an absolute directory)",
+                        value
+                    ));
                 }
                 config.trash = Some(value.to_string());
             }
             "lockfile" => {
                 if !value.starts_with('/') {
-                    return Err(format!("invalid lockfile value: {} (an absolute path)", value));
+                    return Err(format!(
+                        "invalid lockfile value: {} (an absolute path)",
+                        value
+                    ));
                 }
                 config.lockfile = Some(value.to_string());
             }
             "trash_max" => {
-                config.trash_max = value.parse::<u64>().map_err(|_| format!("invalid trash_max value: {} (bytes)", value))?;
+                config.trash_max = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid trash_max value: {} (bytes)", value))?;
             }
             "max_upper_bytes" => {
-                config.max_upper_bytes = value.parse::<u64>().map_err(|_| format!("invalid max_upper_bytes value: {} (bytes)", value))?;
+                config.max_upper_bytes = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid max_upper_bytes value: {} (bytes)", value))?;
             }
             "protect" => {
                 config.protect = value
@@ -389,8 +399,15 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
                     .filter(|n| !n.is_empty())
                     .map(|n| n.as_bytes().to_vec())
                     .collect();
-                if config.protect.iter().any(|n| n.contains(&b'/') || n == b"." || n == b"..") {
-                    return Err(format!("invalid protect value: {} (names below the root, ':'-separated)", value));
+                if config
+                    .protect
+                    .iter()
+                    .any(|n| n.contains(&b'/') || n == b"." || n == b"..")
+                {
+                    return Err(format!(
+                        "invalid protect value: {} (names below the root, ':'-separated)",
+                        value
+                    ));
                 }
             }
             "threads" => {
@@ -518,7 +535,9 @@ fn print_help(program: &str) {
     println!("Options:");
     println!("    -o lowerdir=DIR[:DIR...]   lower directories (required)");
     println!("    -o upperdir=DIR            upper directory");
-    println!("    -o max_upper_bytes=N       bytes the upper may allocate; growth beyond fails with ENOSPC (0: no limit)");
+    println!(
+        "    -o max_upper_bytes=N       bytes the upper may allocate; growth beyond fails with ENOSPC (0: no limit)"
+    );
     println!("    -o workdir=DIR             work directory");
     println!("    -o uidmapping=A:B:C[:...]  UID mapping");
     println!("    -o gidmapping=A:B:C[:...]  GID mapping");

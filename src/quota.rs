@@ -73,13 +73,23 @@ pub fn init(cap: u64, upperdir: Option<&str>, trash: Option<&str>) {
     let q = UpperQuota {
         cap,
         roots,
-        state: parking_lot::Mutex::new(State { used: 0, inflight: 0, stale: false, scanned_at: Instant::now() }),
+        state: parking_lot::Mutex::new(State {
+            used: 0,
+            inflight: 0,
+            stale: false,
+            scanned_at: Instant::now(),
+        }),
         scan: parking_lot::Mutex::new(()),
     };
     q.rescan();
     let used = q.state.lock().used;
     if used > cap {
-        log::warn!("max_upper_bytes: {:?} charge {} bytes, above the cap {}; growth fails with ENOSPC until it shrinks", q.roots, used, cap);
+        log::warn!(
+            "max_upper_bytes: {:?} charge {} bytes, above the cap {}; growth fails with ENOSPC until it shrinks",
+            q.roots,
+            used,
+            cap
+        );
     }
     let _ = QUOTA.set(q);
 }
@@ -95,7 +105,9 @@ pub fn allocated(st: &libc::stat) -> u64 {
 
 /// Reserve `growth` bytes, or fail with ENOSPC (after re-measuring).
 pub fn reserve(growth: u64) -> Result<Ticket, i32> {
-    let Some(q) = QUOTA.get() else { return Ok(Ticket(0)) };
+    let Some(q) = QUOTA.get() else {
+        return Ok(Ticket(0));
+    };
     loop {
         let due = {
             let mut s = q.state.lock();
@@ -115,7 +127,11 @@ pub fn reserve(growth: u64) -> Result<Ticket, i32> {
         let s = q.state.lock();
         log::warn!(
             "max_upper_bytes: refused {} bytes (ENOSPC): {:?} charge {} bytes, {} more reserved by calls in progress, cap {}; nothing is evicted, the trash counts until it is expired or emptied",
-            growth, q.roots, s.used, s.inflight, q.cap
+            growth,
+            q.roots,
+            s.used,
+            s.inflight,
+            q.cap
         );
         return Err(libc::ENOSPC);
     }
@@ -165,7 +181,9 @@ pub fn inode_charge(path: &std::path::Path, m: &std::fs::Metadata) -> u64 {
 }
 
 fn xattr_bytes(path: &std::path::Path) -> u64 {
-    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return 0 };
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return 0;
+    };
     let mut buf = vec![0u8; 4096];
     let n = loop {
         // SAFETY: buf is valid for buf.len() bytes.
@@ -173,14 +191,18 @@ fn xattr_bytes(path: &std::path::Path) -> u64 {
         if n >= 0 {
             break n as usize;
         }
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) || buf.len() > (1 << 24) {
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE)
+            || buf.len() > (1 << 24)
+        {
             return 0;
         }
         buf.resize(buf.len() * 4, 0);
     };
     let mut total = 0u64;
     for name in buf[..n].split(|b| *b == 0).filter(|n| !n.is_empty()) {
-        let Ok(cn) = std::ffi::CString::new(name) else { continue };
+        let Ok(cn) = std::ffi::CString::new(name) else {
+            continue;
+        };
         // SAFETY: a null buffer with size 0 asks for the value's size.
         let v = unsafe { libc::lgetxattr(c.as_ptr(), cn.as_ptr(), std::ptr::null_mut(), 0) };
         total += name.len() as u64 + v.max(0) as u64;
@@ -195,7 +217,9 @@ pub fn measure(roots: &[String]) -> u64 {
     let mut total = 0u64;
     let mut stack: Vec<std::path::PathBuf> = roots.iter().map(std::path::PathBuf::from).collect();
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for e in rd.flatten() {
             let Ok(m) = e.metadata() else { continue };
             if m.is_dir() {

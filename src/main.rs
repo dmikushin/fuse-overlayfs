@@ -198,7 +198,10 @@ fn main() {
         match take_mount_lock(&format!("{}.alive", path), 0o644) {
             Ok(fd) => std::mem::forget(fd),
             Err(e) => {
-                error!("lockfile {}.alive: {}; not mounting {}", path, e, mountpoint);
+                error!(
+                    "lockfile {}.alive: {}; not mounting {}",
+                    path, e, mountpoint
+                );
                 std::process::exit(1);
             }
         }
@@ -220,9 +223,18 @@ fn main() {
     }
 
     let notifier_lock = std::sync::Arc::new(std::sync::OnceLock::new());
-    quota::init(config.max_upper_bytes, config.upperdir.as_deref(), config.trash.as_deref());
-    let fs = overlay::OverlayFs::new(config, layers, workdir_raw_fd, notifier_lock.clone(),
-                                     overlay::BusyLock::new(busy_fd));
+    quota::init(
+        config.max_upper_bytes,
+        config.upperdir.as_deref(),
+        config.trash.as_deref(),
+    );
+    let fs = overlay::OverlayFs::new(
+        config,
+        layers,
+        workdir_raw_fd,
+        notifier_lock.clone(),
+        overlay::BusyLock::new(busy_fd),
+    );
 
     // Mount the filesystem (this creates the FUSE session and mounts)
     info!("mounting on {} with {} threads", mountpoint, n_threads);

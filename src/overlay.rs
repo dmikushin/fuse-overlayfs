@@ -86,7 +86,8 @@ fn write_growth(fd: RawFd, offset: u64, len: u64) -> (u64, u64) {
     match crate::sys::fs::fstat(fd) {
         Ok(st) => {
             let before = crate::quota::allocated(&st);
-            let inside = offset.saturating_add(len) <= st.st_size as u64 && before >= st.st_size as u64;
+            let inside =
+                offset.saturating_add(len) <= st.st_size as u64 && before >= st.st_size as u64;
             (before, if inside { 0 } else { len })
         }
         Err(_) => (0, len),
@@ -103,7 +104,9 @@ fn metered<T>(fd: RawFd, offset: u64, len: u64, f: impl FnOnce() -> T) -> Result
     let (before, growth) = write_growth(fd, offset, len);
     let ticket = crate::quota::reserve(growth)?;
     let r = f();
-    let after = crate::sys::fs::fstat(fd).map(|st| crate::quota::allocated(&st)).unwrap_or(before);
+    let after = crate::sys::fs::fstat(fd)
+        .map(|st| crate::quota::allocated(&st))
+        .unwrap_or(before);
     if after < before {
         crate::quota::freed();
     }
@@ -161,7 +164,10 @@ pub struct BusyLock {
 
 impl BusyLock {
     pub fn new(fd: Option<OwnedFd>) -> Self {
-        BusyLock { fd, open: parking_lot::Mutex::new(0) }
+        BusyLock {
+            fd,
+            open: parking_lot::Mutex::new(0),
+        }
     }
 
     fn opened(&self) {
@@ -307,7 +313,10 @@ impl OverlayFs {
 
         // With max_upper_bytes every data write must reach write() to be
         // metered; a passthrough fd would write the upper behind its back.
-        if may_passthrough && !crate::quota::active() && self.passthrough_enabled.load(Ordering::Relaxed) {
+        if may_passthrough
+            && !crate::quota::active()
+            && self.passthrough_enabled.load(Ordering::Relaxed)
+        {
             // Check if we already have a BackingId for this inode (concurrent open).
             // Use a single write lock to avoid TOCTOU race with concurrent release().
             {
@@ -383,14 +392,21 @@ impl OverlayFs {
         let Some(upperdir) = self.config.upperdir.as_deref() else {
             return 0;
         };
-        let rel = String::from_utf8_lossy(&inner.node_path(node_id)).trim_start_matches('/').to_string();
-        std::fs::symlink_metadata(std::path::Path::new(upperdir).join(rel)).map(|m| m.len()).unwrap_or(0)
+        let rel = String::from_utf8_lossy(&inner.node_path(node_id))
+            .trim_start_matches('/')
+            .to_string();
+        std::fs::symlink_metadata(std::path::Path::new(upperdir).join(rel))
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
 
     fn upper_file(&self, inner: &OverlayInner, node_id: NodeId) -> bool {
         self.config.trash.is_some()
             && inner.upper_layer().is_some()
-            && inner.nodes.get(&node_id).is_some_and(|n| n.layer_idx == 0 && !n.is_dir())
+            && inner
+                .nodes
+                .get(&node_id)
+                .is_some_and(|n| n.layer_idx == 0 && !n.is_dir())
     }
 
     /// Callers decide with upper_file before any copy-up.
@@ -407,13 +423,18 @@ impl OverlayFs {
     /// be made is retried after evicting everything; when it still fails the
     /// caller refuses the operation with its errno (never dropped silently).
     fn keep_in_trash(&self, inner: &OverlayInner, node_id: NodeId, copy: bool) -> Result<(), i32> {
-        let (Some(trash), Some(upperdir)) = (self.config.trash.as_deref(), self.config.upperdir.as_deref()) else {
+        let (Some(trash), Some(upperdir)) = (
+            self.config.trash.as_deref(),
+            self.config.upperdir.as_deref(),
+        ) else {
             return Ok(());
         };
         if inner.nodes.get(&node_id).is_none() {
             return Ok(());
         }
-        let rel = String::from_utf8_lossy(&inner.node_path(node_id)).trim_start_matches('/').to_string();
+        let rel = String::from_utf8_lossy(&inner.node_path(node_id))
+            .trim_start_matches('/')
+            .to_string();
         if rel.is_empty() || rel == "." {
             return Ok(());
         }
@@ -423,18 +444,30 @@ impl OverlayFs {
         // A link shares the inode: another name of the same file (a hard
         // link) could still change or empty the kept version. Such a file is
         // copied; a file with one link is linked (no copy, same bytes).
-        let copy = copy || meta.as_ref().map(|m| std::os::unix::fs::MetadataExt::nlink(m) > 1).unwrap_or(false);
+        let copy = copy
+            || meta
+                .as_ref()
+                .map(|m| std::os::unix::fs::MetadataExt::nlink(m) > 1)
+                .unwrap_or(false);
         let mut entries = self.trash_entries.lock();
         let entries = entries.get_or_insert_with(|| {
             let scanned = trash_scan(trash);
             // The sequence orders the versions (undelete --version): it
             // continues after the highest one kept, so a wall clock stepping
             // backwards (the ns part) cannot reorder them, across remounts too.
-            let next = scanned.keys().filter_map(|k| stamp_seq(k)).max().map(|m| m + 1).unwrap_or(0);
+            let next = scanned
+                .keys()
+                .filter_map(|k| stamp_seq(k))
+                .max()
+                .map(|m| m + 1)
+                .unwrap_or(0);
             TRASH_SEQ.fetch_max(next, std::sync::atomic::Ordering::Relaxed);
             scanned
         });
-        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let seq = TRASH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stamp = format!("{:020}-{}", ns, seq);
         let dst = std::path::Path::new(trash).join(&stamp).join(&rel);
@@ -447,7 +480,11 @@ impl OverlayFs {
             // changed file stays until it expires. Refused before anything
             // is evicted when the evictable entries cannot make room.
             self.trash_classify(inner, trash, entries);
-            let evictable: u64 = entries.values().filter(|e| e.evictable()).map(|e| e.bytes).sum();
+            let evictable: u64 = entries
+                .values()
+                .filter(|e| e.evictable())
+                .map(|e| e.bytes)
+                .sum();
             if size > max || trash_bytes(entries) - evictable + size > max {
                 warn!(
                     "trash: keeping {} ({} bytes) needs more than trash_max={} minus the {} bytes kept that are not evictable (tracked changed files, or not classified); the operation is refused (ENOSPC)",
@@ -489,7 +526,11 @@ impl OverlayFs {
                 // or `git switch` does not make a changed tracked file
                 // evictable. Recorded on the entry (survives a remount).
                 let class = if max > 0 {
-                    match self.index_tracked(inner, std::slice::from_ref(&rel)).pop().flatten() {
+                    match self
+                        .index_tracked(inner, std::slice::from_ref(&rel))
+                        .pop()
+                        .flatten()
+                    {
                         Some(true) => Some(TrashClass::Tracked),
                         Some(false) => Some(TrashClass::NotTracked),
                         None => None,
@@ -500,12 +541,22 @@ impl OverlayFs {
                 if let Some(c) = class {
                     trash_store_class(trash, &stamp, c);
                 }
-                entries.insert(stamp, TrashEntry { bytes: size, rel, class });
+                entries.insert(
+                    stamp,
+                    TrashEntry {
+                        bytes: size,
+                        rel,
+                        class,
+                    },
+                );
                 Ok(())
             }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(std::path::Path::new(trash).join(&stamp));
-                warn!("trash: keeping {} failed ({}); the operation is refused", rel, e);
+                warn!(
+                    "trash: keeping {} failed ({}); the operation is refused",
+                    rel, e
+                );
                 Err(e.raw_os_error().unwrap_or(libc::EIO))
             }
         }
@@ -531,7 +582,10 @@ impl OverlayFs {
         let bytes = entries.remove(&stamp).map(|e| e.bytes).unwrap_or(0);
         if let Err(e) = std::fs::remove_dir_all(std::path::Path::new(trash).join(&stamp)) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                warn!("trash: evicting {} failed ({}); it is no longer counted", stamp, e);
+                warn!(
+                    "trash: evicting {} failed ({}); it is no longer counted",
+                    stamp, e
+                );
             }
             return;
         }
@@ -544,7 +598,11 @@ impl OverlayFs {
     /// into ignored and untracked (`git check-ignore`, one batch; per path
     /// when the batch fails, so one bad path decides only itself).
     fn trash_classify(&self, inner: &OverlayInner, trash: &str, entries: &mut TrashEntries) {
-        let unknown: Vec<String> = entries.iter().filter(|(_, e)| e.class.is_none()).map(|(k, _)| k.clone()).collect();
+        let unknown: Vec<String> = entries
+            .iter()
+            .filter(|(_, e)| e.class.is_none())
+            .map(|(k, _)| k.clone())
+            .collect();
         if !unknown.is_empty() {
             let rels: Vec<String> = unknown.iter().map(|k| entries[k].rel.clone()).collect();
             for (stamp, t) in unknown.iter().zip(self.index_tracked(inner, &rels)) {
@@ -559,7 +617,11 @@ impl OverlayFs {
                 }
             }
         }
-        let split: Vec<String> = entries.iter().filter(|(_, e)| e.class == Some(TrashClass::NotTracked)).map(|(k, _)| k.clone()).collect();
+        let split: Vec<String> = entries
+            .iter()
+            .filter(|(_, e)| e.class == Some(TrashClass::NotTracked))
+            .map(|(k, _)| k.clone())
+            .collect();
         if split.is_empty() {
             return;
         }
@@ -580,8 +642,14 @@ impl OverlayFs {
             return Ok(None);
         };
         let text = String::from_utf8_lossy(&dotgit);
-        let Some(gitdir) = text.trim().strip_prefix("gitdir:").map(|s| s.trim().to_string()) else {
-            warn!("trash: the root .git is not a `gitdir:` file; trash entries are kept as tracked");
+        let Some(gitdir) = text
+            .trim()
+            .strip_prefix("gitdir:")
+            .map(|s| s.trim().to_string())
+        else {
+            warn!(
+                "trash: the root .git is not a `gitdir:` file; trash entries are kept as tracked"
+            );
             return Err(());
         };
         Ok(Some(match self.config.mountpoint.as_deref() {
@@ -603,15 +671,36 @@ impl OverlayFs {
         };
         use std::os::unix::fs::MetadataExt;
         let index = std::path::Path::new(&gitdir).join("index");
-        let key = std::fs::metadata(&index).ok().map(|m| (m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()));
+        let key = std::fs::metadata(&index).ok().map(|m| {
+            (
+                m.ino(),
+                m.size(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        });
         let mut cache = TRASH_INDEX.lock();
-        if key.is_none() || cache.as_ref().map(|c| (c.0.as_str(), c.1)) != Some((gitdir.as_str(), key)) {
+        if key.is_none()
+            || cache.as_ref().map(|c| (c.0.as_str(), c.1)) != Some((gitdir.as_str(), key))
+        {
             let Some(trash) = self.config.trash.as_deref() else {
                 return rels.iter().map(|_| None).collect();
             };
-            match git_run(&gitdir, trash, &["ls-files", "-z", "--cached"], b"", std::time::Instant::now() + GIT_LIMIT) {
+            match git_run(
+                &gitdir,
+                trash,
+                &["ls-files", "-z", "--cached"],
+                b"",
+                std::time::Instant::now() + GIT_LIMIT,
+            ) {
                 Ok((0, out)) => {
-                    let set = out.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+                    let set = out
+                        .split(|b| *b == 0)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .collect();
                     *cache = Some((gitdir.clone(), key, set));
                 }
                 Ok(_) | Err(Some(_)) => return rels.iter().map(|_| Some(true)).collect(),
@@ -639,7 +728,11 @@ impl OverlayFs {
             return rels.iter().map(|_| None).collect();
         };
         static VIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let view = format!("{}.gitview-{}", trash, VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let view = format!(
+            "{}.gitview-{}",
+            trash,
+            VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let view_path = std::path::Path::new(&view);
         let _ = std::fs::remove_dir_all(view_path);
         let mut dirs = std::collections::BTreeSet::new();
@@ -662,7 +755,10 @@ impl OverlayFs {
             Ok(())
         })();
         if let Err(e) = made {
-            warn!("trash: preparing {} failed ({}); the entries stay not-tracked (evicted as untracked)", view, e);
+            warn!(
+                "trash: preparing {} failed ({}); the entries stay not-tracked (evicted as untracked)",
+                view, e
+            );
             let _ = std::fs::remove_dir_all(view_path);
             return rels.iter().map(|_| None).collect();
         }
@@ -673,11 +769,25 @@ impl OverlayFs {
                 input.extend_from_slice(r.as_bytes());
                 input.push(0);
             }
-            let (_, out) = git_run(&gitdir, &view, &["check-ignore", "-z", "--stdin"], &input, deadline)?;
-            Ok(out.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
+            let (_, out) = git_run(
+                &gitdir,
+                &view,
+                &["check-ignore", "-z", "--stdin"],
+                &input,
+                deadline,
+            )?;
+            Ok(out
+                .split(|b| *b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect())
         };
         let classify = |ignored: &std::collections::HashSet<String>, r: &String| {
-            Some(if ignored.contains(r) { TrashClass::Ignored } else { TrashClass::Untracked })
+            Some(if ignored.contains(r) {
+                TrashClass::Ignored
+            } else {
+                TrashClass::Untracked
+            })
         };
         let out = match ask(rels) {
             Ok(ignored) => rels.iter().map(|r| classify(&ignored, r)).collect(),
@@ -711,7 +821,11 @@ impl OverlayFs {
         let Some(node_id) = inner.lookup_node_id(ino) else {
             return false;
         };
-        let Some(target) = inner.nodes.get(&node_id).map(|n| (n.tmp_ino, n.tmp_dev, n.layer_idx)) else {
+        let Some(target) = inner
+            .nodes
+            .get(&node_id)
+            .map(|n| (n.tmp_ino, n.tmp_dev, n.layer_idx))
+        else {
             return false;
         };
         // By the file underneath (inode and device on its layer), so a hard
@@ -2299,11 +2413,16 @@ impl Filesystem for OverlayFs {
         }
         // The mount root's own mode and owner: a chmod 0 of the root made
         // the whole upper unreadable (the protected entries with it).
-        if !self.config.protect.is_empty() && u64::from(ino) == 1 && (mode.is_some() || uid.is_some() || gid.is_some()) {
+        if !self.config.protect.is_empty()
+            && u64::from(ino) == 1
+            && (mode.is_some() || uid.is_some() || gid.is_some())
+        {
             reply.error(Errno::EPERM);
             return;
         }
-        if (mode.is_some() || uid.is_some() || gid.is_some() || size.is_some()) && self.protected_inode(u64::from(ino)) {
+        if (mode.is_some() || uid.is_some() || gid.is_some() || size.is_some())
+            && self.protected_inode(u64::from(ino))
+        {
             reply.error(Errno::EPERM);
             return;
         }
@@ -2851,7 +2970,11 @@ impl Filesystem for OverlayFs {
         reply: ReplyEntry,
     ) {
         // max_upper_bytes (quota.rs): the inode/xattr this adds, reserved first.
-        let _held = match crate::quota::hold(crate::quota::INODE_COST + name.len() as u64 + (link.as_os_str().len() as u64).next_multiple_of(4096)) {
+        let _held = match crate::quota::hold(
+            crate::quota::INODE_COST
+                + name.len() as u64
+                + (link.as_os_str().len() as u64).next_multiple_of(4096),
+        ) {
             Ok(h) => h,
             Err(e) => {
                 reply.error(Errno::from_i32(e));
@@ -2963,7 +3086,9 @@ impl Filesystem for OverlayFs {
         // A file the rename replaces leaves the upper layer: keep it.
         if self.config.trash.is_some() {
             let mut inner = self.inner.write();
-            if let Some(target) = inner.do_lookup_file(u64::from(newparent), Some(newname.as_bytes()), &self.config) {
+            if let Some(target) =
+                inner.do_lookup_file(u64::from(newparent), Some(newname.as_bytes()), &self.config)
+            {
                 if !inner.is_whiteout_or_missing(&target) && self.upper_file(&inner, target) {
                     if let Err(e) = self.trash_upper(&inner, target) {
                         reply.error(Errno::from_i32(e));
@@ -3249,7 +3374,10 @@ impl Filesystem for OverlayFs {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
-        if self.whiteout_name(newname.as_bytes()) || self.protected_inode(u64::from(ino)) || self.protected_entry(u64::from(newparent), newname.as_bytes()) {
+        if self.whiteout_name(newname.as_bytes())
+            || self.protected_inode(u64::from(ino))
+            || self.protected_entry(u64::from(newparent), newname.as_bytes())
+        {
             reply.error(Errno::EPERM);
             return;
         }
@@ -4393,7 +4521,11 @@ impl Filesystem for OverlayFs {
             None => reply.error(Errno::EBADF),
             Some(fd) => {
                 // A hole punch allocates nothing (metered() sees the release).
-                let growth_len = if mode & libc::FALLOC_FL_PUNCH_HOLE != 0 { 0 } else { length };
+                let growth_len = if mode & libc::FALLOC_FL_PUNCH_HOLE != 0 {
+                    0
+                } else {
+                    length
+                };
                 let res = match metered(fd.as_raw_fd(), offset, growth_len, || {
                     crate::sys::fs::fallocate(fd.as_raw_fd(), mode, offset as i64, length as i64)
                 }) {
@@ -4403,8 +4535,7 @@ impl Filesystem for OverlayFs {
                         return;
                     }
                 };
-                match res
-                {
+                match res {
                     Err(e) => reply.error(Errno::from_i32(e.0)),
                     Ok(()) => {
                         let _ = clear_suid_sgid(fd.as_raw_fd());
@@ -4472,7 +4603,13 @@ impl Filesystem for OverlayFs {
         let mut off_out = offset_out as i64;
         let capped_len = std::cmp::min(len, u32::MAX as u64) as usize;
         let res = match metered(fd_out.as_raw_fd(), offset_out, capped_len as u64, || {
-            crate::sys::io::copy_file_range(fd_in.as_raw_fd(), &mut off_in, fd_out.as_raw_fd(), &mut off_out, capped_len)
+            crate::sys::io::copy_file_range(
+                fd_in.as_raw_fd(),
+                &mut off_in,
+                fd_out.as_raw_fd(),
+                &mut off_out,
+                capped_len,
+            )
         }) {
             Ok(r) => r,
             Err(e) => {
@@ -4852,8 +4989,14 @@ mod private_ino_tests {
             let l = private_lower_ino(p);
             assert_eq!(l >> 62, 1, "lower {:x}", l);
         }
-        for (ino, dev, same) in [(0u64, 0u64, true), (12, 3, true), (u64::MAX, 7, true), (1 << 62, 1, true),
-                                 (u64::MAX, 7, false), (12345, 0xfd00, false)] {
+        for (ino, dev, same) in [
+            (0u64, 0u64, true),
+            (12, 3, true),
+            (u64::MAX, 7, true),
+            (1 << 62, 1, true),
+            (u64::MAX, 7, false),
+            (12345, 0xfd00, false),
+        ] {
             let u = private_upper_ino(ino, dev, same);
             assert!(u < (1 << 62) && u >= 2, "upper {:x} from {:x}", u, ino);
         }
@@ -4863,10 +5006,17 @@ mod private_ino_tests {
 /// Record an eviction (an entry removed, or a new one not kept) in <trash>.log.
 fn trash_log_eviction(trash: &str, stamp: &str, bytes: u64) {
     use std::io::Write;
-    if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{}.log", trash)) {
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(format!("{}.log", trash))
+    {
         let _ = writeln!(log, "{{\"evicted\": \"{}\", \"bytes\": {}}}", stamp, bytes);
     }
-    warn!("trash: evicted {} ({} bytes) to stay within trash_max", stamp, bytes);
+    warn!(
+        "trash: evicted {} ({} bytes) to stay within trash_max",
+        stamp, bytes
+    );
 }
 
 /// How git sees a trash entry's path (trash_classify).
@@ -4892,7 +5042,10 @@ struct TrashEntry {
 
 impl TrashEntry {
     fn evictable(&self) -> bool {
-        matches!(self.class, Some(TrashClass::Ignored | TrashClass::Untracked | TrashClass::NotTracked))
+        matches!(
+            self.class,
+            Some(TrashClass::Ignored | TrashClass::Untracked | TrashClass::NotTracked)
+        )
     }
 }
 
@@ -4925,10 +5078,21 @@ fn trash_consume_expired(trash: &str, entries: &mut TrashEntries) {
             let field = |key: &str| -> Option<&str> {
                 let at = line.find(&format!("\"{}\":", key))? + key.len() + 3;
                 let rest = line[at..].trim_start().trim_start_matches('"');
-                Some(&rest[..rest.find(|c: char| c == '"' || c == ',' || c == '}').unwrap_or(rest.len())])
+                Some(
+                    &rest[..rest
+                        .find(|c: char| c == '"' || c == ',' || c == '}')
+                        .unwrap_or(rest.len())],
+                )
             };
-            let (Some(stamp), Some(bytes)) = (field("expired"), field("bytes").and_then(|b| b.trim().parse::<u64>().ok())) else {
-                warn!("trash: ignoring a malformed expiry report {}: {}", f.path().display(), line);
+            let (Some(stamp), Some(bytes)) = (
+                field("expired"),
+                field("bytes").and_then(|b| b.trim().parse::<u64>().ok()),
+            ) else {
+                warn!(
+                    "trash: ignoring a malformed expiry report {}: {}",
+                    f.path().display(),
+                    line
+                );
                 continue;
             };
             let gone = !std::path::Path::new(trash).join(stamp).exists();
@@ -4946,13 +5110,23 @@ fn trash_consume_expired(trash: &str, entries: &mut TrashEntries) {
 const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The index listing: (git dir, the index file's identity, its paths).
-type IndexListing = (String, Option<(u64, u64, i64, i64, i64, i64)>, std::collections::HashSet<String>);
+type IndexListing = (
+    String,
+    Option<(u64, u64, i64, i64, i64, i64)>,
+    std::collections::HashSet<String>,
+);
 static TRASH_INDEX: parking_lot::Mutex<Option<IndexListing>> = parking_lot::Mutex::new(None);
 
 /// Run git on GITDIR with work tree WORKTREE, INPUT on stdin, killed at
 /// DEADLINE. Ok((exit code 0 or 1, stdout)); Err(Some(code)) when it
 /// failed, Err(None) when it did not finish in time.
-fn git_run(gitdir: &str, worktree: &str, args: &[&str], input: &[u8], deadline: std::time::Instant) -> Result<(i32, Vec<u8>), Option<i32>> {
+fn git_run(
+    gitdir: &str,
+    worktree: &str,
+    args: &[&str],
+    input: &[u8],
+    deadline: std::time::Instant,
+) -> Result<(i32, Vec<u8>), Option<i32>> {
     use std::io::{Read, Write};
     let mut child = std::process::Command::new("git")
         .args(args)
@@ -4991,16 +5165,27 @@ fn git_run(gitdir: &str, worktree: &str, args: &[&str], input: &[u8], deadline: 
                 let err = err.join().unwrap_or_default();
                 let code = status.code().unwrap_or(-1);
                 if code != 0 && code != 1 {
-                    warn!("trash: git {} exited {}: {}", args.join(" "), code, String::from_utf8_lossy(&err).trim());
+                    warn!(
+                        "trash: git {} exited {}: {}",
+                        args.join(" "),
+                        code,
+                        String::from_utf8_lossy(&err).trim()
+                    );
                     return Err(Some(code));
                 }
                 return Ok((code, out));
             }
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(1)),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1))
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                warn!("trash: git {} did not finish within {:?}; its entries stay unclassified", args.join(" "), GIT_LIMIT);
+                warn!(
+                    "trash: git {} did not finish within {:?}; its entries stay unclassified",
+                    args.join(" "),
+                    GIT_LIMIT
+                );
                 return Err(None);
             }
         }
@@ -5027,13 +5212,31 @@ fn trash_store_class(trash: &str, stamp: &str, class: TrashClass) {
         TrashClass::NotTracked => b"nottracked",
     };
     let (Ok(path), Ok(name)) = (
-        std::ffi::CString::new(std::path::Path::new(trash).join(stamp).as_os_str().as_encoded_bytes()),
+        std::ffi::CString::new(
+            std::path::Path::new(trash)
+                .join(stamp)
+                .as_os_str()
+                .as_encoded_bytes(),
+        ),
         std::ffi::CString::new(TRASH_CLASS_XATTR),
     ) else {
         return;
     };
-    if unsafe { libc::lsetxattr(path.as_ptr(), name.as_ptr(), v.as_ptr() as *const libc::c_void, v.len(), 0) } != 0 {
-        warn!("trash: recording the class of {} failed ({}); after a remount it is not evictable until classified again", stamp, std::io::Error::last_os_error());
+    if unsafe {
+        libc::lsetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            v.as_ptr() as *const libc::c_void,
+            v.len(),
+            0,
+        )
+    } != 0
+    {
+        warn!(
+            "trash: recording the class of {} failed ({}); after a remount it is not evictable until classified again",
+            stamp,
+            std::io::Error::last_os_error()
+        );
     }
 }
 
@@ -5041,7 +5244,14 @@ fn trash_load_class(dir: &std::path::Path) -> Option<TrashClass> {
     let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
     let name = std::ffi::CString::new(TRASH_CLASS_XATTR).ok()?;
     let mut buf = [0u8; 16];
-    let n = unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    let n = unsafe {
+        libc::lgetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+        )
+    };
     match &buf[..usize::try_from(n).ok()?] {
         b"ignored" => Some(TrashClass::Ignored),
         b"untracked" => Some(TrashClass::Untracked),
@@ -5061,22 +5271,40 @@ fn layer_read(inner: &OverlayInner, rel: &[u8]) -> Option<Vec<u8>> {
         None => (&b"."[..], rel),
     };
     for layer in &inner.layers {
-        let mut wh = if dir == b"." { Vec::new() } else { [dir, b"/"].concat() };
+        let mut wh = if dir == b"." {
+            Vec::new()
+        } else {
+            [dir, b"/"].concat()
+        };
         wh.extend_from_slice(b".wh.");
         wh.extend_from_slice(name);
         if matches!(layer.ds.file_exists(&wh), Ok(true)) {
             return None;
         }
-        if let Ok(st) = layer.ds.statat(rel, libc::AT_SYMLINK_NOFOLLOW, libc::STATX_TYPE) {
+        if let Ok(st) = layer
+            .ds
+            .statat(rel, libc::AT_SYMLINK_NOFOLLOW, libc::STATX_TYPE)
+        {
             if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
                 return None; // a whiteout device, a directory, a symlink
             }
-            let fd = layer.ds.openat(rel, libc::O_RDONLY | libc::O_NOFOLLOW, 0).ok()?;
+            let fd = layer
+                .ds
+                .openat(rel, libc::O_RDONLY | libc::O_NOFOLLOW, 0)
+                .ok()?;
             let mut out = Vec::new();
-            std::fs::File::from(fd.into_owned()).take(1 << 20).read_to_end(&mut out).ok()?;
+            std::fs::File::from(fd.into_owned())
+                .take(1 << 20)
+                .read_to_end(&mut out)
+                .ok()?;
             return Some(out);
         }
-        if dir != b"." && matches!(crate::whiteout::is_directory_opaque(layer.ds.as_ref(), dir), Ok(true)) {
+        if dir != b"."
+            && matches!(
+                crate::whiteout::is_directory_opaque(layer.ds.as_ref(), dir),
+                Ok(true)
+            )
+        {
             return None;
         }
     }
@@ -5094,7 +5322,11 @@ fn trash_scan(trash: &str) -> TrashEntries {
                         Ok(m) if m.is_dir() => walk(base, &e.path(), rel),
                         Ok(m) => {
                             if rel.is_none() {
-                                *rel = e.path().strip_prefix(base).ok().map(|p| p.to_string_lossy().into_owned());
+                                *rel = e
+                                    .path()
+                                    .strip_prefix(base)
+                                    .ok()
+                                    .map(|p| p.to_string_lossy().into_owned());
                             }
                             m.len()
                         }
@@ -5111,7 +5343,14 @@ fn trash_scan(trash: &str) -> TrashEntries {
                 let mut rel = None;
                 let bytes = walk(&e.path(), &e.path(), &mut rel);
                 let class = trash_load_class(&e.path());
-                out.insert(name.to_string(), TrashEntry { bytes, rel: rel.unwrap_or_default(), class });
+                out.insert(
+                    name.to_string(),
+                    TrashEntry {
+                        bytes,
+                        rel: rel.unwrap_or_default(),
+                        class,
+                    },
+                );
             }
         }
     }
