@@ -27,22 +27,6 @@ use fuser::{
 };
 use log::{debug, error, info, warn};
 
-/// Convert a string to CString, returning EINVAL on failure (interior null byte).
-/// Use in FUSE handlers where panicking is not acceptable.
-macro_rules! cstring {
-    ($s:expr, $reply:expr) => {
-        match crate::error::cstr($s) {
-            Ok(c) => c,
-            Err(_) => {
-                $reply.error(Errno::EINVAL);
-                return;
-            }
-        }
-    };
-    ($s:expr) => {
-        crate::error::cstr($s)?
-    };
-}
 use crate::sys::openat2::open_parent_safe_cstr as safe_parent;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
@@ -2209,10 +2193,7 @@ impl OverlayInner {
     /// Hide a node: move it to workdir and create whiteout if needed.
     fn hide_node(&mut self, node_id: NodeId, unlink_src: bool) -> FsResult<()> {
         let upper_fd = self.upper()?.ds.root_fd();
-        let newname = format!("{}", self.next_wd_counter());
-        let c_newname = crate::error::cstr(newname.as_str())?;
-
-        if unlink_src {
+        let newname = if unlink_src {
             let node_path = self.node_path(node_id);
             let node = self.nodes.get(&node_id).ok_or(FsError(libc::ENOENT))?;
             let node_name = node.name.clone();
@@ -2229,37 +2210,41 @@ impl OverlayInner {
             // Safely resolve the source path's parent to avoid symlink traversal
             let (_src_guard, src_dirfd, c_name) = safe_parent(upper_fd, &node_path)?;
 
-            if needs_whiteout {
-                const RENAME_WHITEOUT: u32 = 1 << 2;
-                let rename_wh_ok = if self.can_mknod {
-                    crate::sys::fs::renameat2(
-                        src_dirfd,
-                        &c_name,
-                        self.workdir_fd,
-                        &c_newname,
-                        RENAME_WHITEOUT,
-                    )
-                    .is_ok()
-                } else {
-                    false
-                };
-
-                if !rename_wh_ok {
-                    if let Some(pid) = parent_id {
-                        let parent_path = self.node_path(pid);
-                        whiteout::create_whiteout(
-                            upper_fd,
-                            &parent_path,
-                            &node_name,
-                            self.can_mknod,
-                        )?;
-                    }
-                    crate::sys::fs::renameat(src_dirfd, &c_name, self.workdir_fd, &c_newname)?;
-                }
+            // RENAME_NOREPLACE: an entry already in the workdir is never
+            // replaced; claim_wd_name takes the next number on EEXIST.
+            const RENAME_NOREPLACE: u32 = 1 << 0;
+            const RENAME_WHITEOUT: u32 = 1 << 2;
+            let wd_fd = self.workdir_fd;
+            let into_wd = |c: &std::ffi::CStr, flags: u32| {
+                crate::sys::fs::renameat2(src_dirfd, &c_name, wd_fd, c, RENAME_NOREPLACE | flags)
+            };
+            let renamed_with_whiteout = if needs_whiteout && self.can_mknod {
+                crate::copyup::claim_wd_name(&mut self.wd_counter, |c| into_wd(c, RENAME_WHITEOUT))
+                    .ok()
             } else {
-                crate::sys::fs::renameat(src_dirfd, &c_name, self.workdir_fd, &c_newname)?;
-            }
-        }
+                None
+            };
+            let (name, _, ()) = match renamed_with_whiteout {
+                Some(claimed) => claimed,
+                None => {
+                    if needs_whiteout {
+                        if let Some(pid) = parent_id {
+                            let parent_path = self.node_path(pid);
+                            whiteout::create_whiteout(
+                                upper_fd,
+                                &parent_path,
+                                &node_name,
+                                self.can_mknod,
+                            )?;
+                        }
+                    }
+                    crate::copyup::claim_wd_name(&mut self.wd_counter, |c| into_wd(c, 0))?
+                }
+            };
+            name
+        } else {
+            format!("{}", self.next_wd_counter())
+        };
 
         // Update node state
         let node = self.nodes.get_mut(&node_id).ok_or(FsError(libc::ENOENT))?;
@@ -2989,13 +2974,16 @@ impl Filesystem for OverlayFs {
                 }
             };
 
-        let wd_name = format!("{}", inner.next_wd_counter());
-        let c_wd = cstring!(wd_name.as_str(), reply);
-        if let Err(e) = crate::sys::fs::mknodat(inner.workdir_fd, &c_wd, mode | 0o755, rdev as u64)
-        {
-            reply.error(Errno::from_i32(e.0));
-            return;
-        }
+        let wd_fd = inner.workdir_fd;
+        let (wd_name, c_wd, ()) = match crate::copyup::claim_wd_name(&mut inner.wd_counter, |c| {
+            crate::sys::fs::mknodat(wd_fd, c, mode | 0o755, rdev as u64)
+        }) {
+            Ok(v) => v,
+            Err(e) => {
+                reply.error(Errno::from_i32(e.0));
+                return;
+            }
+        };
         let host_uid = inner.map_uid(req.uid(), &self.config);
         let host_gid = inner.map_gid(req.gid(), &self.config);
         let _ = crate::sys::fs::fchownat(
@@ -3097,12 +3085,16 @@ impl Filesystem for OverlayFs {
             }
         };
 
-        let wd_name = format!("{}", inner.next_wd_counter());
-        let c_wd = cstring!(wd_name.as_str(), reply);
-        if let Err(e) = crate::sys::fs::mkdirat(inner.workdir_fd, &c_wd, mode) {
-            reply.error(Errno::from_i32(e.0));
-            return;
-        }
+        let wd_fd = inner.workdir_fd;
+        let (wd_name, c_wd, ()) = match crate::copyup::claim_wd_name(&mut inner.wd_counter, |c| {
+            crate::sys::fs::mkdirat(wd_fd, c, mode)
+        }) {
+            Ok(v) => v,
+            Err(e) => {
+                reply.error(Errno::from_i32(e.0));
+                return;
+            }
+        };
         let host_uid = inner.map_uid(req.uid(), &self.config);
         let host_gid = inner.map_gid(req.gid(), &self.config);
         let _ = crate::sys::fs::fchownat(
@@ -3254,8 +3246,6 @@ impl Filesystem for OverlayFs {
                 }
             };
 
-        let wd_name = format!("{}", inner.next_wd_counter());
-        let c_wd = cstring!(wd_name.as_str(), reply);
         let c_link = match crate::error::cstr_bytes(link_bytes) {
             Ok(c) => c,
             Err(_) => {
@@ -3263,10 +3253,16 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
-        if let Err(e) = crate::sys::fs::symlinkat(&c_link, inner.workdir_fd, &c_wd) {
-            reply.error(Errno::from_i32(e.0));
-            return;
-        }
+        let wd_fd = inner.workdir_fd;
+        let (_wd_name, c_wd, ()) = match crate::copyup::claim_wd_name(&mut inner.wd_counter, |c| {
+            crate::sys::fs::symlinkat(&c_link, wd_fd, c)
+        }) {
+            Ok(v) => v,
+            Err(e) => {
+                reply.error(Errno::from_i32(e.0));
+                return;
+            }
+        };
         let host_uid = inner.map_uid(req.uid(), &self.config);
         let host_gid = inner.map_gid(req.gid(), &self.config);
         let _ = crate::sys::fs::fchownat(
@@ -4404,20 +4400,22 @@ impl Filesystem for OverlayFs {
                 }
             }
         } else {
-            let wd_name = format!("{}", inner.next_wd_counter());
-            let _wd_fd = match crate::sys::openat2::safe_openat(
-                inner.workdir_fd,
-                wd_name.as_bytes(),
-                open_flags,
-                mode,
-            ) {
-                Ok(f) => f,
-                Err(e) => {
-                    reply.error(Errno::from_i32(e.0));
-                    return;
-                }
-            };
-            let c_wd = cstring!(wd_name.as_str(), reply);
+            let wd_fd = inner.workdir_fd;
+            let (_wd_name, c_wd, _wd_file) =
+                match crate::copyup::claim_wd_name(&mut inner.wd_counter, |c| {
+                    crate::sys::openat2::safe_openat(
+                        wd_fd,
+                        c.to_bytes(),
+                        open_flags | libc::O_EXCL,
+                        mode,
+                    )
+                }) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        reply.error(Errno::from_i32(e.0));
+                        return;
+                    }
+                };
             // Safely resolve destination parent for rename
             let (_dst_guard, dst_dirfd, c_dst_name) = match safe_parent(upper_fd, &child_path) {
                 Ok(v) => v,

@@ -29,12 +29,35 @@ done
 as_user chmod 600 "$T/mnt/f" 2>err || fail "chmod file right after creation: $(cat err)"
 as_user chmod 700 "$T/mnt/d" 2>err || fail "chmod dir right after creation: $(cat err)"
 as_user chmod 600 "$T/mnt/p" 2>err || fail "chmod fifo right after creation: $(cat err)"
+# rename replies carry no attributes; the renamed object is looked up fresh.
+as_user sh -c "cd $T/mnt && echo r > r0 && mv r0 r1 && mkdir rd0 && mv rd0 rd1" 2>err || fail "rename as uid $U: $(cat err)"
+for o in r1 rd1; do
+    own=$(stat -c %u:%g "mnt/$o")
+    [ "$own" = "$U:$G" ] || fail "$o reported as $own right after rename, expected $U:$G"
+done
+as_user chmod 600 "$T/mnt/r1" 2>err || fail "chmod right after rename: $(cat err)"
+# O_TMPFILE: an unnamed file is a fresh inode too; when the mount supports it
+# its owner must be the squashed one and fchmod must work.
+tmpf=$(as_user python3 - "$T/mnt" <<'PY'
+import os, sys
+try:
+    fd = os.open(sys.argv[1], os.O_TMPFILE | os.O_RDWR, 0o644)
+except OSError as e:
+    print("unsupported", e.errno); sys.exit(0)
+st = os.fstat(fd); os.fchmod(fd, 0o600)
+print("owner %d:%d" % (st.st_uid, st.st_gid))
+PY
+) || fail "O_TMPFILE as uid $U: $tmpf"
+case "$tmpf" in
+    "owner $U:$G"|"unsupported 95") echo "O_TMPFILE: $tmpf";;
+    *) fail "O_TMPFILE: $tmpf, expected owner $U:$G or unsupported (EOPNOTSUPP)";;
+esac
 [ "$(stat -c %a mnt/f)" = 600 ] || fail "file mode $(stat -c %a mnt/f) after chmod 600"
 [ "$(stat -c %a mnt/d)" = 700 ] || fail "dir mode $(stat -c %a mnt/d) after chmod 700"
 # A fresh lookup (as after a remount) must agree with the creation reply.
 umnt
 mnt "squash_to_uid=$U,squash_to_gid=$G,allow_other"
-for o in f d s p h; do
+for o in f d s p h r1 rd1; do
     own=$(stat -c %u:%g "mnt/$o")
     [ "$own" = "$U:$G" ] || fail "$o reported as $own after remount, expected $U:$G"
 done

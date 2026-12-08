@@ -26,12 +26,30 @@ fn stat_times(st: &libc::stat) -> [libc::timespec; 2] {
     ]
 }
 
-/// Allocate a unique workdir temporary name and advance the counter.
-fn next_wd_name(wd_counter: &mut u64) -> (String, CString) {
-    let name = wd_counter.to_string();
-    *wd_counter += 1;
-    let c_name = CString::new(name.as_str()).unwrap();
-    (name, c_name)
+/// How many taken workdir numbers `claim_wd_name` skips before giving up.
+const WD_CLAIM_ATTEMPTS: u32 = 4096;
+
+/// Claim a fresh workdir entry: `make` creates (or renames into) the entry
+/// named by the counter and must fail with EEXIST rather than replace or
+/// reuse an existing one (mkdirat, mknodat, symlinkat, O_CREAT|O_EXCL,
+/// renameat2(RENAME_NOREPLACE)).  On EEXIST the next number is tried, so an
+/// entry already in the workdir -- left by an earlier mount or put there by
+/// anyone else -- is never replaced, truncated or moved away.
+pub fn claim_wd_name<T>(
+    wd_counter: &mut u64,
+    mut make: impl FnMut(&std::ffi::CStr) -> FsResult<T>,
+) -> FsResult<(String, CString, T)> {
+    for _ in 0..WD_CLAIM_ATTEMPTS {
+        let name = wd_counter.to_string();
+        *wd_counter += 1;
+        let c_name = CString::new(name.as_str()).map_err(|_| FsError(libc::EINVAL))?;
+        match make(&c_name) {
+            Ok(v) => return Ok((name, c_name, v)),
+            Err(e) if e.0 == libc::EEXIST => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(FsError(libc::EEXIST))
 }
 
 /// Copy xattrs from source fd to destination fd.
@@ -174,8 +192,6 @@ pub fn create_node_directory(
     let times = stat_times(&st);
 
     // Create temp dir in workdir
-    let (wd_name, c_wd_name) = next_wd_name(wd_counter);
-
     let stat_override_mode = upper.stat_override_mode();
     let backing_mode = if stat_override_mode != crate::datasource::StatOverrideMode::None {
         st.st_mode | 0o755
@@ -186,7 +202,9 @@ pub fn create_node_directory(
     // can be written and the directory can be renamed (which updates its
     // ".." entry) also without CAP_FOWNER and CAP_DAC_OVERRIDE.  The final
     // mode is applied once the directory is in place.
-    fs::mkdirat(workdir_fd, &c_wd_name, backing_mode | 0o700)?;
+    let (wd_name, c_wd_name, ()) = claim_wd_name(wd_counter, |c| {
+        fs::mkdirat(workdir_fd, c, backing_mode | 0o700)
+    })?;
 
     // Open the new dir to set ownership/xattrs/timestamps
     let dfd = openat2::safe_openat(workdir_fd, wd_name.as_bytes(), libc::O_RDONLY, 0)?;
@@ -327,9 +345,9 @@ pub fn copyup(
     if file_type == libc::S_IFLNK {
         let target = src_layer.ds.readlinkat(&path)?;
         let c_target = crate::error::cstr_bytes(&target)?;
-        let (_wd_name, c_wd_name) = next_wd_name(wd_counter);
-
-        crate::sys::fs::symlinkat(&c_target, workdir_fd, &c_wd_name)?;
+        let (_wd_name, c_wd_name, ()) = claim_wd_name(wd_counter, |c| {
+            crate::sys::fs::symlinkat(&c_target, workdir_fd, c)
+        })?;
         let _ = crate::sys::fs::fchownat(
             workdir_fd,
             &c_wd_name,
@@ -354,9 +372,9 @@ pub fn copyup(
         file_type,
         libc::S_IFCHR | libc::S_IFBLK | libc::S_IFIFO | libc::S_IFSOCK
     ) {
-        let (wd_name, c_wd_name) = next_wd_name(wd_counter);
-
-        crate::sys::fs::mknodat(workdir_fd, &c_wd_name, mode, st.st_rdev)?;
+        let (wd_name, c_wd_name, ()) = claim_wd_name(wd_counter, |c| {
+            crate::sys::fs::mknodat(workdir_fd, c, mode, st.st_rdev)
+        })?;
         let _ = crate::sys::fs::fchownat(
             workdir_fd,
             &c_wd_name,
@@ -394,8 +412,6 @@ pub fn copyup(
     }
 
     // Regular file copy-up
-    let (wd_name, c_wd_name) = next_wd_name(wd_counter);
-
     // Open source
     let sfd = src_layer
         .ds
@@ -407,12 +423,14 @@ pub fn copyup(
         .map_err(FsError)?;
 
     // Create temp file in workdir
-    let dfd = openat2::safe_openat(
-        workdir_fd,
-        wd_name.as_bytes(),
-        libc::O_CREAT | libc::O_WRONLY,
-        mode | 0o200,
-    )?;
+    let (_wd_name, c_wd_name, dfd) = claim_wd_name(wd_counter, |c| {
+        openat2::safe_openat(
+            workdir_fd,
+            c.to_bytes(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+            mode | 0o200,
+        )
+    })?;
 
     // Set ownership
     let _ = crate::sys::fs::fchown(dfd.as_raw_fd(), st.st_uid, st.st_gid);
