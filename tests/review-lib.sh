@@ -94,9 +94,14 @@ mnt() {
 }
 
 # umnt: unmount, wait for the daemon to exit (reaped when it is a child)
-# and for lk.alive to be free.
+# and for lk.alive to be free. A refused unmount (EBUSY: a process still has
+# its cwd or a file under the mount, e.g. git's detached `maintenance run
+# --auto --detach` after a commit inside it) FAILs at once naming the
+# holders: before, the test went on to wait for a daemon that never exits.
 umnt() {
-    fusermount3 -u "$T/mnt" 2>/dev/null || umount "$T/mnt"
+    if ! fusermount3 -u "$T/mnt" 2>"$T/umnt.err" && ! umount "$T/mnt" 2>>"$T/umnt.err"; then
+        fail "umnt: unmount refused: $(tr '\n' ' ' < "$T/umnt.err") holders: $(find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -lname "$T/mnt*" -printf '%p ' 2>/dev/null)"
+    fi
     if [ "$REVIEW_MODE" = daemonized ]; then
         while kill -0 "$DPID" 2>/dev/null; do sleep 0.02; done
     else
