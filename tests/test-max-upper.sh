@@ -94,7 +94,7 @@ ok sparse_and_truncate
 umnt
 
 # 5. hard links, rename, in-place overwrite at the cap
-fresh; mnt "max_upper_bytes=$((2 * MiB))"
+fresh; mnt "max_upper_bytes=$((2 * MiB + 64 * 1024))"
 expect_ok "$(wr f 2)" "fill"
 expect_enospc "$(wr g 1)" "full"
 ln merged/f merged/f2; mv merged/f2 merged/f3; mv merged/f3 merged/f4
@@ -117,7 +117,7 @@ umnt
 
 # 7. an upper already above the cap is mounted and left intact
 fresh; dd if=/dev/zero of=upper/old bs=1M count=3 status=none
-mnt "max_upper_bytes=$((1 * MiB))"
+mnt "max_upper_bytes=$((1 * MiB + 64 * 1024))"
 [ "$(stat -c %s merged/old)" = $((3 * MiB)) ]
 expect_enospc "$(wr new 1)" "oversize upper"
 [ -f upper/old ]
@@ -131,5 +131,58 @@ fresh
 if mnt "max_upper_bytes=abc" 2>/dev/null; then echo "FAIL invalid value accepted"; exit 1; fi
 if mnt "max_upper_byte=5" 2>/dev/null; then echo "FAIL unknown option accepted"; exit 1; fi
 ok option_parsing
+
+alloc() { du -s --block-size=1 "$@" 2>/dev/null | awk '{s+=$1} END{print s+0}'; }
+
+# 9. parallel fallocate: each call reserves before it runs, so concurrent
+# calls cannot all pass the same check (review U-1: 16 x 200 MiB at a 256 MiB
+# cap left 800 MiB)
+fresh; mnt "max_upper_bytes=$((64 * MiB))"
+pids=; for i in $(seq 16); do fallocate -l $((16 * MiB)) merged/c$i 2>/dev/null & pids+=" $!"; done
+for p in $pids; do wait $p || true; done
+a=$(alloc upper); [ "$a" -le $((64 * MiB)) ] || { echo "FAIL parallel fallocate: upper $a > cap"; exit 1; }
+ok parallel_fallocate_bounded
+umnt
+
+# 10. the trash counts against the cap and is evicted at it: write+rm cycles
+# keep working, upper+trash stay within the cap, evictions are logged
+fresh; mnt "max_upper_bytes=$((8 * MiB)),trash=$TESTDIR/trash,trash_max=$((1024 * MiB))"
+for i in $(seq 20); do expect_ok "$(wr f$i 6)" "write+rm cycle $i"; rm merged/f$i; done
+for i in $(seq 20); do expect_ok "$(wr g 6)" "O_TRUNC rewrite $i"; done
+a=$(alloc upper trash); [ "$a" -le $((8 * MiB)) ] || { echo "FAIL trash not counted: upper+trash $a > cap"; exit 1; }
+grep -q . trash.log || { echo "FAIL no eviction logged"; exit 1; }
+ok trash_counted_and_evicted
+umnt
+
+# 11. metadata: inodes (a fixed cost each), symlink targets and xattr bytes
+# are reserved before they are made (review U-1: 20000 symlinks + 20000 dirs
+# took 78 MiB, 2000 x 60 KB xattrs were accepted under a 1 MiB cap). Each kind
+# on a fresh mount: deleting leaves whiteouts, which cost an inode each.
+until_full() {
+    python3 - "$TESTDIR/merged" "$1" <<'PY'
+import os, sys, errno
+m, kind = sys.argv[1:]
+make = {'symlink': lambda i: os.symlink('x' * 4000, f'{m}/s{i}'),
+        'mkdir': lambda i: os.mkdir(f'{m}/d{i}'),
+        'xattr': lambda i: os.setxattr(f'{m}/x', f'user.v{i}', b'y' * 60000)}[kind]
+if kind == 'xattr':
+    open(f'{m}/x', 'w').close()
+for i in range(100000):
+    try:
+        make(i)
+    except OSError as e:
+        assert e.errno == errno.ENOSPC, e
+        print(i)
+        break
+PY
+}
+for kind in symlink:300 mkdir:1100 xattr:18; do
+    fresh; mnt "max_upper_bytes=$((1 * MiB))"
+    n=$(until_full "${kind%%:*}")
+    echo "${kind%%:*} made=$n (limit ${kind#*:})"
+    [ -n "$n" ] && [ "$n" -gt 0 ] && [ "$n" -lt "${kind#*:}" ] || { echo "FAIL ${kind%%:*} not metered: made=$n"; exit 1; }
+    umnt
+done
+ok metadata_metered
 
 echo "ALL $pass PASSED"

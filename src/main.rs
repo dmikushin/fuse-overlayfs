@@ -164,7 +164,7 @@ fn main() {
     fuse_config.clone_fd = true;
 
     let notifier_lock = std::sync::Arc::new(std::sync::OnceLock::new());
-    quota::init(config.max_upper_bytes, config.upperdir.as_deref());
+    quota::init(config.max_upper_bytes, config.upperdir.as_deref(), config.trash.as_deref());
     let fs = overlay::OverlayFs::new(config, layers, workdir_raw_fd, notifier_lock.clone());
 
     // Mount the filesystem (this creates the FUSE session and mounts)
