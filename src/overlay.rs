@@ -4401,7 +4401,7 @@ impl Filesystem for OverlayFs {
             }
         } else {
             let wd_fd = inner.workdir_fd;
-            let (_wd_name, c_wd, _wd_file) =
+            let (_wd_name, c_wd, wd_file) =
                 match crate::copyup::claim_wd_name(&mut inner.wd_counter, |c| {
                     crate::sys::openat2::safe_openat(
                         wd_fd,
@@ -4433,17 +4433,13 @@ impl Filesystem for OverlayFs {
                 return;
             }
             let _ = whiteout::delete_whiteout(upper_fd, Some(dst_dirfd), &pnode_path, name_bytes);
-            match inner.layers[0].ds.openat(
-                &child_path,
-                (open_flags & !libc::O_CREAT) | libc::O_RDWR,
-                mode,
-            ) {
-                Ok(f) => f,
-                Err(e) => {
-                    reply.error(Errno::from_i32(e.0));
-                    return;
-                }
-            }
+            // The file claimed in the workdir is the created file: it was
+            // opened with the caller's flags, and the rename keeps it open.
+            // Reopening it with O_RDWR OR-ed into an O_WRONLY open gave
+            // access mode 3 (neither read nor write): every write returned
+            // EBADF whenever writeback had not already turned O_WRONLY
+            // into O_RDWR (writeback is off with max_upper_bytes).
+            wd_file
         };
         let host_uid = inner.map_uid(req.uid(), &self.config);
         let host_gid = inner.map_gid(req.gid(), &self.config);
