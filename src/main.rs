@@ -21,15 +21,15 @@ mod xattr;
 use log::{debug, error, info, warn};
 use std::os::fd::{AsRawFd, OwnedFd};
 
-/// Open (create 0644) PATH and take flock(LOCK_EX|LOCK_NB) on it.
-fn take_mount_lock(path: &str) -> Result<std::fs::File, String> {
+/// Open (create MODE) PATH and take flock(LOCK_EX|LOCK_NB) on it.
+fn take_mount_lock(path: &str, mode: u32) -> Result<std::fs::File, String> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     let f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
-        .mode(0o644)
+        .mode(mode)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| format!("open: {}", e))?;
@@ -186,20 +186,41 @@ fn main() {
 
     fuse_config.clone_fd = true;
 
-    // lockfile: held from before the mount until this process exits; the
-    // descriptor is inherited by the daemonized child and never closed.
+    // lockfile=PATH: PATH.alive held from before the mount until this process
+    // exits (the descriptor is inherited by the daemonized child and never
+    // closed); PATH.busy (0600: only the mount's owner may probe it, so no
+    // other uid can hold it and stall opens) is opened here and held while a
+    // handle is open (overlay::BusyLock).
+    let mut busy_fd = None;
     if let Some(path) = config.lockfile.clone() {
-        match take_mount_lock(&path) {
+        use std::os::unix::fs::OpenOptionsExt;
+        match take_mount_lock(&format!("{}.alive", path), 0o644) {
             Ok(fd) => std::mem::forget(fd),
             Err(e) => {
-                error!("lockfile {}: {}; not mounting {}", path, e, mountpoint);
+                error!("lockfile {}.alive: {}; not mounting {}", path, e, mountpoint);
+                std::process::exit(1);
+            }
+        }
+        let busy_path = format!("{}.busy", path);
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&busy_path)
+        {
+            Ok(f) => busy_fd = Some(OwnedFd::from(f)),
+            Err(e) => {
+                error!("lockfile {}.busy: {}; not mounting {}", path, e, mountpoint);
                 std::process::exit(1);
             }
         }
     }
 
     let notifier_lock = std::sync::Arc::new(std::sync::OnceLock::new());
-    let fs = overlay::OverlayFs::new(config, layers, workdir_raw_fd, notifier_lock.clone());
+    let fs = overlay::OverlayFs::new(config, layers, workdir_raw_fd, notifier_lock.clone(),
+                                     overlay::BusyLock::new(busy_fd));
 
     // Mount the filesystem (this creates the FUSE session and mounts)
     info!("mounting on {} with {} threads", mountpoint, n_threads);

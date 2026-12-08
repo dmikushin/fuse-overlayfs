@@ -52,11 +52,14 @@ pub struct OverlayConfig {
     /// Bytes the trash may hold (0: unbounded): the oldest entries are
     /// evicted first, each eviction a JSON line in <trash>.log.
     pub trash_max: u64,
-    /// A file the daemon holds flock(LOCK_EX) on from before the mount until
-    /// it exits (the kernel drops it when the process dies, a crash too): a
-    /// non-blocking flock(LOCK_SH) on it tells, across uids and mount
-    /// namespaces, whether a daemon still serves this mount. Taken already:
-    /// the mount fails.
+    /// Lock files PATH.alive and PATH.busy. PATH.alive: flock(LOCK_EX) held
+    /// from before the mount until the daemon exits (the kernel drops it when
+    /// the process dies, a crash too); a non-blocking flock(LOCK_SH) on it
+    /// tells, across uids and mount namespaces, whether a daemon still serves
+    /// this mount; taken already, the mount fails. PATH.busy: flock(LOCK_EX)
+    /// held while the daemon has an open file or directory handle (an mmap
+    /// keeps one until munmap); a non-blocking flock(LOCK_EX) on it tells
+    /// whether anything uses the mount.
     pub lockfile: Option<String>,
 
     // Boolean flags
