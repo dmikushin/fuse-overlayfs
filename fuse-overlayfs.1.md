@@ -150,6 +150,20 @@ that lock and never fails an open because another process holds one.
 **-o protect**=_name_[_:name..._]
 :   Entries directly below the root that cannot be removed, renamed or changed.
 
+**-o verify_cost**
+:   Verification-build profile, the closest the fork gets to a kernel overlay
+    for a build workload (measured on a 1500-file make fixture: clean rebuild
+    16.5 s with the defaults vs 8.1 s on a kernel overlay, 15.8-18.2 s with
+    this option; incremental 2.7-2.9 s vs 1.4 s, 2.8-3.7 s with this option;
+    `git status` 0.11-0.15 s vs 0.04 s, unchanged). It sets **timeout**=60,
+    disables the **writeback** cache and FUSE passthrough, and overrides
+    timeout= and writeback= on the same command line. What a build observes is
+    unchanged: writes are visible to other processes immediately (no
+    writeback delay) and a removal is visible to a fresh stat at once; the
+    daemon's own invalidations and the kernel's dentry revalidation keep the
+    caches coherent, see tests/test-verify-cost.sh. Meant for verification
+    folders only; agent folders keep the defaults.
+
 **-h**, **--help**
 :   Show additional options, provided by FUSE.
 

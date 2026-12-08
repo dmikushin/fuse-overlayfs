@@ -33,6 +33,13 @@ pub struct OverlayConfig {
     pub fast_ino_check: bool,
     pub writeback: bool,
     pub disable_xattrs: bool,
+    /// Verification-folder profile for build workloads (a kernel-overlay
+    /// equivalent of the defaults a build expects): entry/attr timeout 60 s,
+    /// no writeback cache, no FUSE passthrough. Coherency is kept by the
+    /// daemon's own invalidations and the kernel's dentry revalidation, not by
+    /// writeback; see tests/test-verify-cost.sh. Overrides timeout= and
+    /// writeback= given on the same command line.
+    pub verify_cost: bool,
 
     pub squash_to_uid: Option<u32>,
     pub squash_to_gid: Option<u32>,
@@ -131,6 +138,7 @@ impl Default for OverlayConfig {
             fast_ino_check: false,
             writeback: true,
             disable_xattrs: false,
+            verify_cost: false,
             squash_to_uid: None,
             squash_to_gid: None,
             threads: 0,
@@ -272,6 +280,13 @@ pub fn parse_args(args: &[String]) -> Result<OverlayConfig, String> {
     // volatile is alias for fsync=0
     if config.volatile_mode {
         config.fsync = false;
+    }
+
+    // verify_cost: the verification-folder profile. Applied last, so it
+    // wins over timeout=/writeback= on the same command line.
+    if config.verify_cost {
+        config.timeout = 60.0;
+        config.writeback = false;
     }
 
     // Parse timeout from string if provided
@@ -534,6 +549,7 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
         "private_lower_links" => config.private_lower_links = true,
         "volatile" => config.volatile_mode = true,
         "noacl" => config.noacl = true,
+        "verify_cost" => config.verify_cost = true,
         _ => {
             if FUSE_PASSTHROUGH_OPTS.contains(&opt) {
                 config.fuse_options.push(opt.to_string());
@@ -617,6 +633,9 @@ fn print_help(program: &str) {
     println!("    -o uidmapping=A:B:C[:...]  UID mapping");
     println!("    -o gidmapping=A:B:C[:...]  GID mapping");
     println!("    -o timeout=SECS            entry/attr timeout (default: 1000000000)");
+    println!(
+        "    -o verify_cost             verification build profile: timeout=60, writeback=0, no passthrough"
+    );
     println!("    -o squash_to_root          squash all UIDs/GIDs to root");
     println!("    -o squash_to_uid=UID       squash all UIDs to UID");
     println!("    -o squash_to_gid=GID       squash all GIDs to GID");

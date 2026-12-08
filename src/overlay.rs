@@ -2431,7 +2431,8 @@ impl Filesystem for OverlayFs {
         );
         // Passthrough and writeback cache are mutually exclusive in the kernel.
         // Prefer passthrough when available (direct kernel I/O, zero FUSE overhead).
-        let no_passthrough = std::env::var("FUSE_OVERLAYFS_NO_PASSTHROUGH").is_ok();
+        let no_passthrough = std::env::var("FUSE_OVERLAYFS_NO_PASSTHROUGH").is_ok()
+            || self.config.verify_cost;
         // Passthrough bypasses FUSE for data I/O, so the FUSE fsync handler is
         // never called.  When fsync=0 (volatile mode) we rely on FUSE returning
         // ENOSYS to suppress fsyncs.  Passthrough would defeat that optimisation.
