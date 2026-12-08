@@ -54,6 +54,34 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// The first workdir entry number no earlier mount can have used: one past
+/// the highest all-digit name in the workdir.  Removed directories stay there
+/// as `N`; with the numbering restarting at 1 at every mount, the first
+/// removal after a remount renamed onto the entry the previous mount left and
+/// failed with EEXIST.  Names that are not all digits are not ours and are
+/// ignored; an unreadable workdir starts at 1 as before.
+fn first_free_wd_number(workdir_fd: RawFd) -> u64 {
+    if workdir_fd < 0 {
+        return 1;
+    }
+    let Ok(mut stream) = crate::sys::dir::DirStream::from_raw_fd(workdir_fd) else {
+        return 1;
+    };
+    let mut highest = 0u64;
+    while let Some(entry) = stream.next_entry() {
+        if entry.name.is_empty() || !entry.name.iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        if let Some(n) = std::str::from_utf8(&entry.name)
+            .ok()
+            .and_then(|t| t.parse::<u64>().ok())
+        {
+            highest = highest.max(n);
+        }
+    }
+    highest.saturating_add(1)
+}
+
 /// Remove all entries from a directory on the upper layer (used before rename
 /// to clear out whiteout files so renameat() doesn't fail with ENOTEMPTY).
 fn empty_upper_dir(upper: &OvlLayer, path: &[u8]) -> FsResult<()> {
@@ -345,7 +373,7 @@ impl OverlayFs {
                 workdir_fd,
                 ino_passthrough,
                 overflow,
-                wd_counter: 1,
+                wd_counter: first_free_wd_number(workdir_fd),
                 can_mknod: std::env::var("FUSE_OVERLAYFS_DISABLE_OVL_WHITEOUT").is_err(),
                 sync_copyup,
             }),
