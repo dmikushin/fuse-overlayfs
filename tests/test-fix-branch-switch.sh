@@ -12,7 +12,9 @@ $G0 checkout -qb B; head -c 100000 /dev/urandom > $R/data.bin; git -C $R rm -q o
 head -c 50000 /dev/urandom > $R/only-b.bin; $G0 add -A; $G0 commit -qm b
 $G0 checkout -q A
 cp $R/data.bin $R/only-a.txt l1/; echo "gitdir: $R/.git" > l1/.git
-mnt "trash=$T/trash,trash_max=1000000"
+# Both branches are durable refs (the client declares them): the version a
+# switch deletes is the other branch's blob, recoverable from that ref.
+mnt "trash=$T/trash,trash_max=1000000,git_refs=HEAD:refs/heads/A:refs/heads/B"
 G="git --git-dir=$R/.git --work-tree=$T/mnt"
 for n in $(seq 1 20); do
     b=$([ $((n % 2)) = 1 ] && echo B || echo A)

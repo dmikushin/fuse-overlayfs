@@ -44,6 +44,10 @@ pub struct OverlayConfig {
     /// xattrs changed through the mount (EPERM): `protect=.git` keeps a git
     /// worktree's link to its repository. Names separated by ':'.
     pub protect: Vec<Vec<u8>>,
+    /// With trash_max: the refs whose trees decide that a trash entry's
+    /// content is in git (evictable): HEAD and the refs the client declares
+    /// durable, ':'-separated (a comma would end the mount option).
+    pub git_refs: Vec<String>,
     /// A directory on the upper layer's filesystem: a file removed from the
     /// upper layer through the mount (unlink, or replaced by a rename) is
     /// hard-linked there first, as <trash>/<ns>-<seq>/<path>, so a removal
@@ -119,6 +123,7 @@ impl Default for OverlayConfig {
             squash_to_gid: None,
             threads: 0,
             protect: Vec::new(),
+            git_refs: vec!["HEAD".to_string()],
             trash: None,
             trash_max: 0,
             max_upper_bytes: 0,
@@ -400,6 +405,20 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
                     .parse::<u64>()
                     .map_err(|_| format!("invalid max_upper_bytes value: {} (bytes)", value))?;
             }
+            "git_refs" => {
+                config.git_refs = value
+                    .split(':')
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if config.git_refs.is_empty() || config.git_refs.iter().any(|r| r.starts_with('-'))
+                {
+                    return Err(format!(
+                        "invalid git_refs value: {} (refs, ':'-separated)",
+                        value
+                    ));
+                }
+            }
             "protect" => {
                 config.protect = value
                     .split(':')
@@ -542,6 +561,9 @@ fn print_help(program: &str) {
     println!("Options:");
     println!("    -o lowerdir=DIR[:DIR...]   lower directories (required)");
     println!("    -o upperdir=DIR            upper directory");
+    println!(
+        "    -o git_refs=REF[:REF...]   refs whose trees make trash content evictable (default: HEAD)"
+    );
     println!(
         "    -o max_upper_bytes=N       bytes the upper may allocate; growth beyond fails with ENOSPC (0: no limit)"
     );

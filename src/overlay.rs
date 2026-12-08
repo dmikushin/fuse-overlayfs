@@ -293,6 +293,7 @@ impl OverlayFs {
         let trash_shared = Arc::new(TrashShared::new(
             config.trash.clone(),
             config.mountpoint.clone(),
+            config.git_refs.clone(),
         ));
         // Trash classification (in git or precious) runs on its own thread,
         // never inside a request: it only orders eviction under trash_max.
@@ -652,10 +653,14 @@ impl OverlayFs {
             Ok(())
         })();
         match made {
-            Ok(()) => Ok(Staged {
-                plan,
-                stamp: Some(stamp),
-            }),
+            Ok(()) => {
+                // Classified in the background (removal and truncation alike).
+                self.trash_shared.notify(false);
+                Ok(Staged {
+                    plan,
+                    stamp: Some(stamp),
+                })
+            }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);
                 if let Some(entries) = self.trash_shared.entries.lock().as_mut() {
@@ -5510,10 +5515,12 @@ struct TrashShared {
     round_done: parking_lot::Condvar,
     trash: Option<String>,
     mountpoint: Option<String>,
+    /// git_refs=: the refs whose trees make content "in git".
+    git_refs: Vec<String>,
 }
 
 impl TrashShared {
-    fn new(trash: Option<String>, mountpoint: Option<String>) -> Self {
+    fn new(trash: Option<String>, mountpoint: Option<String>, git_refs: Vec<String>) -> Self {
         TrashShared {
             entries: parking_lot::Mutex::new(None),
             wake: parking_lot::Mutex::new((false, false)),
@@ -5522,6 +5529,7 @@ impl TrashShared {
             round_done: parking_lot::Condvar::new(),
             trash,
             mountpoint,
+            git_refs,
         }
     }
 
@@ -5596,6 +5604,7 @@ fn trash_classifier(shared: Arc<TrashShared>) {
         return;
     };
     let mut refused_logged = false;
+    let mut tree_cache = TreeCache::new();
     loop {
         let recheck = {
             let mut w = shared.wake.lock();
@@ -5654,7 +5663,9 @@ fn trash_classifier(shared: Arc<TrashShared>) {
                 }
                 todo.iter().map(|_| Some(TrashClass::Precious)).collect()
             }
-            Ok(GitdirState::Dir(gitdir)) => trash_in_git(&gitdir, &trash, &todo),
+            Ok(GitdirState::Dir(gitdir)) => {
+                trash_in_git(&gitdir, &trash, &todo, &shared.git_refs, &mut tree_cache)
+            }
         };
         let mut guard = shared.entries.lock();
         let Some(entries) = guard.as_mut() else {
@@ -5671,14 +5682,19 @@ fn trash_classifier(shared: Arc<TrashShared>) {
     }
 }
 
-/// For each entry (stamp, rel): Some(InGit) when its content is a blob in
-/// GITDIR's object store (`git hash-object` of the kept file, then `git
-/// cat-file --batch-check`), Some(Precious) when it is not (or is not a
-/// regular file), None when git failed or timed out (retried later).
+/// For each entry (stamp, rel): Some(InGit) when the content of the kept
+/// file (`git hash-object`) is the blob the tree of one of REFS (git_refs=,
+/// HEAD and the refs the client declares durable) records at REL (`git
+/// ls-tree`): recoverable by a normal git command from durable state. A
+/// blob merely present in the object store does not count: `git gc` may
+/// remove it. Some(Precious) otherwise (also for non-regular files); None
+/// when git failed or timed out (retried later).
 fn trash_in_git(
     gitdir: &std::path::Path,
     trash: &str,
     todo: &[(String, Vec<u8>)],
+    refs: &[String],
+    cache: &mut TreeCache,
 ) -> Vec<Option<TrashClass>> {
     let mut out: Vec<Option<TrashClass>> = vec![Some(TrashClass::Precious); todo.len()];
     let mut idx = Vec::new();
@@ -5701,6 +5717,11 @@ fn trash_in_git(
     }
     let cwd = std::path::Path::new(trash);
     let deadline = std::time::Instant::now() + GIT_LIMIT;
+    let unknown = |out: &mut Vec<Option<TrashClass>>| {
+        for &i in &idx {
+            out[i] = None;
+        }
+    };
     let hashes = match git_run(
         gitdir,
         cwd,
@@ -5710,54 +5731,90 @@ fn trash_in_git(
     ) {
         Ok((0, o)) => o,
         _ => {
-            for &i in &idx {
-                out[i] = None;
-            }
+            unknown(&mut out);
             return out;
         }
     };
-    let hashes: Vec<&[u8]> = hashes
+    let hashes: Vec<Vec<u8>> = hashes
         .split(|b| *b == b'\n')
         .filter(|l| !l.is_empty())
+        .map(|l| l.to_vec())
         .collect();
     if hashes.len() != idx.len() {
-        for &i in &idx {
-            out[i] = None;
-        }
+        unknown(&mut out);
         return out;
     }
-    let mut q = Vec::new();
-    for h in &hashes {
-        q.extend_from_slice(h);
-        q.push(b'\n');
-    }
-    let answers = match git_run(
-        gitdir,
-        cwd,
-        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
-        &q,
-        deadline,
-    ) {
-        Ok((0, o)) => o,
-        _ => {
-            for &i in &idx {
-                out[i] = None;
+    // The tree of each durable ref now; a ref that does not exist records
+    // nothing.
+    let mut trees = Vec::new();
+    for r in refs {
+        let spec = format!("{}^{{tree}}", r);
+        match git_run(
+            gitdir,
+            cwd,
+            &["rev-parse", "--verify", "-q", &spec],
+            b"",
+            deadline,
+        ) {
+            Ok((0, o)) => trees.push(o.trim_ascii().to_vec()),
+            Ok(_) => {}
+            Err(_) => {
+                unknown(&mut out);
+                return out;
             }
-            return out;
         }
-    };
-    let answers: Vec<&[u8]> = answers
-        .split(|b| *b == b'\n')
-        .filter(|l| !l.is_empty())
-        .collect();
-    if answers.len() != idx.len() {
-        for &i in &idx {
-            out[i] = None;
+    }
+    cache.retain(|(tree, _), _| trees.contains(tree));
+    for tree in &trees {
+        let missing: Vec<&Vec<u8>> = idx
+            .iter()
+            .map(|&i| &todo[i].1)
+            .filter(|rel| !cache.contains_key(&(tree.clone(), (*rel).clone())))
+            .collect();
+        for chunk in missing.chunks(256) {
+            let mut args: Vec<&OsStr> = ["ls-tree", "-r", "-z", "--full-tree"]
+                .iter()
+                .map(OsStr::new)
+                .collect();
+            let tree_s = OsStr::from_bytes(tree);
+            args.push(tree_s);
+            args.push(OsStr::new("--"));
+            args.extend(chunk.iter().map(|r| OsStr::from_bytes(r)));
+            let listing = match git_run_os(gitdir, cwd, &args, b"", deadline) {
+                Ok((0, o)) => o,
+                _ => {
+                    unknown(&mut out);
+                    return out;
+                }
+            };
+            let mut found: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+                std::collections::HashMap::new();
+            for rec in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+                // "<mode> <type> <oid>\t<path>"
+                let Some(tab) = rec.iter().position(|b| *b == b'\t') else {
+                    continue;
+                };
+                let mut f = rec[..tab].split(|b| *b == b' ');
+                let (_, Some(kind), Some(oid)) = (f.next(), f.next(), f.next()) else {
+                    continue;
+                };
+                if kind == b"blob" {
+                    found.insert(rec[tab + 1..].to_vec(), oid.to_vec());
+                }
+            }
+            for rel in chunk {
+                cache.insert((tree.clone(), (*rel).clone()), found.get(*rel).cloned());
+            }
         }
-        return out;
     }
     for (k, &i) in idx.iter().enumerate() {
-        out[i] = Some(if answers[k].ends_with(b" blob") {
+        let rel = &todo[i].1;
+        let in_git = trees.iter().any(|t| {
+            cache
+                .get(&(t.clone(), rel.clone()))
+                .is_some_and(|b| b.as_deref() == Some(hashes[k].as_slice()))
+        });
+        out[i] = Some(if in_git {
             TrashClass::InGit
         } else {
             TrashClass::Precious
@@ -5766,14 +5823,48 @@ fn trash_in_git(
     out
 }
 
-/// Run git on GITDIR with work tree WORKTREE, INPUT on stdin, killed at
-/// DEADLINE. Ok((exit code 0 or 1, stdout)); Err(Some(code)) when it
-/// failed, Err(None) when it did not finish in time. Only the classifying
-/// thread runs git, never a request.
+/// The blob each (tree, path) records, None when it records none: filled by
+/// `git ls-tree` once per tree (a ref that moves gets a new tree).
+type TreeCache = std::collections::HashMap<(Vec<u8>, Vec<u8>), Option<Vec<u8>>>;
+
+/// git_run with arguments that need not be UTF-8 (paths).
+fn git_run_os(
+    gitdir: &std::path::Path,
+    worktree: &std::path::Path,
+    args: &[&OsStr],
+    input: &[u8],
+    deadline: std::time::Instant,
+) -> Result<(i32, Vec<u8>), Option<i32>> {
+    git_run_impl(gitdir, worktree, args, input, deadline)
+}
+
 fn git_run(
     gitdir: &std::path::Path,
     worktree: &std::path::Path,
     args: &[&str],
+    input: &[u8],
+    deadline: std::time::Instant,
+) -> Result<(i32, Vec<u8>), Option<i32>> {
+    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    git_run_impl(gitdir, worktree, &args, input, deadline)
+}
+
+/// The arguments of a git run, for a log line.
+fn shown_args(args: &[&OsStr]) -> String {
+    args.iter()
+        .map(|a| a.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Run git on GITDIR with work tree WORKTREE, INPUT on stdin, killed at
+/// DEADLINE. Ok((exit code 0 or 1, stdout)); Err(Some(code)) when it
+/// failed, Err(None) when it did not finish in time. Only the classifying
+/// thread runs git, never a request.
+fn git_run_impl(
+    gitdir: &std::path::Path,
+    worktree: &std::path::Path,
+    args: &[&OsStr],
     input: &[u8],
     deadline: std::time::Instant,
 ) -> Result<(i32, Vec<u8>), Option<i32>> {
@@ -5782,13 +5873,14 @@ fn git_run(
         .args(args)
         .env("GIT_DIR", gitdir)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .current_dir(worktree)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| {
-            warn!("trash: running git {} failed: {}", args.join(" "), e);
+            warn!("trash: running git {} failed: {}", shown_args(args), e);
             Some(-1)
         })?;
     // Output is read on threads: a large listing must not block the child.
@@ -5819,7 +5911,7 @@ fn git_run(
                 if code != 0 && code != 1 {
                     warn!(
                         "trash: git {} exited {}: {}",
-                        args.join(" "),
+                        shown_args(args),
                         code,
                         String::from_utf8_lossy(&err).trim()
                     );
@@ -5835,7 +5927,7 @@ fn git_run(
                 let _ = child.wait();
                 warn!(
                     "trash: git {} did not finish within {:?}; its entries stay unclassified",
-                    args.join(" "),
+                    shown_args(args),
                     GIT_LIMIT
                 );
                 return Err(None);

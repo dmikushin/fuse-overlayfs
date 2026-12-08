@@ -112,6 +112,10 @@ by a rename) or truncated in place in _dir_, see TRASH.
 **-o trash_max**=_bytes_
 :   Bound of the trash, see TRASH (0: unbounded).
 
+**-o git_refs**=_ref_[_:ref..._]
+:   With trash_max: the refs whose trees decide that a trash entry is in git
+(default HEAD). Separated by `:`, as a comma ends the mount option.
+
 **-o max_upper_bytes**=_bytes_
 :   Bytes the upper layer may hold (the trash is not counted). Growth beyond it
 fails with ENOSPC in the call that asks for it: write, fallocate,
@@ -152,8 +156,12 @@ nothing.
 With **-o trash_max**, the daemon classifies each entry on a background thread
 (never inside a request): an entry is *in git* when its content is a blob of
 the worktree's git repository (the root `.git` file names it: `git
-hash-object`, then `git cat-file --batch-check`), *precious* otherwise
-(changed or untracked work, symlinks, special files, or no repository).
+hash-object` of the kept file equals the blob that `git ls-tree` shows at
+the same path in the tree of HEAD or another ref named by **-o git_refs**):
+it can be recovered by a normal git command from durable state. A blob that
+is merely present in the object store does not count (`git gc` may remove
+it). Every other entry is *precious* (changed or untracked work, symlinks,
+special files, or no repository).
 Entries start unclassified; an entry git could not classify (failure,
 timeout) is retried. The class is recorded in the xattr `user.trash.class`
 (`in-git` or `precious`). A git directory inside the mount is never given to
