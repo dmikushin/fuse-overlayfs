@@ -79,6 +79,38 @@ fn empty_upper_dir(upper: &OvlLayer, path: &[u8]) -> FsResult<()> {
 }
 
 /// Clear SUID/SGID bits on a file descriptor after a content-modifying operation.
+/// max_upper_bytes (quota.rs): the allocation of FD now, and the growth a
+/// data write of LEN bytes at OFFSET may cause.  A write inside the size of a
+/// file without holes allocates nothing; anything else is charged in full.
+fn write_growth(fd: RawFd, offset: u64, len: u64) -> (u64, u64) {
+    match crate::sys::fs::fstat(fd) {
+        Ok(st) => {
+            let before = crate::quota::allocated(&st);
+            let inside = offset.saturating_add(len) <= st.st_size as u64 && before >= st.st_size as u64;
+            (before, if inside { 0 } else { len })
+        }
+        Err(_) => (0, len),
+    }
+}
+
+/// Meter one data call on FD (quota.rs): reserve the growth writing LEN
+/// bytes at OFFSET may cause (ENOSPC when it does not fit), run F, then
+/// replace the reservation by the measured allocation change.
+fn metered<T>(fd: RawFd, offset: u64, len: u64, f: impl FnOnce() -> T) -> Result<T, i32> {
+    if !crate::quota::active() {
+        return Ok(f());
+    }
+    let (before, growth) = write_growth(fd, offset, len);
+    let ticket = crate::quota::reserve(growth)?;
+    let r = f();
+    let after = crate::sys::fs::fstat(fd).map(|st| crate::quota::allocated(&st)).unwrap_or(before);
+    if after < before {
+        crate::quota::freed();
+    }
+    crate::quota::settle(ticket, after.saturating_sub(before));
+    Ok(r)
+}
+
 fn clear_suid_sgid(fd: RawFd) -> FsResult<()> {
     let st = crate::sys::fs::fstat(fd)?;
     if st.st_mode & (libc::S_ISUID | libc::S_ISGID) != 0 {
@@ -110,7 +142,7 @@ pub struct OverlayFs {
     notifier: Arc<OnceLock<fuser::Notifier>>,
     /// Bytes per entry (<ns>-<seq> directory) of the trash, oldest first;
     /// read from the trash directory at the first use.
-    trash_entries: parking_lot::Mutex<Option<std::collections::BTreeMap<String, u64>>>,
+    trash_entries: Arc<parking_lot::Mutex<Option<std::collections::BTreeMap<String, u64>>>>,
 }
 
 struct OverlayInner {
@@ -156,6 +188,21 @@ impl OverlayFs {
         let mut inodes = InodeTable::new();
         inodes.set_same_device(ino_passthrough);
         let sync_copyup = config.fsync;
+        let trash_entries = Arc::new(parking_lot::Mutex::new(None));
+        if let Some(trash) = config.trash.clone() {
+            // max_upper_bytes counts the trash: at the cap its entries are
+            // evicted (its own order) before a write is refused.
+            let shared = Arc::clone(&trash_entries);
+            crate::quota::set_evictor(Box::new(move || {
+                let mut entries = shared.lock();
+                let entries: &mut std::collections::BTreeMap<String, u64> = entries.get_or_insert_with(|| trash_scan(&trash));
+                if entries.is_empty() {
+                    return false;
+                }
+                trash_evict_one(&trash, entries);
+                true
+            }));
+        }
 
         OverlayFs {
             config,
@@ -176,7 +223,7 @@ impl OverlayFs {
             open_dirs: RwLock::new(FxHashMap::default()),
             next_dh: AtomicU64::new(1),
             inode_backings: RwLock::new(FxHashMap::default()),
-            trash_entries: parking_lot::Mutex::new(None),
+            trash_entries,
             fh_to_ino: RwLock::new(FxHashMap::default()),
             passthrough_enabled: AtomicBool::new(false),
             notifier,
@@ -223,7 +270,9 @@ impl OverlayFs {
             fuse_flags |= FopenFlags::FOPEN_KEEP_CACHE;
         }
 
-        if may_passthrough && self.passthrough_enabled.load(Ordering::Relaxed) {
+        // With max_upper_bytes every data write must reach write() to be
+        // metered; a passthrough fd would write the upper behind its back.
+        if may_passthrough && !crate::quota::active() && self.passthrough_enabled.load(Ordering::Relaxed) {
             // Check if we already have a BackingId for this inode (concurrent open).
             // Use a single write lock to avoid TOCTOU race with concurrent release().
             {
@@ -364,7 +413,7 @@ impl OverlayFs {
             if copy {
                 // Its own inode, with the file's mode (restored as it was):
                 // no name reachable through the mount refers to it.
-                std::fs::copy(&src, dst).map(|_| ())
+                std::fs::copy(&src, dst).map(|n| crate::quota::charge(n + crate::quota::INODE_COST))
             } else {
                 std::fs::hard_link(&src, dst)
             }
@@ -398,16 +447,7 @@ impl OverlayFs {
     /// Evict the largest entry (ties: the oldest): a bulk deletion of big
     /// outputs does not evict the small hand-written files removed with them.
     fn trash_evict_one(&self, trash: &str, entries: &mut std::collections::BTreeMap<String, u64>) {
-        let Some(stamp) = entries
-            .iter()
-            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
-            .map(|(k, _)| k.clone())
-        else {
-            return;
-        };
-        let bytes = entries.remove(&stamp).unwrap_or(0);
-        let _ = std::fs::remove_dir_all(std::path::Path::new(trash).join(&stamp));
-        trash_log_eviction(trash, &stamp, bytes);
+        trash_evict_one(trash, entries)
     }
 
     /// A protected entry: NAME directly below the mount root (FUSE inode 1).
@@ -452,6 +492,7 @@ impl OverlayFs {
     }
 
     fn do_rm(&self, parent: u64, name: &[u8], is_dir: bool, reply: ReplyEmpty) {
+        crate::quota::freed();
         let mut inner = self.inner.write();
 
         let node_id = match inner.do_lookup_file(parent, Some(name), &self.config) {
@@ -2237,6 +2278,7 @@ impl Filesystem for OverlayFs {
         }
 
         if let Some(new_size) = size {
+            crate::quota::freed();
             let result = if fd >= 0 {
                 crate::sys::io::ftruncate(fd, new_size as i64)
             } else {
@@ -2303,6 +2345,14 @@ impl Filesystem for OverlayFs {
         rdev: u32,
         reply: ReplyEntry,
     ) {
+        // max_upper_bytes (quota.rs): the inode/xattr this adds, reserved first.
+        let _held = match crate::quota::hold(crate::quota::INODE_COST + name.len() as u64) {
+            Ok(h) => h,
+            Err(e) => {
+                reply.error(Errno::from_i32(e));
+                return;
+            }
+        };
         if self.whiteout_name(name.as_bytes()) {
             reply.error(Errno::EPERM);
             return;
@@ -2396,6 +2446,14 @@ impl Filesystem for OverlayFs {
         _umask: u32,
         reply: ReplyEntry,
     ) {
+        // max_upper_bytes (quota.rs): the inode/xattr this adds, reserved first.
+        let _held = match crate::quota::hold(crate::quota::INODE_COST + name.len() as u64) {
+            Ok(h) => h,
+            Err(e) => {
+                reply.error(Errno::from_i32(e));
+                return;
+            }
+        };
         if self.whiteout_name(name.as_bytes()) {
             reply.error(Errno::EPERM);
             return;
@@ -2547,6 +2605,14 @@ impl Filesystem for OverlayFs {
         link: &std::path::Path,
         reply: ReplyEntry,
     ) {
+        // max_upper_bytes (quota.rs): the inode/xattr this adds, reserved first.
+        let _held = match crate::quota::hold(crate::quota::INODE_COST + name.len() as u64 + (link.as_os_str().len() as u64).next_multiple_of(4096)) {
+            Ok(h) => h,
+            Err(e) => {
+                reply.error(Errno::from_i32(e));
+                return;
+            }
+        };
         if self.whiteout_name(name.as_bytes()) {
             reply.error(Errno::EPERM);
             return;
@@ -2638,6 +2704,7 @@ impl Filesystem for OverlayFs {
         flags: fuser::RenameFlags,
         reply: ReplyEmpty,
     ) {
+        crate::quota::freed();
         if self.whiteout_name(newname.as_bytes()) {
             reply.error(Errno::EPERM);
             return;
@@ -3052,6 +3119,9 @@ impl Filesystem for OverlayFs {
         debug!("open(ino={}, flags={:#x})", ino, flags_raw);
         // A truncating open of the caller's own (upper-only) file keeps its
         // old content in the trash first (copy-on-truncate).
+        if (flags_raw & libc::O_TRUNC) != 0 {
+            crate::quota::freed();
+        }
         if (flags_raw & libc::O_TRUNC) != 0 && self.config.trash.is_some() {
             let inner = self.inner.read();
             if let Some(nid) = inner.lookup_node_id(ino) {
@@ -3240,7 +3310,16 @@ impl Filesystem for OverlayFs {
                     None
                 };
 
-                match crate::sys::io::pwrite(raw_fd, data, offset as i64) {
+                let res = match metered(raw_fd, offset, data.len() as u64, || {
+                    crate::sys::io::pwrite(raw_fd, data, offset as i64)
+                }) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        reply.error(Errno::from_i32(e));
+                        return;
+                    }
+                };
+                match res {
                     Err(e) => reply.error(Errno::from_i32(e.0)),
                     Ok(n) => {
                         if let Some(mode) = restore_mode {
@@ -3328,6 +3407,14 @@ impl Filesystem for OverlayFs {
         _position: u32,
         reply: ReplyEmpty,
     ) {
+        // max_upper_bytes (quota.rs): the inode/xattr this adds, reserved first.
+        let _held = match crate::quota::hold(name.len() as u64 + value.len() as u64) {
+            Ok(h) => h,
+            Err(e) => {
+                reply.error(Errno::from_i32(e));
+                return;
+            }
+        };
         if self.protected_inode(u64::from(ino)) {
             reply.error(Errno::EPERM);
             return;
@@ -3493,6 +3580,7 @@ impl Filesystem for OverlayFs {
     }
 
     fn removexattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        crate::quota::freed();
         if self.protected_inode(u64::from(ino)) {
             reply.error(Errno::EPERM);
             return;
@@ -3560,6 +3648,14 @@ impl Filesystem for OverlayFs {
         flags: i32,
         reply: ReplyCreate,
     ) {
+        // max_upper_bytes (quota.rs): the inode/xattr this adds, reserved first.
+        let _held = match crate::quota::hold(crate::quota::INODE_COST + name.len() as u64) {
+            Ok(h) => h,
+            Err(e) => {
+                reply.error(Errno::from_i32(e));
+                return;
+            }
+        };
         if self.whiteout_name(name.as_bytes()) {
             reply.error(Errno::EPERM);
             return;
@@ -4045,7 +4141,18 @@ impl Filesystem for OverlayFs {
         match self.get_file(fh) {
             None => reply.error(Errno::EBADF),
             Some(fd) => {
-                match crate::sys::fs::fallocate(fd.as_raw_fd(), mode, offset as i64, length as i64)
+                // A hole punch allocates nothing (metered() sees the release).
+                let growth_len = if mode & libc::FALLOC_FL_PUNCH_HOLE != 0 { 0 } else { length };
+                let res = match metered(fd.as_raw_fd(), offset, growth_len, || {
+                    crate::sys::fs::fallocate(fd.as_raw_fd(), mode, offset as i64, length as i64)
+                }) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        reply.error(Errno::from_i32(e));
+                        return;
+                    }
+                };
+                match res
                 {
                     Err(e) => reply.error(Errno::from_i32(e.0)),
                     Ok(()) => {
@@ -4113,13 +4220,16 @@ impl Filesystem for OverlayFs {
         let mut off_in = offset_in as i64;
         let mut off_out = offset_out as i64;
         let capped_len = std::cmp::min(len, u32::MAX as u64) as usize;
-        match crate::sys::io::copy_file_range(
-            fd_in.as_raw_fd(),
-            &mut off_in,
-            fd_out.as_raw_fd(),
-            &mut off_out,
-            capped_len,
-        ) {
+        let res = match metered(fd_out.as_raw_fd(), offset_out, capped_len as u64, || {
+            crate::sys::io::copy_file_range(fd_in.as_raw_fd(), &mut off_in, fd_out.as_raw_fd(), &mut off_out, capped_len)
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                reply.error(Errno::from_i32(e));
+                return;
+            }
+        };
+        match res {
             Err(e) => reply.error(Errno::from_i32(e.0)),
             Ok(n) => {
                 let _ = clear_suid_sgid(fd_out.as_raw_fd());
@@ -4500,6 +4610,21 @@ mod private_ino_tests {
 }
 
 /// Record an eviction (an entry removed, or a new one not kept) in <trash>.log.
+/// Evict the largest entry of the trash at TRASH (ties: the oldest), logging
+/// the eviction to <trash>.log.
+fn trash_evict_one(trash: &str, entries: &mut std::collections::BTreeMap<String, u64>) {
+    let Some(stamp) = entries
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(k, _)| k.clone())
+    else {
+        return;
+    };
+    let bytes = entries.remove(&stamp).unwrap_or(0);
+    let _ = std::fs::remove_dir_all(std::path::Path::new(trash).join(&stamp));
+    trash_log_eviction(trash, &stamp, bytes);
+}
+
 fn trash_log_eviction(trash: &str, stamp: &str, bytes: u64) {
     use std::io::Write;
     if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{}.log", trash)) {

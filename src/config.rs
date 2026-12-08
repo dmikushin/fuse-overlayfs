@@ -52,6 +52,9 @@ pub struct OverlayConfig {
     /// Bytes the trash may hold (0: unbounded): the oldest entries are
     /// evicted first, each eviction a JSON line in <trash>.log.
     pub trash_max: u64,
+    /// Bytes the upper layer may allocate (0: unbounded); growth beyond it
+    /// fails with ENOSPC, see quota.rs.
+    pub max_upper_bytes: u64,
 
     // Boolean flags
     pub debug: bool,
@@ -101,6 +104,7 @@ impl Default for OverlayConfig {
             protect: Vec::new(),
             trash: None,
             trash_max: 0,
+            max_upper_bytes: 0,
             debug: false,
             foreground: false,
             squash_to_root: false,
@@ -359,6 +363,9 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
             "trash_max" => {
                 config.trash_max = value.parse::<u64>().map_err(|_| format!("invalid trash_max value: {} (bytes)", value))?;
             }
+            "max_upper_bytes" => {
+                config.max_upper_bytes = value.parse::<u64>().map_err(|_| format!("invalid max_upper_bytes value: {} (bytes)", value))?;
+            }
             "protect" => {
                 config.protect = value
                     .split(':')
@@ -494,6 +501,7 @@ fn print_help(program: &str) {
     println!("Options:");
     println!("    -o lowerdir=DIR[:DIR...]   lower directories (required)");
     println!("    -o upperdir=DIR            upper directory");
+    println!("    -o max_upper_bytes=N       bytes the upper may allocate; growth beyond fails with ENOSPC (0: no limit)");
     println!("    -o workdir=DIR             work directory");
     println!("    -o uidmapping=A:B:C[:...]  UID mapping");
     println!("    -o gidmapping=A:B:C[:...]  GID mapping");

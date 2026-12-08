@@ -1,0 +1,188 @@
+#!/bin/bash
+# -o max_upper_bytes=N: growth of the upper beyond N fails with ENOSPC; the
+# mount stays usable (deleting files makes writes work again); copy-up,
+# sparse files, hard links, rename, truncate, trash= and protect= keep
+# working; an upper already above N is mounted and left intact; no option
+# means no limit.  Runs unprivileged (fusermount3).
+
+set -euo pipefail
+
+BIN=${FUSE_OVERLAYFS:-fuse-overlayfs}
+TESTDIR=$(mktemp -d "${TMPDIR:-/tmp}/test-max-upper.XXXXXX")
+cleanup() {
+    cd /
+    fusermount3 -u "$TESTDIR/merged" 2>/dev/null || true
+    rm -rf "$TESTDIR"
+}
+trap cleanup EXIT
+cd "$TESTDIR"
+
+MiB=$((1024 * 1024))
+fresh() {
+    rm -rf lower upper workdir merged trash
+    mkdir -p lower upper workdir merged trash
+}
+# Foreground daemon, waited for at unmount: a remount right after a
+# daemonized mount's fusermount3 -u was observed to vanish (the old daemon
+# still exiting), so each mount's own process is reaped before the next one.
+DPID=
+mnt() {
+    "$BIN" -f -o "lowerdir=lower,upperdir=upper,workdir=workdir${1:+,$1}" merged & DPID=$!
+    for _ in $(seq 100); do
+        grep -q " $TESTDIR/merged " /proc/mounts && return 0
+        kill -0 "$DPID" 2>/dev/null || { wait "$DPID"; return 1; }
+        sleep 0.05
+    done
+    echo "FAIL mount did not appear"; exit 1
+}
+umnt() { fusermount3 -u merged; wait "$DPID"; }
+# write N MiB to merged/$1; prints ok or the error
+wr() { if dd if=/dev/zero of="merged/$1" bs=1M count="$2" conv=fsync status=none 2>err; then echo ok; else cat err; fi; }
+expect_enospc() { case "$1" in *"No space left"*) ;; *) echo "FAIL $2: expected ENOSPC, got: $1"; exit 1;; esac; }
+expect_ok() { [ "$1" = ok ] || { echo "FAIL $2: $1"; exit 1; }; }
+pass=0
+ok() { echo "PASS $1"; pass=$((pass + 1)); }
+
+# 1. cap reached -> ENOSPC; delete -> writes work again
+fresh; mnt "max_upper_bytes=$((4 * MiB))"
+expect_ok "$(wr a 3)" "write below cap"
+expect_enospc "$(wr b 2)" "write beyond cap"
+rm merged/a
+expect_ok "$(wr c 3)" "write after delete"
+ok cap_enospc_then_usable
+umnt
+
+# 1b. reopening an upper file: its writes are metered too (a FUSE passthrough
+# fd would write the upper without reaching the daemon)
+fresh; mnt "max_upper_bytes=$((4 * MiB))"
+echo x > merged/p
+r=$( (dd if=/dev/zero of=merged/p bs=1M count=6 oflag=append conv=notrunc,fsync status=none) 2>&1 || true); expect_enospc "$r" "append to reopened upper file"
+ok reopened_upper_file_metered
+umnt
+
+# 2. no option (and =0) -> no limit
+for opt in "" "max_upper_bytes=0"; do
+    fresh; mnt "$opt"
+    expect_ok "$(wr big 16)" "unbounded '$opt'"
+    umnt
+done
+ok no_option_unbounded
+
+# 3. copy-up of a lower file is charged; refused copy-up leaves lower intact
+fresh; dd if=/dev/urandom of=lower/l bs=1M count=3 status=none
+sum=$(md5sum < lower/l)
+mnt "max_upper_bytes=$((2 * MiB))"
+r=$( (echo x >> merged/l) 2>&1 || true); expect_enospc "$r" "copy-up beyond cap"
+[ "$(md5sum < merged/l)" = "$sum" ] || { echo "FAIL copy-up changed content"; exit 1; }
+[ ! -e upper/l ] || { echo "FAIL refused copy-up left upper/l"; exit 1; }
+ls workdir/work 2>/dev/null | grep -q . && { echo "FAIL refused copy-up left workdir file"; exit 1; }
+umnt
+mnt "max_upper_bytes=$((8 * MiB))"
+echo x >> merged/l
+[ "$(stat -c %s merged/l)" = $((3 * MiB + 2)) ]
+ok copyup_charged
+umnt
+
+# 4. sparse file: size beyond cap without allocation is fine; filling it is not
+fresh; mnt "max_upper_bytes=$((2 * MiB))"
+truncate -s $((100 * MiB)) merged/sparse
+r=$(dd if=/dev/zero of=merged/sparse bs=1M count=1 seek=50 conv=notrunc status=none 2>&1 && echo ok); expect_ok "$r" "write 1 MiB in hole"
+r=$( (dd if=/dev/zero of=merged/sparse bs=1M count=2 seek=10 conv=notrunc,fsync status=none) 2>&1 || true); expect_enospc "$r" "fill hole beyond cap"
+truncate -s 0 merged/sparse
+expect_ok "$(wr after 1)" "write after truncate"
+ok sparse_and_truncate
+umnt
+
+# 5. hard links, rename, in-place overwrite at the cap
+fresh; mnt "max_upper_bytes=$((2 * MiB + 64 * 1024))"
+expect_ok "$(wr f 2)" "fill"
+expect_enospc "$(wr g 1)" "full"
+ln merged/f merged/f2; mv merged/f2 merged/f3; mv merged/f3 merged/f4
+r=$(dd if=/dev/urandom of=merged/f bs=4k count=1 conv=notrunc,fsync status=none 2>&1 && echo ok); expect_ok "$r" "overwrite in place at cap"
+cmp merged/f merged/f4
+rm merged/f; expect_enospc "$(wr g 1)" "hard link keeps space"
+rm merged/f4; expect_ok "$(wr g 1)" "last link freed"
+ok links_rename_overwrite
+umnt
+
+# 6. trash= and protect= with the cap
+fresh; mkdir lower/.git; echo ref > lower/.git/HEAD
+mnt "max_upper_bytes=$((2 * MiB)),trash=$TESTDIR/trash,protect=.git"
+expect_ok "$(wr t 1)" "write"
+rm merged/t
+ls -R trash | grep -q '^t$' || { echo "FAIL trash entry missing"; ls -R trash; exit 1; }
+r=$( (rm -rf merged/.git) 2>&1 || true); case "$r" in *"not permitted"*) ;; *) echo "FAIL protect: $r"; exit 1;; esac
+ok trash_and_protect
+umnt
+
+# 7. an upper already above the cap is mounted and left intact
+fresh; dd if=/dev/zero of=upper/old bs=1M count=3 status=none
+mnt "max_upper_bytes=$((1 * MiB + 64 * 1024))"
+[ "$(stat -c %s merged/old)" = $((3 * MiB)) ]
+expect_enospc "$(wr new 1)" "oversize upper"
+[ -f upper/old ]
+rm merged/old
+expect_ok "$(wr new 1)" "write after shrink"
+ok oversize_upper_kept
+umnt
+
+# 8. option parsing: invalid value and unknown option fail the mount
+fresh
+if mnt "max_upper_bytes=abc" 2>/dev/null; then echo "FAIL invalid value accepted"; exit 1; fi
+if mnt "max_upper_byte=5" 2>/dev/null; then echo "FAIL unknown option accepted"; exit 1; fi
+ok option_parsing
+
+alloc() { du -s --block-size=1 "$@" 2>/dev/null | awk '{s+=$1} END{print s+0}'; }
+
+# 9. parallel fallocate: each call reserves before it runs, so concurrent
+# calls cannot all pass the same check (review U-1: 16 x 200 MiB at a 256 MiB
+# cap left 800 MiB)
+fresh; mnt "max_upper_bytes=$((64 * MiB))"
+pids=; for i in $(seq 16); do fallocate -l $((16 * MiB)) merged/c$i 2>/dev/null & pids+=" $!"; done
+for p in $pids; do wait $p || true; done
+a=$(alloc upper); [ "$a" -le $((64 * MiB)) ] || { echo "FAIL parallel fallocate: upper $a > cap"; exit 1; }
+ok parallel_fallocate_bounded
+umnt
+
+# 10. the trash counts against the cap and is evicted at it: write+rm cycles
+# keep working, upper+trash stay within the cap, evictions are logged
+fresh; mnt "max_upper_bytes=$((8 * MiB)),trash=$TESTDIR/trash,trash_max=$((1024 * MiB))"
+for i in $(seq 20); do expect_ok "$(wr f$i 6)" "write+rm cycle $i"; rm merged/f$i; done
+for i in $(seq 20); do expect_ok "$(wr g 6)" "O_TRUNC rewrite $i"; done
+a=$(alloc upper trash); [ "$a" -le $((8 * MiB)) ] || { echo "FAIL trash not counted: upper+trash $a > cap"; exit 1; }
+grep -q . trash.log || { echo "FAIL no eviction logged"; exit 1; }
+ok trash_counted_and_evicted
+umnt
+
+# 11. metadata: inodes (a fixed cost each), symlink targets and xattr bytes
+# are reserved before they are made (review U-1: 20000 symlinks + 20000 dirs
+# took 78 MiB, 2000 x 60 KB xattrs were accepted under a 1 MiB cap). Each kind
+# on a fresh mount: deleting leaves whiteouts, which cost an inode each.
+until_full() {
+    python3 - "$TESTDIR/merged" "$1" <<'PY'
+import os, sys, errno
+m, kind = sys.argv[1:]
+make = {'symlink': lambda i: os.symlink('x' * 4000, f'{m}/s{i}'),
+        'mkdir': lambda i: os.mkdir(f'{m}/d{i}'),
+        'xattr': lambda i: os.setxattr(f'{m}/x', f'user.v{i}', b'y' * 60000)}[kind]
+if kind == 'xattr':
+    open(f'{m}/x', 'w').close()
+for i in range(100000):
+    try:
+        make(i)
+    except OSError as e:
+        assert e.errno == errno.ENOSPC, e
+        print(i)
+        break
+PY
+}
+for kind in symlink:300 mkdir:1100 xattr:18; do
+    fresh; mnt "max_upper_bytes=$((1 * MiB))"
+    n=$(until_full "${kind%%:*}")
+    echo "${kind%%:*} made=$n (limit ${kind#*:})"
+    [ -n "$n" ] && [ "$n" -gt 0 ] && [ "$n" -lt "${kind#*:}" ] || { echo "FAIL ${kind%%:*} not metered: made=$n"; exit 1; }
+    umnt
+done
+ok metadata_metered
+
+echo "ALL $pass PASSED"
