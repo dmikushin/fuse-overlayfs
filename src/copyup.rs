@@ -401,6 +401,10 @@ pub fn copyup(
         .ds
         .openat(&path, libc::O_RDONLY | libc::O_NOFOLLOW, 0)?;
 
+    // The copy is upper data: refuse it before anything is created when it
+    // would exceed max_upper_bytes (see quota.rs).
+    crate::quota::reserve(crate::quota::allocated(&st)).map_err(FsError)?;
+
     // Create temp file in workdir
     let dfd = openat2::safe_openat(
         workdir_fd,
@@ -416,6 +420,9 @@ pub fn copyup(
     #[allow(clippy::unnecessary_cast)]
     let size = st.st_size as i64;
     copy_data(sfd.as_raw_fd(), dfd.as_raw_fd(), size)?;
+    if let Ok(dst) = crate::sys::fs::fstat(dfd.as_raw_fd()) {
+        crate::quota::account(0, crate::quota::allocated(&dst));
+    }
 
     // Set timestamps
     let _ = crate::sys::fs::futimens(dfd.as_raw_fd(), &stat_times(&st));

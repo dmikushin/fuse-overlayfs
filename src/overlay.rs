@@ -79,6 +79,27 @@ fn empty_upper_dir(upper: &OvlLayer, path: &[u8]) -> FsResult<()> {
 }
 
 /// Clear SUID/SGID bits on a file descriptor after a content-modifying operation.
+/// max_upper_bytes (quota.rs): the allocation of FD now, and the growth a
+/// data write of LEN bytes at OFFSET may cause.  A write inside the size of a
+/// file without holes allocates nothing; anything else is charged in full.
+fn write_growth(fd: RawFd, offset: u64, len: u64) -> (u64, u64) {
+    match crate::sys::fs::fstat(fd) {
+        Ok(st) => {
+            let before = crate::quota::allocated(&st);
+            let inside = offset.saturating_add(len) <= st.st_size as u64 && before >= st.st_size as u64;
+            (before, if inside { 0 } else { len })
+        }
+        Err(_) => (0, len),
+    }
+}
+
+/// Charge the measured allocation change of FD since BEFORE.
+fn charge_growth(fd: RawFd, before: u64) {
+    if let Ok(st) = crate::sys::fs::fstat(fd) {
+        crate::quota::account(before, crate::quota::allocated(&st));
+    }
+}
+
 fn clear_suid_sgid(fd: RawFd) -> FsResult<()> {
     let st = crate::sys::fs::fstat(fd)?;
     if st.st_mode & (libc::S_ISUID | libc::S_ISGID) != 0 {
@@ -223,7 +244,9 @@ impl OverlayFs {
             fuse_flags |= FopenFlags::FOPEN_KEEP_CACHE;
         }
 
-        if may_passthrough && self.passthrough_enabled.load(Ordering::Relaxed) {
+        // With max_upper_bytes every data write must reach write() to be
+        // metered; a passthrough fd would write the upper behind its back.
+        if may_passthrough && !crate::quota::active() && self.passthrough_enabled.load(Ordering::Relaxed) {
             // Check if we already have a BackingId for this inode (concurrent open).
             // Use a single write lock to avoid TOCTOU race with concurrent release().
             {
@@ -452,6 +475,7 @@ impl OverlayFs {
     }
 
     fn do_rm(&self, parent: u64, name: &[u8], is_dir: bool, reply: ReplyEmpty) {
+        crate::quota::freed();
         let mut inner = self.inner.write();
 
         let node_id = match inner.do_lookup_file(parent, Some(name), &self.config) {
@@ -2237,6 +2261,7 @@ impl Filesystem for OverlayFs {
         }
 
         if let Some(new_size) = size {
+            crate::quota::freed();
             let result = if fd >= 0 {
                 crate::sys::io::ftruncate(fd, new_size as i64)
             } else {
@@ -2638,6 +2663,7 @@ impl Filesystem for OverlayFs {
         flags: fuser::RenameFlags,
         reply: ReplyEmpty,
     ) {
+        crate::quota::freed();
         if self.whiteout_name(newname.as_bytes()) {
             reply.error(Errno::EPERM);
             return;
@@ -3052,6 +3078,9 @@ impl Filesystem for OverlayFs {
         debug!("open(ino={}, flags={:#x})", ino, flags_raw);
         // A truncating open of the caller's own (upper-only) file keeps its
         // old content in the trash first (copy-on-truncate).
+        if (flags_raw & libc::O_TRUNC) != 0 {
+            crate::quota::freed();
+        }
         if (flags_raw & libc::O_TRUNC) != 0 && self.config.trash.is_some() {
             let inner = self.inner.read();
             if let Some(nid) = inner.lookup_node_id(ino) {
@@ -3240,7 +3269,21 @@ impl Filesystem for OverlayFs {
                     None
                 };
 
-                match crate::sys::io::pwrite(raw_fd, data, offset as i64) {
+                let metered = crate::quota::active();
+                let mut before = 0;
+                if metered {
+                    let (b, growth) = write_growth(raw_fd, offset, data.len() as u64);
+                    if let Err(e) = crate::quota::reserve(growth) {
+                        reply.error(Errno::from_i32(e));
+                        return;
+                    }
+                    before = b;
+                }
+                let res = crate::sys::io::pwrite(raw_fd, data, offset as i64);
+                if metered {
+                    charge_growth(raw_fd, before);
+                }
+                match res {
                     Err(e) => reply.error(Errno::from_i32(e.0)),
                     Ok(n) => {
                         if let Some(mode) = restore_mode {
@@ -4045,7 +4088,25 @@ impl Filesystem for OverlayFs {
         match self.get_file(fh) {
             None => reply.error(Errno::EBADF),
             Some(fd) => {
-                match crate::sys::fs::fallocate(fd.as_raw_fd(), mode, offset as i64, length as i64)
+                let metered = crate::quota::active();
+                let mut before = 0;
+                if metered {
+                    if mode & libc::FALLOC_FL_PUNCH_HOLE != 0 {
+                        crate::quota::freed();
+                    } else {
+                        let (b, growth) = write_growth(fd.as_raw_fd(), offset, length);
+                        if let Err(e) = crate::quota::reserve(growth) {
+                            reply.error(Errno::from_i32(e));
+                            return;
+                        }
+                        before = b;
+                    }
+                }
+                let res = crate::sys::fs::fallocate(fd.as_raw_fd(), mode, offset as i64, length as i64);
+                if metered {
+                    charge_growth(fd.as_raw_fd(), before);
+                }
+                match res
                 {
                     Err(e) => reply.error(Errno::from_i32(e.0)),
                     Ok(()) => {
@@ -4113,13 +4174,27 @@ impl Filesystem for OverlayFs {
         let mut off_in = offset_in as i64;
         let mut off_out = offset_out as i64;
         let capped_len = std::cmp::min(len, u32::MAX as u64) as usize;
-        match crate::sys::io::copy_file_range(
+        let metered = crate::quota::active();
+        let mut before = 0;
+        if metered {
+            let (b, growth) = write_growth(fd_out.as_raw_fd(), offset_out, capped_len as u64);
+            if let Err(e) = crate::quota::reserve(growth) {
+                reply.error(Errno::from_i32(e));
+                return;
+            }
+            before = b;
+        }
+        let res = crate::sys::io::copy_file_range(
             fd_in.as_raw_fd(),
             &mut off_in,
             fd_out.as_raw_fd(),
             &mut off_out,
             capped_len,
-        ) {
+        );
+        if metered {
+            charge_growth(fd_out.as_raw_fd(), before);
+        }
+        match res {
             Err(e) => reply.error(Errno::from_i32(e.0)),
             Ok(n) => {
                 let _ = clear_suid_sgid(fd_out.as_raw_fd());
