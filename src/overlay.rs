@@ -169,6 +169,13 @@ pub struct OverlayFs {
     /// Bytes per entry (<ns>-<seq> directory) of the trash, oldest first;
     /// read from the trash directory at the first use.
     trash_shared: Arc<TrashShared>,
+    /// The classifying thread is started at the first wake, inside a request:
+    /// a thread started in `new` runs before the daemonizing fork, which
+    /// copies only the forking thread -- a lock it held at that instant stays
+    /// held forever in the daemon, and the next removal into the trash hangs
+    /// (rm -rf through a daemonized mount, measured 2026-12-08 13:58; the
+    /// foreground daemon did not hang).
+    classifier_started: std::sync::Once,
     /// lockfile=PATH: PATH.busy, held LOCK_EX while any file or directory
     /// handle is open (see [`BusyLock`]).
     busy: BusyLock,
@@ -273,6 +280,26 @@ struct DirEntry {
 }
 
 impl OverlayFs {
+    /// Wake the trash classifier (see [`TrashShared::notify`]), starting its
+    /// thread at the first wake (see `classifier_started`).
+    fn trash_wake(&self, recheck: bool) {
+        if self.config.trash.is_some() && self.config.trash_max > 0 {
+            self.classifier_started.call_once(|| {
+                let shared = Arc::clone(&self.trash_shared);
+                if let Err(e) = std::thread::Builder::new()
+                    .name("trash-classify".into())
+                    .spawn(move || trash_classifier(shared))
+                {
+                    error!(
+                        "trash: starting the classifying thread failed ({}); entries stay precious (never evicted)",
+                        e
+                    );
+                }
+            });
+        }
+        self.trash_shared.notify(recheck);
+    }
+
     pub fn new(
         config: OverlayConfig,
         layers: Vec<OvlLayer>,
@@ -295,20 +322,6 @@ impl OverlayFs {
             config.mountpoint.clone(),
             config.git_refs.clone(),
         ));
-        // Trash classification (in git or precious) runs on its own thread,
-        // never inside a request: it only orders eviction under trash_max.
-        if config.trash.is_some() && config.trash_max > 0 {
-            let shared = Arc::clone(&trash_shared);
-            if let Err(e) = std::thread::Builder::new()
-                .name("trash-classify".into())
-                .spawn(move || trash_classifier(shared))
-            {
-                error!(
-                    "trash: starting the classifying thread failed ({}); entries stay precious (never evicted)",
-                    e
-                );
-            }
-        }
 
         OverlayFs {
             config,
@@ -330,6 +343,7 @@ impl OverlayFs {
             next_dh: AtomicU64::new(1),
             inode_backings: RwLock::new(FxHashMap::default()),
             trash_shared,
+            classifier_started: std::sync::Once::new(),
             fh_to_ino: RwLock::new(FxHashMap::default()),
             passthrough_enabled: AtomicBool::new(false),
             notifier,
@@ -586,7 +600,7 @@ impl OverlayFs {
                     drop(guard);
                     let mut rounds = self.trash_shared.rounds.lock();
                     let seen = *rounds;
-                    self.trash_shared.notify(false);
+                    self.trash_wake(false);
                     while *rounds == seen && std::time::Instant::now() < deadline {
                         self.trash_shared
                             .round_done
@@ -616,7 +630,7 @@ impl OverlayFs {
                     trash_log_refused(trash, &plan.rel, plan.size, max, &kept);
                     drop(guard);
                     // Content may have been committed since: check again.
-                    self.trash_shared.notify(true);
+                    self.trash_wake(true);
                     return Err(libc::ENOSPC);
                 }
                 trash_make_room(trash, entries, plan.size, max);
@@ -655,7 +669,7 @@ impl OverlayFs {
         match made {
             Ok(()) => {
                 // Classified in the background (removal and truncation alike).
-                self.trash_shared.notify(false);
+                self.trash_wake(false);
                 Ok(Staged {
                     plan,
                     stamp: Some(stamp),
@@ -925,7 +939,7 @@ impl OverlayFs {
         {
             let _ = notifier.inval_inode(INodeNo(fuse_ino), 0, 0);
         }
-        self.trash_shared.notify(false);
+        self.trash_wake(false);
     }
 
     /// do_rm under the write lock. None: the file changed since PRE was
@@ -3537,7 +3551,7 @@ impl Filesystem for OverlayFs {
             crate::quota::release(release);
         }
         reply.ok();
-        self.trash_shared.notify(false);
+        self.trash_wake(false);
     }
 
     fn link(
