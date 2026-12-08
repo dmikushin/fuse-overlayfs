@@ -21,6 +21,30 @@ mod xattr;
 use log::{debug, error, info, warn};
 use std::os::fd::{AsRawFd, OwnedFd};
 
+/// Open (create 0644) PATH and take flock(LOCK_EX|LOCK_NB) on it.
+fn take_mount_lock(path: &str) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("open: {}", e))?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            "held by another process (a daemon still serves this mount)".to_string()
+        } else {
+            format!("flock: {}", e)
+        });
+    }
+    Ok(f)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let config = match config::parse_args(&args) {
@@ -161,6 +185,18 @@ fn main() {
     }
 
     fuse_config.clone_fd = true;
+
+    // lockfile: held from before the mount until this process exits; the
+    // descriptor is inherited by the daemonized child and never closed.
+    if let Some(path) = config.lockfile.clone() {
+        match take_mount_lock(&path) {
+            Ok(fd) => std::mem::forget(fd),
+            Err(e) => {
+                error!("lockfile {}: {}; not mounting {}", path, e, mountpoint);
+                std::process::exit(1);
+            }
+        }
+    }
 
     let notifier_lock = std::sync::Arc::new(std::sync::OnceLock::new());
     let fs = overlay::OverlayFs::new(config, layers, workdir_raw_fd, notifier_lock.clone());

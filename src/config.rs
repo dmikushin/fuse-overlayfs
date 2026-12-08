@@ -52,6 +52,12 @@ pub struct OverlayConfig {
     /// Bytes the trash may hold (0: unbounded): the oldest entries are
     /// evicted first, each eviction a JSON line in <trash>.log.
     pub trash_max: u64,
+    /// A file the daemon holds flock(LOCK_EX) on from before the mount until
+    /// it exits (the kernel drops it when the process dies, a crash too): a
+    /// non-blocking flock(LOCK_SH) on it tells, across uids and mount
+    /// namespaces, whether a daemon still serves this mount. Taken already:
+    /// the mount fails.
+    pub lockfile: Option<String>,
 
     // Boolean flags
     pub debug: bool,
@@ -101,6 +107,7 @@ impl Default for OverlayConfig {
             protect: Vec::new(),
             trash: None,
             trash_max: 0,
+            lockfile: None,
             debug: false,
             foreground: false,
             squash_to_root: false,
@@ -355,6 +362,12 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
                     return Err(format!("invalid trash value: {} (an absolute directory)", value));
                 }
                 config.trash = Some(value.to_string());
+            }
+            "lockfile" => {
+                if !value.starts_with('/') {
+                    return Err(format!("invalid lockfile value: {} (an absolute path)", value));
+                }
+                config.lockfile = Some(value.to_string());
             }
             "trash_max" => {
                 config.trash_max = value.parse::<u64>().map_err(|_| format!("invalid trash_max value: {} (bytes)", value))?;
