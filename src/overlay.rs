@@ -624,7 +624,13 @@ impl OverlayFs {
                 let fits =
                     |k: &TrashHolding| k.fixed_bytes() + plan.size <= max || k.fixed_count() == 0;
                 let entries = guard.get_or_insert_with(|| trash_load(trash));
-                if !fits(&kept) {
+                // Evict only when the new entry then fits: evicting for a
+                // removal that is refused anyway would lose recoverable
+                // deleted files for nothing (evict-on-fit).
+                if !fits(&kept)
+                    && !(trash_fits_after_eviction(entries, plan.size, max)
+                        && kept.in_git.0 > 0)
+                {
                     let pending = if kept.unclassified.0 > 0 && kept.precious.1 + plan.size <= max {
                         format!(
                             "; {} trash entries pending classification after waiting up to {} s (classify_wait); retry",
@@ -736,7 +742,17 @@ impl OverlayFs {
             {
                 let mut guard = self.trash_shared.entries.lock();
                 let entries = guard.get_or_insert_with(|| trash_load(trash));
-                trash_make_room(trash, entries, size, max);
+                // Evict-on-fit here too: the wait loop only ever evicts when
+                // the waiting removal then fits, so a removal that ends up
+                // refused leaves every trash entry intact.
+                let k0 = TrashHolding::of(entries);
+                let fits0 = k0.fixed_bytes() + size <= max || k0.fixed_count() == 0;
+                if !fits0
+                    && k0.in_git.0 > 0
+                    && trash_fits_after_eviction(entries, size, max)
+                {
+                    trash_make_room(trash, entries, size, max);
+                }
                 let k = TrashHolding::of(entries);
                 let fits = k.fixed_bytes() + size <= max || k.fixed_count() == 0;
                 if fits || k.unclassified.0 == 0 || k.precious.1 + size > max {
@@ -5720,8 +5736,29 @@ struct TrashEntry {
     class: Option<TrashClass>,
 }
 
+/// Whether NEED more bytes fit in MAX once every evictable (in-git) entry is
+/// gone, i.e. whether evicting could ever make room for them. Precious and
+/// unclassified entries are never evicted, so they count as fixed. The
+/// oversize exception (one entry larger than MAX kept into an otherwise empty
+/// trash) is the caller's: it holds only when nothing else would remain.
+fn trash_fits_after_eviction(entries: &TrashEntries, need: u64, max: u64) -> bool {
+    let fixed: u64 = entries
+        .values()
+        .filter(|e| e.class != Some(TrashClass::InGit))
+        .map(|e| e.bytes)
+        .sum();
+    let fixed_count = entries
+        .values()
+        .filter(|e| e.class != Some(TrashClass::InGit))
+        .count() as u64;
+    fixed + need <= max || fixed_count == 0
+}
+
 /// Evict in-git entries, oldest first, until NEED more bytes fit in MAX or
-/// none is left. Precious and unclassified entries are never evicted.
+/// none is left. Precious and unclassified entries are never evicted. Callers
+/// must have checked trash_fits_after_eviction first: evicting when the
+/// removal is going to be refused anyway would lose recoverable deleted files
+/// for nothing.
 fn trash_make_room(trash: &str, entries: &mut TrashEntries, need: u64, max: u64) {
     while trash_bytes(entries) + need > max {
         let Some(stamp) = entries
@@ -6481,6 +6518,55 @@ mod review_tests {
         let h = TrashHolding::of(&e);
         assert_eq!((h.fixed_count(), h.fixed_bytes(), h.in_git.0), (2, 200, 0));
         assert_eq!(h.short_by(150, 300), 50);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Evict-on-fit: whether a new entry fits once every in-git entry is
+    /// evicted decides if eviction may happen at all; precious and
+    /// unclassified entries are fixed, and the oversize exception (an entry
+    /// larger than max kept into an otherwise empty trash) holds only when
+    /// nothing else would remain.
+    #[test]
+    fn fits_after_eviction_counts_only_fixed_entries() {
+        let mut e = TrashEntries::new();
+        e.insert("00000000000000000001-1".into(), entry(100, Some(TrashClass::Precious)));
+        e.insert("00000000000000000002-2".into(), entry(100, None));
+        e.insert("00000000000000000003-3".into(), entry(50, Some(TrashClass::InGit)));
+        e.insert("00000000000000000004-4".into(), entry(80, Some(TrashClass::InGit)));
+        // 200 fixed (precious + unclassified); 130 in-git evictable.
+        // 200 + 200 <= 400: fits after evicting both in-git entries.
+        assert!(trash_fits_after_eviction(&e, 200, 400));
+        // 200 + 201 > 400: does not fit even with the trash emptied of
+        // everything evictable.
+        assert!(!trash_fits_after_eviction(&e, 201, 400));
+        // The oversize exception: nothing fixed remains.
+        let mut empty = TrashEntries::new();
+        empty.insert("00000000000000000005-5".into(), entry(50, Some(TrashClass::InGit)));
+        assert!(trash_fits_after_eviction(&empty, 10_000, 400));
+        // But not beside a fixed entry.
+        empty.insert("00000000000000000006-6".into(), entry(1, Some(TrashClass::Precious)));
+        assert!(!trash_fits_after_eviction(&empty, 10_000, 400));
+    }
+
+    /// Evict-on-fit: trash_make_room evicts the in-git entries oldest first
+    /// (sequence, then name) and stops as soon as the need fits, leaving the
+    /// newer in-git entries and every precious/unclassified one.
+    #[test]
+    fn make_room_stops_once_the_need_fits() {
+        let d = scratch("room2");
+        let t = d.to_str().unwrap();
+        let mut e = TrashEntries::new();
+        e.insert("00000000000000000001-1".into(), entry(100, Some(TrashClass::InGit)));
+        e.insert("00000000000000000002-2".into(), entry(100, Some(TrashClass::InGit)));
+        e.insert("00000000000000000003-3".into(), entry(100, Some(TrashClass::InGit)));
+        e.insert("00000000000000000004-4".into(), entry(100, Some(TrashClass::Precious)));
+        // 400 held, max 450: 100 more needs one eviction (the oldest), the
+        // two newer in-git entries and the precious one stay.
+        trash_make_room(t, &mut e, 100, 450);
+        assert!(!e.contains_key("00000000000000000001-1"));
+        assert!(e.contains_key("00000000000000000002-2"));
+        assert!(e.contains_key("00000000000000000003-3"));
+        assert!(e.contains_key("00000000000000000004-4"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
