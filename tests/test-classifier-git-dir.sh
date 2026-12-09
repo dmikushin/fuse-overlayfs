@@ -16,6 +16,7 @@ evil() { # $1: directory; a repository whose config runs a command on a lazy fet
     git -C "$1" config remote.origin.promisor true
     git -C "$1" config protocol.ext.allow always
     echo 1111111111111111111111111111111111111111 > "$1/HEAD"
+    mkdir -p "$1/refs/heads"; echo 1111111111111111111111111111111111111111 > "$1/refs/heads/main"
 }
 # The service's repository: one committed file.
 S=$T/service.git; git init -q --bare "$S"
