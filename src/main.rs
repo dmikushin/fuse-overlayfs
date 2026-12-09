@@ -20,7 +20,7 @@ mod whiteout;
 mod xattr;
 
 use log::{debug, error, info, warn};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
 /// Open (create MODE) PATH and take flock(LOCK_EX|LOCK_NB) on it.
 fn take_mount_lock(path: &str, mode: u32) -> Result<std::fs::File, String> {
@@ -280,6 +280,9 @@ fn main() {
 
     // Make the notifier available to the filesystem for cache invalidation.
     let _ = notifier_lock.set(session.notifier());
+    // Our own copy of the connection's descriptor: when the session loop
+    // ends, it tells whether the kernel already ended the connection.
+    let fuse_fd = session.as_fd().try_clone_to_owned().ok();
 
     // Daemonize if not running in foreground (must happen before spawning threads)
     if !foreground {
@@ -300,10 +303,37 @@ fn main() {
         }
     };
 
-    if let Err(e) = bg.join() {
-        error!("session error: {}", e);
+    // The loop ends when the connection ends. When the kernel already ended
+    // it (the filesystem was unmounted: fusermount3 -u, umount), the mount is
+    // gone and the mountpoint may hold a NEWER mount; fuser's unmount on drop
+    // (its is_mounted takes POLLERR for "mounted") would then unmount that
+    // one by path: a mount made right after ours was unmounted vanished about
+    // 1 in 100 cycles (tests/test-unmount-race.sh). So the daemon exits
+    // without unmounting; it unmounts only a connection still alive.
+    if !wait_session(bg, fuse_fd) {
         std::process::exit(1);
     }
+}
+
+/// Wait for the session loop of BG to end; exit at once (no unmount) when
+/// the kernel already ended the connection, else return whether the loop
+/// ended cleanly, after BG's mount was dropped (unmounted).
+fn wait_session(bg: fuser::BackgroundSession, fuse_fd: Option<OwnedFd>) -> bool {
+    let guard = bg.guard;
+    let res = guard.join();
+    let gone = fuse_fd
+        .as_ref()
+        .is_some_and(|fd| sys::io::fuse_connection_gone(fd.as_raw_fd()));
+    let ok = matches!(res, Ok(Ok(())));
+    if let Ok(Err(e)) = &res {
+        error!("session error: {}", e);
+    } else if res.is_err() {
+        error!("session error: the filesystem thread panicked");
+    }
+    if gone {
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    ok
 }
 
 fn build_fuse_mount_options(options: &[String]) -> (Vec<fuser::MountOption>, fuser::SessionACL) {

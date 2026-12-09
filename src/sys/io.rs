@@ -238,3 +238,21 @@ mod tests {
         assert_eq!(&buf, data);
     }
 }
+
+/// Whether the FUSE connection behind the /dev/fuse descriptor FD has ended
+/// (the kernel reports POLLERR once the filesystem was unmounted or the
+/// connection aborted), checked without waiting.
+pub fn fuse_connection_gone(fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: 0,
+        revents: 0,
+    };
+    loop {
+        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ret < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return ret == 1 && pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0;
+    }
+}
