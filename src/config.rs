@@ -46,11 +46,23 @@ pub struct OverlayConfig {
     /// FUSE worker threads (0: the default, 8). Each worker holds a cloned
     /// /dev/fuse descriptor, so many small mounts need a small count.
     pub threads: usize,
-    /// Entries directly below the mount root that cannot be removed,
-    /// renamed, replaced, truncated, written, chmod/chown'ed or have their
-    /// xattrs changed through the mount (EPERM): `protect=.git` keeps a git
-    /// worktree's link to its repository. Names separated by ':'.
+    /// Protected paths, ':'-separated, relative to the mount root; a
+    /// component `*` matches one name, `**` one or more. A protected path
+    /// and everything below it cannot be created, removed, renamed,
+    /// replaced, truncated, written, chmod/chown'ed or have its xattrs
+    /// changed through the mount (EPERM). A path on the way to a protected
+    /// one (a directory that could hold it) cannot be a symlink, and no
+    /// directory or symlink can be renamed into such a place, so nothing
+    /// prepared elsewhere can appear under a protected name. `protect=.git`
+    /// keeps a git worktree's link to its repository; a git directory
+    /// mounted for a client protects config, commondir, hooks, alternates
+    /// and every submodule's config with `modules/**/config` and the like.
     pub protect: Vec<Vec<u8>>,
+    /// With trash_max: the git directory the classifier runs git on, a
+    /// service-owned path outside the mount. When set, the root `.git` is
+    /// never read and git never runs on anything reachable through the
+    /// mount.
+    pub git_dir: Option<std::path::PathBuf>,
     /// With trash_max: the refs whose trees decide that a trash entry's
     /// content is in git (evictable): HEAD and the refs the client declares
     /// durable, ':'-separated (a comma would end the mount option).
@@ -143,6 +155,7 @@ impl Default for OverlayConfig {
             squash_to_gid: None,
             threads: 0,
             protect: Vec::new(),
+            git_dir: None,
             git_refs: vec!["HEAD".to_string()],
             classify_wait: 10.0,
             trash: None,
@@ -482,16 +495,25 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
                     .filter(|n| !n.is_empty())
                     .map(|n| n.as_bytes().to_vec())
                     .collect();
-                if config
-                    .protect
-                    .iter()
-                    .any(|n| n.contains(&b'/') || n == b"." || n == b"..")
-                {
+                if config.protect.iter().any(|n| {
+                    n.split(|b| *b == b'/')
+                        .any(|c| c.is_empty() || c == b"." || c == b"..")
+                }) {
                     return Err(format!(
-                        "invalid protect value: {} (names below the root, ':'-separated)",
+                        "invalid protect value: {} (paths below the root, ':'-separated)",
                         value
                     ));
                 }
+            }
+            "git_dir" => {
+                let p = std::path::PathBuf::from(value);
+                if !p.is_absolute() {
+                    return Err(format!(
+                        "invalid git_dir value: {} (an absolute path)",
+                        value
+                    ));
+                }
+                config.git_dir = Some(p);
             }
             "threads" => {
                 config.threads = value
@@ -625,6 +647,12 @@ fn print_help(program: &str) {
     println!("    -o trash_exclude=P[:P...] trash: paths below these prefixes are never kept");
     println!(
         "    -o git_refs=REF[:REF...]   refs whose trees make trash content evictable (default: HEAD)"
+    );
+    println!(
+        "    -o git_dir=DIR             trash: the git directory the classifier uses (not the root .git)"
+    );
+    println!(
+        "    -o protect=P[:P...]        paths (and all below) that cannot be changed; * and ** match names"
     );
     println!(
         "    -o max_upper_bytes=N       bytes the upper may allocate; growth beyond fails with ENOSPC (0: no limit)"

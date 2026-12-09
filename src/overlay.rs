@@ -345,6 +345,7 @@ impl OverlayFs {
                 )
                 .map(std::path::PathBuf::from)
                 .collect(),
+            config.git_dir.clone(),
         ));
 
         OverlayFs {
@@ -628,8 +629,7 @@ impl OverlayFs {
                 // removal that is refused anyway would lose recoverable
                 // deleted files for nothing (evict-on-fit).
                 if !fits(&kept)
-                    && !(trash_fits_after_eviction(entries, plan.size, max)
-                        && kept.in_git.0 > 0)
+                    && !(trash_fits_after_eviction(entries, plan.size, max) && kept.in_git.0 > 0)
                 {
                     let pending = if kept.unclassified.0 > 0 && kept.precious.1 + plan.size <= max {
                         format!(
@@ -747,10 +747,7 @@ impl OverlayFs {
                 // refused leaves every trash entry intact.
                 let k0 = TrashHolding::of(entries);
                 let fits0 = k0.fixed_bytes() + size <= max || k0.fixed_count() == 0;
-                if !fits0
-                    && k0.in_git.0 > 0
-                    && trash_fits_after_eviction(entries, size, max)
-                {
+                if !fits0 && k0.in_git.0 > 0 && trash_fits_after_eviction(entries, size, max) {
                     trash_make_room(trash, entries, size, max);
                 }
                 let k = TrashHolding::of(entries);
@@ -906,9 +903,82 @@ impl OverlayFs {
         }
     }
 
-    /// A protected entry: NAME directly below the mount root (FUSE inode 1).
+    /// How the path NAME in directory PARENT (a FUSE inode) stands to the
+    /// protect= patterns.
+    fn protect_state(&self, parent: u64, name: &[u8]) -> ProtectState {
+        if self.config.protect.is_empty() {
+            return ProtectState::Free;
+        }
+        let mut path = if parent == 1 {
+            Vec::new()
+        } else {
+            let inner = self.inner.read();
+            match inner.lookup_node_id(parent) {
+                Some(id) => inner.node_path(id),
+                // An unknown parent: treat as protected rather than guess.
+                None => return ProtectState::Protected,
+            }
+        };
+        if !path.is_empty() && path != b"." {
+            path.push(b'/');
+        } else {
+            path.clear();
+        }
+        path.extend_from_slice(name);
+        protect_match(&self.config.protect, &path)
+    }
+
+    /// A protected entry: the path NAME in PARENT is protected (it or one of
+    /// its ancestors matches a protect= pattern).
     fn protected_entry(&self, parent: u64, name: &[u8]) -> bool {
-        parent == 1 && self.config.protect.iter().any(|p| p.as_slice() == name)
+        self.protect_state(parent, name) == ProtectState::Protected
+    }
+
+    /// Whether a new entry NAME in PARENT is refused: a protected path, or
+    /// (for a symlink, or a directory or symlink renamed there) a path on
+    /// the way to a protected one.
+    fn protected_new(&self, parent: u64, name: &[u8], dir_or_link: bool) -> bool {
+        match self.protect_state(parent, name) {
+            ProtectState::Protected => true,
+            ProtectState::OnWay => dir_or_link,
+            ProtectState::Free => false,
+        }
+    }
+
+    /// Whether the entry NAME in PARENT is a directory or a symlink (an
+    /// entry that cannot be found counts as one: refuse rather than guess).
+    fn dir_or_link_entry(&self, parent: u64, name: &[u8]) -> bool {
+        let mut inner = self.inner.write();
+        let Some(id) = inner.do_lookup_file(parent, Some(name), &self.config) else {
+            return true;
+        };
+        let Some(n) = inner.nodes.get(&id) else {
+            return true;
+        };
+        if n.is_dir() {
+            return true;
+        }
+        match n.mode & libc::S_IFMT {
+            libc::S_IFLNK => true,
+            0 => match self.upper_meta(&inner, id) {
+                Some(m) => m.file_type().is_symlink() || m.is_dir(),
+                None => {
+                    let (layer, path) = (n.layer_idx, inner.node_path(id));
+                    match inner.layers.get(layer) {
+                        Some(l) => l
+                            .ds
+                            .statat(trim_rel(&path), libc::AT_SYMLINK_NOFOLLOW, libc::STATX_TYPE)
+                            .map(|st| {
+                                let t = st.st_mode & libc::S_IFMT;
+                                t == libc::S_IFLNK || t == libc::S_IFDIR
+                            })
+                            .unwrap_or(true),
+                        None => true,
+                    }
+                }
+            },
+            _ => false,
+        }
     }
 
     /// Whether inode INO is a protected entry, by identity (the overlay
@@ -922,6 +992,11 @@ impl OverlayFs {
         let Some(node_id) = inner.lookup_node_id(ino) else {
             return false;
         };
+        // By path: the node or one of its ancestors matches a pattern.
+        let path = inner.node_path(node_id);
+        if path != b"." && protect_match(&self.config.protect, &path) == ProtectState::Protected {
+            return true;
+        }
         let Some(target) = inner
             .nodes
             .get(&node_id)
@@ -933,6 +1008,9 @@ impl OverlayFs {
         // link to a protected entry, made through the mount or beside it in
         // the upper layer, is the protected entry too.
         for name in &self.config.protect {
+            if name.contains(&b'/') || name.as_slice() == b"*" || name.as_slice() == b"**" {
+                continue;
+            }
             if let Some(pid) = inner.do_lookup_file(1, Some(name), &self.config) {
                 if let Some(p) = inner.nodes.get(&pid) {
                     if !p.hidden && (p.tmp_ino, p.tmp_dev, p.layer_idx) == target {
@@ -2447,8 +2525,8 @@ impl Filesystem for OverlayFs {
         );
         // Passthrough and writeback cache are mutually exclusive in the kernel.
         // Prefer passthrough when available (direct kernel I/O, zero FUSE overhead).
-        let no_passthrough = std::env::var("FUSE_OVERLAYFS_NO_PASSTHROUGH").is_ok()
-            || self.config.verify_cost;
+        let no_passthrough =
+            std::env::var("FUSE_OVERLAYFS_NO_PASSTHROUGH").is_ok() || self.config.verify_cost;
         // Passthrough bypasses FUSE for data I/O, so the FUSE fsync handler is
         // never called.  When fsync=0 (volatile mode) we rely on FUSE returning
         // ENOSYS to suppress fsyncs.  Passthrough would defeat that optimisation.
@@ -3054,6 +3132,10 @@ impl Filesystem for OverlayFs {
             reply.error(Errno::EPERM);
             return;
         }
+        if self.protected_new(u64::from(parent), name.as_bytes(), false) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let parent = u64::from(parent);
         let name_bytes = name.as_bytes();
         debug!(
@@ -3170,6 +3252,10 @@ impl Filesystem for OverlayFs {
             }
         };
         if self.whiteout_name(name.as_bytes()) {
+            reply.error(Errno::EPERM);
+            return;
+        }
+        if self.protected_new(u64::from(parent), name.as_bytes(), false) {
             reply.error(Errno::EPERM);
             return;
         }
@@ -3349,6 +3435,10 @@ impl Filesystem for OverlayFs {
             reply.error(Errno::EPERM);
             return;
         }
+        if self.protected_new(u64::from(parent), name.as_bytes(), true) {
+            reply.error(Errno::EPERM);
+            return;
+        }
         let parent = u64::from(parent);
         let name_bytes = name.as_bytes();
         let link_bytes = std::os::unix::ffi::OsStrExt::as_bytes(link.as_os_str());
@@ -3449,6 +3539,24 @@ impl Filesystem for OverlayFs {
         {
             reply.error(Errno::EPERM);
             return;
+        }
+        // Nothing prepared elsewhere moves to where a protected path could
+        // be below it: a directory or symlink renamed to a place on the way
+        // (either way round for RENAME_EXCHANGE).
+        if !self.config.protect.is_empty() {
+            let onway = |p: INodeNo, n: &OsStr| {
+                self.protect_state(u64::from(p), n.as_bytes()) == ProtectState::OnWay
+            };
+            let exchange = flags.bits() & libc::RENAME_EXCHANGE != 0;
+            if (onway(newparent, newname)
+                && self.dir_or_link_entry(u64::from(parent), name.as_bytes()))
+                || (exchange
+                    && onway(parent, name)
+                    && self.dir_or_link_entry(u64::from(newparent), newname.as_bytes()))
+            {
+                reply.error(Errno::EPERM);
+                return;
+            }
         }
         // A file the rename replaces leaves the upper layer: keep it (a
         // copy is made with no lock held, see trash_prestage), and give
@@ -3795,7 +3903,7 @@ impl Filesystem for OverlayFs {
     ) {
         if self.whiteout_name(newname.as_bytes())
             || self.protected_inode(u64::from(ino))
-            || self.protected_entry(u64::from(newparent), newname.as_bytes())
+            || self.protected_new(u64::from(newparent), newname.as_bytes(), false)
         {
             reply.error(Errno::EPERM);
             return;
@@ -4464,6 +4572,10 @@ impl Filesystem for OverlayFs {
             }
         };
         if self.whiteout_name(name.as_bytes()) {
+            reply.error(Errno::EPERM);
+            return;
+        }
+        if self.protected_new(u64::from(parent), name.as_bytes(), false) {
             reply.error(Errno::EPERM);
             return;
         }
@@ -5870,6 +5982,9 @@ struct TrashShared {
     /// The layer directories, top first (the classifier reads the root
     /// `.git` from them, never through the mount).
     layers: Vec<std::path::PathBuf>,
+    /// git_dir=: the service-owned git directory the classifier uses; when
+    /// set, the root `.git` is never read.
+    git_dir: Option<std::path::PathBuf>,
 }
 
 impl TrashShared {
@@ -5878,6 +5993,7 @@ impl TrashShared {
         mountpoint: Option<String>,
         git_refs: Vec<String>,
         layers: Vec<std::path::PathBuf>,
+        git_dir: Option<std::path::PathBuf>,
     ) -> Self {
         TrashShared {
             entries: parking_lot::Mutex::new(None),
@@ -5889,6 +6005,7 @@ impl TrashShared {
             mountpoint,
             git_refs,
             layers,
+            git_dir,
         }
     }
 
@@ -5900,6 +6017,65 @@ impl TrashShared {
         w.1 |= recheck;
         self.cv.notify_one();
     }
+}
+
+/// Where a path stands to the protect= patterns.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProtectState {
+    /// Neither protected nor a place a protected path could be below.
+    Free,
+    /// A directory here could hold a protected path (`modules/x` for
+    /// `modules/**/config`).
+    OnWay,
+    /// The path or one of its ancestors matches a pattern.
+    Protected,
+}
+
+/// How PATH (relative, '/'-separated) stands to PATTERNS (each
+/// '/'-separated; a component `*` matches one name, `**` one or more).
+fn protect_match(patterns: &[Vec<u8>], path: &[u8]) -> ProtectState {
+    let comps: Vec<&[u8]> = path
+        .split(|b| *b == b'/')
+        .filter(|c| !c.is_empty())
+        .collect();
+    let mut best = ProtectState::Free;
+    for p in patterns {
+        let pat: Vec<&[u8]> = p.split(|b| *b == b'/').filter(|c| !c.is_empty()).collect();
+        match protect_walk(&pat, &comps) {
+            ProtectState::Protected => return ProtectState::Protected,
+            ProtectState::OnWay => best = ProtectState::OnWay,
+            ProtectState::Free => {}
+        }
+    }
+    best
+}
+
+fn protect_walk(pat: &[&[u8]], path: &[&[u8]]) -> ProtectState {
+    if pat.is_empty() {
+        return ProtectState::Protected; // the pattern matched a prefix of PATH
+    }
+    if path.is_empty() {
+        return ProtectState::OnWay;
+    }
+    if pat[0] == b"**" {
+        let a = protect_walk(&pat[1..], &path[1..]);
+        if a == ProtectState::Protected {
+            return a;
+        }
+        let b = protect_walk(pat, &path[1..]);
+        if b == ProtectState::Protected || a == ProtectState::OnWay {
+            return if b == ProtectState::Protected {
+                b
+            } else {
+                ProtectState::OnWay
+            };
+        }
+        return b;
+    }
+    if pat[0] == b"*" || pat[0] == path[0] {
+        return protect_walk(&pat[1..], &path[1..]);
+    }
+    ProtectState::Free
 }
 
 /// Where the worktree's git objects are, for the classifier.
@@ -6068,7 +6244,14 @@ fn trash_classifier(shared: Arc<TrashShared>) {
         if todo.is_empty() {
             continue;
         }
-        let classes = match trash_gitdir(&shared.layers, &mountpoint) {
+        // git_dir=: the service's own git directory, never a path the
+        // client wrote; absent (not created yet): nothing is in git.
+        let state = match &shared.git_dir {
+            Some(d) if d.is_dir() => Ok(GitdirState::Dir(d.clone())),
+            Some(_) => Ok(GitdirState::None),
+            None => trash_gitdir(&shared.layers, &mountpoint),
+        };
+        let classes = match state {
             Err(()) => continue, // .git unreadable now: retried
             Ok(GitdirState::None) => todo.iter().map(|_| Some(TrashClass::Precious)).collect(),
             Ok(GitdirState::Refused(why)) => {
@@ -6287,8 +6470,26 @@ fn git_run_impl(
     deadline: std::time::Instant,
 ) -> Result<(i32, Vec<u8>), Option<i32>> {
     use std::io::{Read, Write};
+    // A clean environment: no global or system config, no hooks, no
+    // fsmonitor, no lazy fetch from a promisor remote, no replace refs.
+    // The repository's own config is still read; only git_dir= (a
+    // service-owned directory) keeps that out of the client's hands.
     let mut child = std::process::Command::new("git")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.allow=never",
+        ])
         .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_DIR", gitdir)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
@@ -6529,10 +6730,19 @@ mod review_tests {
     #[test]
     fn fits_after_eviction_counts_only_fixed_entries() {
         let mut e = TrashEntries::new();
-        e.insert("00000000000000000001-1".into(), entry(100, Some(TrashClass::Precious)));
+        e.insert(
+            "00000000000000000001-1".into(),
+            entry(100, Some(TrashClass::Precious)),
+        );
         e.insert("00000000000000000002-2".into(), entry(100, None));
-        e.insert("00000000000000000003-3".into(), entry(50, Some(TrashClass::InGit)));
-        e.insert("00000000000000000004-4".into(), entry(80, Some(TrashClass::InGit)));
+        e.insert(
+            "00000000000000000003-3".into(),
+            entry(50, Some(TrashClass::InGit)),
+        );
+        e.insert(
+            "00000000000000000004-4".into(),
+            entry(80, Some(TrashClass::InGit)),
+        );
         // 200 fixed (precious + unclassified); 130 in-git evictable.
         // 200 + 200 <= 400: fits after evicting both in-git entries.
         assert!(trash_fits_after_eviction(&e, 200, 400));
@@ -6541,10 +6751,16 @@ mod review_tests {
         assert!(!trash_fits_after_eviction(&e, 201, 400));
         // The oversize exception: nothing fixed remains.
         let mut empty = TrashEntries::new();
-        empty.insert("00000000000000000005-5".into(), entry(50, Some(TrashClass::InGit)));
+        empty.insert(
+            "00000000000000000005-5".into(),
+            entry(50, Some(TrashClass::InGit)),
+        );
         assert!(trash_fits_after_eviction(&empty, 10_000, 400));
         // But not beside a fixed entry.
-        empty.insert("00000000000000000006-6".into(), entry(1, Some(TrashClass::Precious)));
+        empty.insert(
+            "00000000000000000006-6".into(),
+            entry(1, Some(TrashClass::Precious)),
+        );
         assert!(!trash_fits_after_eviction(&empty, 10_000, 400));
     }
 
@@ -6556,10 +6772,22 @@ mod review_tests {
         let d = scratch("room2");
         let t = d.to_str().unwrap();
         let mut e = TrashEntries::new();
-        e.insert("00000000000000000001-1".into(), entry(100, Some(TrashClass::InGit)));
-        e.insert("00000000000000000002-2".into(), entry(100, Some(TrashClass::InGit)));
-        e.insert("00000000000000000003-3".into(), entry(100, Some(TrashClass::InGit)));
-        e.insert("00000000000000000004-4".into(), entry(100, Some(TrashClass::Precious)));
+        e.insert(
+            "00000000000000000001-1".into(),
+            entry(100, Some(TrashClass::InGit)),
+        );
+        e.insert(
+            "00000000000000000002-2".into(),
+            entry(100, Some(TrashClass::InGit)),
+        );
+        e.insert(
+            "00000000000000000003-3".into(),
+            entry(100, Some(TrashClass::InGit)),
+        );
+        e.insert(
+            "00000000000000000004-4".into(),
+            entry(100, Some(TrashClass::Precious)),
+        );
         // 400 held, max 450: 100 more needs one eviction (the oldest), the
         // two newer in-git entries and the precious one stay.
         trash_make_room(t, &mut e, 100, 450);
@@ -6674,5 +6902,48 @@ mod review_tests {
         drop(h);
         assert_eq!(*busy.open.lock(), 0);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod protect_tests {
+    use super::{ProtectState, protect_match};
+
+    fn st(pats: &[&str], path: &str) -> ProtectState {
+        let p: Vec<Vec<u8>> = pats.iter().map(|s| s.as_bytes().to_vec()).collect();
+        protect_match(&p, path.as_bytes())
+    }
+
+    #[test]
+    fn literal_and_below() {
+        assert_eq!(st(&["hooks"], "hooks"), ProtectState::Protected);
+        assert_eq!(st(&["hooks"], "hooks/pre-commit"), ProtectState::Protected);
+        assert_eq!(st(&["hooks"], "hooksx"), ProtectState::Free);
+        assert_eq!(
+            st(&["objects/info/alternates"], "objects/info"),
+            ProtectState::OnWay
+        );
+        assert_eq!(
+            st(&["objects/info/alternates"], "objects/info/packs"),
+            ProtectState::Free
+        );
+    }
+
+    #[test]
+    fn wildcards() {
+        let p = ["modules/**/config"];
+        assert_eq!(st(&p, "modules/a/config"), ProtectState::Protected);
+        assert_eq!(st(&p, "modules/a/b/config"), ProtectState::Protected);
+        assert_eq!(st(&p, "modules/config"), ProtectState::OnWay);
+        assert_eq!(st(&p, "modules/a/b"), ProtectState::OnWay);
+        assert_eq!(st(&p, "refs/a/config"), ProtectState::Free);
+        assert_eq!(
+            st(&["worktrees/*/gitdir"], "worktrees/w/gitdir"),
+            ProtectState::Protected
+        );
+        assert_eq!(
+            st(&["worktrees/*/gitdir"], "worktrees/w/x/gitdir"),
+            ProtectState::Free
+        );
     }
 }

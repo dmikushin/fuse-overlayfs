@@ -147,8 +147,20 @@ use, open _path_.busy and query with fcntl **F_OFD_GETLK**: the query never
 takes the lock, so it cannot disturb the daemon. The daemon never waits for
 that lock and never fails an open because another process holds one.
 
-**-o protect**=_name_[_:name..._]
-:   Entries directly below the root that cannot be removed, renamed or changed.
+**-o protect**=_path_[_:path..._]
+:   Paths below the root that, with everything below them, cannot be created,
+removed, renamed, replaced, written, truncated, chmod/chown'ed or have their
+xattrs changed (EPERM). A component `*` matches one name, `**` one or more
+(`modules/**/config`). A place on the way to a protected path (a directory
+that could hold one) cannot be made a symlink, and no directory or symlink
+can be renamed there, so nothing prepared elsewhere appears under a
+protected name.
+
+**-o git_dir**=_dir_
+:   With **trash_max**: the git directory the trash classifier runs git on, a
+directory the mount's clients cannot write. The root `.git` is then never
+read. Every classifier git run has no global or system config, no hooks, no
+fsmonitor, no lazy fetch from a promisor remote and no replace refs.
 
 **-o verify_cost**
 :   Verification-build profile, the closest the fork gets to a kernel overlay
