@@ -47,9 +47,9 @@ public:
     std::expected<sys::SafeFd, FsError> openat(std::string_view path, int flags,
                                                mode_t mode) const override;
     std::expected<size_t, FsError> listxattr(std::string_view path,
-                                             std::span<char> buf) const override;
+                                             std::span<uint8_t> buf) const override;
     std::expected<size_t, FsError> getxattr(std::string_view path, std::string_view name,
-                                            std::span<char> buf) const override;
+                                            std::span<uint8_t> buf) const override;
     std::expected<std::string, FsError> readlinkat(std::string_view path) const override;
     uint64_t get_nfs_filehandle(std::string_view path) const override;
     int root_fd() const override;
