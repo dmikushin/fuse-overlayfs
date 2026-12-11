@@ -29,7 +29,7 @@ cd "$TESTDIR"
 
 MiB=$((1024 * 1024))
 fresh() {
-    rm -rf lower upper workdir merged trash
+    rm -rf lower upper workdir merged trash upper.quota upper.quota.tmp
     mkdir -p lower upper workdir merged trash
 }
 # The daemon's own process is waited for at unmount: a remount right after
@@ -82,6 +82,7 @@ ok() { echo "PASS $1"; pass=$((pass + 1)); }
 fresh; mnt "max_upper_bytes=$((4 * MiB))"
 expect_ok "$(wr a 3)" "write below cap"
 expect_enospc "$(wr b 2)" "write beyond cap"
+grep -q '"refused_bytes": [1-9][0-9]*, .*"cap_bytes": 4194304}' upper.quota || { echo "FAIL upper.quota: $(cat upper.quota 2>&1)"; exit 1; }
 rm merged/a
 expect_ok "$(wr c 3)" "write after delete"
 ok cap_enospc_then_usable

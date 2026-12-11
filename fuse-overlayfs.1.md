@@ -137,6 +137,9 @@ copy_file_range, copy-up, and ftruncate (a hole is charged as data, because
 a store into a shared mapping reaches the daemon only at writeback, too late
 to refuse). The writeback cache is off while the bound is set. Removing a
 file gives its bytes back at once.
+The last refusal is also kept in _upperdir_.quota (one JSON object: time,
+refused_bytes, upper_bytes, measured, inflight_bytes, cap_bytes; replaced at
+most once a second), because a daemonized mount's log reaches nobody.
 
 **-o lockfile**=_path_
 :   The daemon holds flock(LOCK_EX) on _path_.alive from before the mount

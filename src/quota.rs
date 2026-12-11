@@ -65,11 +65,16 @@ struct State {
     grown_during_scan: u64,
     /// A measurement was asked for (refusal, or a release not measured).
     wanted: bool,
+    /// When <upperdir>.quota was last written.
+    reported: Option<Instant>,
 }
 
 pub struct UpperQuota {
     cap: u64,
     roots: Vec<String>,
+    /// <upperdir>.quota: the last refusal, for a daemonized mount whose
+    /// stderr is /dev/null.
+    report: String,
     state: parking_lot::Mutex<State>,
     wake: parking_lot::Condvar,
 }
@@ -91,6 +96,7 @@ pub fn init(cap: u64, upperdir: Option<&str>) {
     let q = UpperQuota {
         cap,
         roots,
+        report: format!("{}.quota", upperdir.trim_end_matches('/')),
         state: parking_lot::Mutex::new(State {
             used: 0,
             inflight: 0,
@@ -98,6 +104,7 @@ pub fn init(cap: u64, upperdir: Option<&str>) {
             scanning: false,
             grown_during_scan: 0,
             wanted: true,
+            reported: None,
         }),
         wake: parking_lot::Condvar::new(),
     };
@@ -243,7 +250,31 @@ pub fn reserve(growth: u64) -> Result<Ticket, i32> {
         s.inflight,
         q.cap
     );
+    report(q, &mut s, growth);
     Err(libc::ENOSPC)
+}
+
+/// Keep the refusal of GROWTH as one JSON object in <upperdir>.quota
+/// (replaced through a rename, never appended; at most once per RECONCILE):
+/// a daemonized mount's log goes to /dev/null, so without it the numbers
+/// reach nobody.
+fn report(q: &UpperQuota, s: &mut State, growth: u64) {
+    if s.reported.is_some_and(|t| t.elapsed() < RECONCILE) {
+        return;
+    }
+    s.reported = Some(Instant::now());
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!(
+        "{{\"time\": {}, \"refused_bytes\": {}, \"upper_bytes\": {}, \"measured\": {}, \"inflight_bytes\": {}, \"cap_bytes\": {}}}\n",
+        secs, growth, s.used, s.measured, s.inflight, q.cap
+    );
+    let tmp = format!("{}.tmp", q.report);
+    if let Err(e) = std::fs::write(&tmp, line).and_then(|()| std::fs::rename(&tmp, &q.report)) {
+        log::warn!("max_upper_bytes: writing {}: {}", q.report, e);
+    }
 }
 
 /// Replace the reservation T by the measured growth ACTUAL.
