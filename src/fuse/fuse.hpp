@@ -378,7 +378,8 @@ private:
 OVL_FUSE_FLAGS_OPERATORS(RenameFlags, uint32_t)
 
 // fuser: AccessFlags (access_flags.rs, i32 bitflags). F_OK_ is the empty set
-// (<unistd.h> defines F_OK // fuser: AccessFlags (access_flags.rs, i32 bitflags). F_OK is the empty set. co. as macros, hence the trailing underscore).
+// (<unistd.h> defines F_OK // fuser: AccessFlags (access_flags.rs, i32 bitflags). F_OK is the empty
+// set. co. as macros, hence the trailing underscore).
 class AccessFlags {
 public:
     constexpr AccessFlags() = default;
@@ -426,7 +427,18 @@ public:
         bits_ &= other.bits_;
         return *this;
     }
-    static const InitFlags FUSE_ASYNC_READ_, FUSE_POSIX_LOCKS_, FUSE_FILE_OPS_, FUSE_ATOMIC_O_TRUNC_, FUSE_EXPORT_SUPPORT_, FUSE_BIG_WRITES_, FUSE_DONT_MASK_, FUSE_SPLICE_WRITE_, FUSE_SPLICE_MOVE_, FUSE_SPLICE_READ_, FUSE_FLOCK_LOCKS_, FUSE_HAS_IOCTL_DIR_, FUSE_AUTO_INVAL_DATA_, FUSE_DO_READDIRPLUS_, FUSE_READDIRPLUS_AUTO_, FUSE_ASYNC_DIO_, FUSE_WRITEBACK_CACHE_, FUSE_NO_OPEN_SUPPORT_, FUSE_PARALLEL_DIROPS_, FUSE_HANDLE_KILLPRIV_, FUSE_POSIX_ACL_, FUSE_ABORT_ERROR_, FUSE_MAX_PAGES_, FUSE_CACHE_SYMLINKS_, FUSE_NO_OPENDIR_SUPPORT_, FUSE_EXPLICIT_INVAL_DATA_, FUSE_MAP_ALIGNMENT_, FUSE_SUBMOUNTS_, FUSE_HANDLE_KILLPRIV_V2_, FUSE_SETXATTR_EXT_, FUSE_INIT_EXT_, FUSE_INIT_RESERVED_, FUSE_SECURITY_CTX_, FUSE_HAS_INODE_DAX_, FUSE_CREATE_SUPP_GROUP_, FUSE_HAS_EXPIRE_ONLY_, FUSE_DIRECT_IO_ALLOW_MMAP_, FUSE_PASSTHROUGH_, FUSE_NO_EXPORT_SUPPORT_, FUSE_HAS_RESEND_, FUSE_ALLOW_IDMAP_, FUSE_OVER_IO_URING_, FUSE_REQUEST_TIMEOUT_;
+    static const InitFlags FUSE_ASYNC_READ_, FUSE_POSIX_LOCKS_, FUSE_FILE_OPS_,
+        FUSE_ATOMIC_O_TRUNC_, FUSE_EXPORT_SUPPORT_, FUSE_BIG_WRITES_, FUSE_DONT_MASK_,
+        FUSE_SPLICE_WRITE_, FUSE_SPLICE_MOVE_, FUSE_SPLICE_READ_, FUSE_FLOCK_LOCKS_,
+        FUSE_HAS_IOCTL_DIR_, FUSE_AUTO_INVAL_DATA_, FUSE_DO_READDIRPLUS_, FUSE_READDIRPLUS_AUTO_,
+        FUSE_ASYNC_DIO_, FUSE_WRITEBACK_CACHE_, FUSE_NO_OPEN_SUPPORT_, FUSE_PARALLEL_DIROPS_,
+        FUSE_HANDLE_KILLPRIV_, FUSE_POSIX_ACL_, FUSE_ABORT_ERROR_, FUSE_MAX_PAGES_,
+        FUSE_CACHE_SYMLINKS_, FUSE_NO_OPENDIR_SUPPORT_, FUSE_EXPLICIT_INVAL_DATA_,
+        FUSE_MAP_ALIGNMENT_, FUSE_SUBMOUNTS_, FUSE_HANDLE_KILLPRIV_V2_, FUSE_SETXATTR_EXT_,
+        FUSE_INIT_EXT_, FUSE_INIT_RESERVED_, FUSE_SECURITY_CTX_, FUSE_HAS_INODE_DAX_,
+        FUSE_CREATE_SUPP_GROUP_, FUSE_HAS_EXPIRE_ONLY_, FUSE_DIRECT_IO_ALLOW_MMAP_,
+        FUSE_PASSTHROUGH_, FUSE_NO_EXPORT_SUPPORT_, FUSE_HAS_RESEND_, FUSE_ALLOW_IDMAP_,
+        FUSE_OVER_IO_URING_, FUSE_REQUEST_TIMEOUT_;
 
 private:
     uint64_t bits_ = 0;
@@ -626,7 +638,7 @@ private:
     int target_fd_ = -1;
 };
 
-class ReplyCore;  // fuse.cpp: one fuse_req_t, answered once
+class ReplyCore; // fuse.cpp: one fuse_req_t, answered once
 
 #define OVL_FUSE_REPLY_TYPES(X)                                                                    \
     X(ReplyEmpty)                                                                                  \
@@ -646,7 +658,10 @@ class ReplyCore;  // fuse.cpp: one fuse_req_t, answered once
 // fuser: ReplyEmpty
 class ReplyEmpty {
 public:
-    ReplyEmpty(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
+    ReplyEmpty(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
+        : core_(std::move(core)) {
+        (void)scope;
+    }
     ReplyEmpty(ReplyEmpty &&) noexcept = default;
     ReplyEmpty &operator=(ReplyEmpty &&) noexcept = default;
     ReplyEmpty(const ReplyEmpty &) = delete;
@@ -666,7 +681,9 @@ protected:
 // fuser: ReplyData
 class ReplyData {
 public:
-    ReplyData(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
+    ReplyData(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) {
+        (void)scope;
+    }
     ReplyData(ReplyData &&) noexcept = default;
     ReplyData &operator=(ReplyData &&) noexcept = default;
     ReplyData(const ReplyData &) = delete;
@@ -687,7 +704,10 @@ private:
 // fuser: ReplyEntry
 class ReplyEntry {
 public:
-    ReplyEntry(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
+    ReplyEntry(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
+        : core_(std::move(core)) {
+        (void)scope;
+    }
     ReplyEntry(ReplyEntry &&) noexcept = default;
     ReplyEntry &operator=(ReplyEntry &&) noexcept = default;
     ReplyEntry(const ReplyEntry &) = delete;
@@ -707,7 +727,9 @@ private:
 // fuser: ReplyAttr
 class ReplyAttr {
 public:
-    ReplyAttr(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
+    ReplyAttr(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) {
+        (void)scope;
+    }
     ReplyAttr(ReplyAttr &&) noexcept = default;
     ReplyAttr &operator=(ReplyAttr &&) noexcept = default;
     ReplyAttr(const ReplyAttr &) = delete;
@@ -726,7 +748,9 @@ private:
 // fuser: ReplyOpen
 class ReplyOpen {
 public:
-    ReplyOpen(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
+    ReplyOpen(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) {
+        (void)scope;
+    }
     ReplyOpen(ReplyOpen &&) noexcept = default;
     ReplyOpen &operator=(ReplyOpen &&) noexcept = default;
     ReplyOpen(const ReplyOpen &) = delete;
@@ -752,7 +776,10 @@ private:
 // fuser: ReplyWrite
 class ReplyWrite {
 public:
-    ReplyWrite(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
+    ReplyWrite(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
+        : core_(std::move(core)) {
+        (void)scope;
+    }
     ReplyWrite(ReplyWrite &&) noexcept = default;
     ReplyWrite &operator=(ReplyWrite &&) noexcept = default;
     ReplyWrite(const ReplyWrite &) = delete;
@@ -771,7 +798,10 @@ private:
 // fuser: ReplyStatfs
 class ReplyStatfs {
 public:
-    ReplyStatfs(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
+    ReplyStatfs(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
+        : core_(std::move(core)) {
+        (void)scope;
+    }
     ReplyStatfs(ReplyStatfs &&) noexcept = default;
     ReplyStatfs &operator=(ReplyStatfs &&) noexcept = default;
     ReplyStatfs(const ReplyStatfs &) = delete;
@@ -792,7 +822,10 @@ private:
 // fuser: ReplyCreate
 class ReplyCreate {
 public:
-    ReplyCreate(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
+    ReplyCreate(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
+        : core_(std::move(core)) {
+        (void)scope;
+    }
     ReplyCreate(ReplyCreate &&) noexcept = default;
     ReplyCreate &operator=(ReplyCreate &&) noexcept = default;
     ReplyCreate(const ReplyCreate &) = delete;
@@ -817,7 +850,10 @@ private:
 // fuser: ReplyIoctl
 class ReplyIoctl {
 public:
-    ReplyIoctl(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
+    ReplyIoctl(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
+        : core_(std::move(core)) {
+        (void)scope;
+    }
     ReplyIoctl(ReplyIoctl &&) noexcept = default;
     ReplyIoctl &operator=(ReplyIoctl &&) noexcept = default;
     ReplyIoctl(const ReplyIoctl &) = delete;
@@ -838,7 +874,10 @@ private:
 // fuser: ReplyLseek
 class ReplyLseek {
 public:
-    ReplyLseek(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
+    ReplyLseek(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
+        : core_(std::move(core)) {
+        (void)scope;
+    }
     ReplyLseek(ReplyLseek &&) noexcept = default;
     ReplyLseek &operator=(ReplyLseek &&) noexcept = default;
     ReplyLseek(const ReplyLseek &) = delete;
@@ -857,7 +896,10 @@ private:
 // fuser: ReplyXattr
 class ReplyXattr {
 public:
-    ReplyXattr(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
+    ReplyXattr(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
+        : core_(std::move(core)) {
+        (void)scope;
+    }
     ReplyXattr(ReplyXattr &&) noexcept = default;
     ReplyXattr &operator=(ReplyXattr &&) noexcept = default;
     ReplyXattr(const ReplyXattr &) = delete;
@@ -1261,7 +1303,6 @@ private:
     friend class Session;
     Notifier notifier_;
 };
-
 
 // The parameterless mount options (fuser: the enumerators of MountOption).
 const inline MountOption MountOption::AutoUnmount{MountOption::Kind::AutoUnmount};

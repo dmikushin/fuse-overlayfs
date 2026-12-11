@@ -47,8 +47,6 @@
 
 namespace ovl::fuse {
 
-
-
 // ---------------------------------------------------------------------------
 // Constants of fuser (lib.rs, session.rs)
 // ---------------------------------------------------------------------------
@@ -174,9 +172,7 @@ void set_entry(const FileAttr &attr, Generation generation, struct fuse_entry_pa
 
 // fuser: Duration -> the double seconds of fuse_entry_param's timeouts and of
 // fuse_reply_attr's attr_valid (libfuse3 takes them as double seconds).
-double seconds_of_duration(const Duration &d) {
-    return static_cast<double>(d.count()) / 1e9;
-}
+double seconds_of_duration(const Duration &d) { return static_cast<double>(d.count()) / 1e9; }
 
 std::chrono::system_clock::time_point time_point_of(const struct timespec &ts) {
     return std::chrono::system_clock::time_point(std::chrono::seconds(ts.tv_sec) +
@@ -185,16 +181,14 @@ std::chrono::system_clock::time_point time_point_of(const struct timespec &ts) {
 
 // fuser's FopenFlags on a fuse_file_info for fuse_reply_open/create: the file
 // handle, the flags libfuse has a bit for, and the backing id (-1: none).
-void apply_fopen_flags(struct fuse_file_info *fi, FopenFlags flags, int backing_id,
-                       FileHandle fh) {
+void apply_fopen_flags(struct fuse_file_info *fi, FopenFlags flags, int backing_id, FileHandle fh) {
     fi->fh = fh.v;
     fi->direct_io = flags.contains(FopenFlags::FOPEN_DIRECT_IO) ? 1 : 0;
     fi->keep_cache = flags.contains(FopenFlags::FOPEN_KEEP_CACHE) ? 1 : 0;
     fi->nonseekable = flags.contains(FopenFlags::FOPEN_NONSEEKABLE) ? 1 : 0;
     fi->cache_readdir = flags.contains(FopenFlags::FOPEN_CACHE_DIR) ? 1 : 0;
     fi->noflush = flags.contains(FopenFlags::FOPEN_NOFLUSH) ? 1 : 0;
-    fi->parallel_direct_writes =
-        flags.contains(FopenFlags::FOPEN_PARALLEL_DIRECT_WRITES) ? 1 : 0;
+    fi->parallel_direct_writes = flags.contains(FopenFlags::FOPEN_PARALLEL_DIRECT_WRITES) ? 1 : 0;
     fi->backing_id = backing_id;
 }
 
@@ -209,7 +203,7 @@ void apply_fopen_flags(struct fuse_file_info *fi, FopenFlags flags, int backing_
 // without one sends EIO, as fuser's ReplyRaw Drop does (reply.rs 139-149).
 // A null core (a reply object a caller built empty) answers nothing.
 class ReplyCore {
-  public:
+public:
     ReplyCore(fuse_req_t req, fuse_session *se) : req_(req), session_(se) {}
     ReplyCore(const ReplyCore &) = delete;
     ReplyCore &operator=(const ReplyCore &) = delete;
@@ -231,14 +225,18 @@ class ReplyCore {
     // The session, for anything that needs the connection after the reply.
     fuse_session *session() const { return session_; }
     // fuse_reply_err on the request: fuser's reply error() and ok() (code 0).
+    // libfuse3 takes the errno as a POSITIVE number (the kernel side negates
+    // it), so Errno::code() goes out, not Errno::raw() (fuser's sign, which
+    // fuser's own wire encoder negates again). Measured: raw() made every
+    // error reply "fuse: bad error value: 2" and the kernel answered ERANGE.
     void err(Errno err) {
         fuse_req_t r = take();
         if (r != nullptr) {
-            fuse_reply_err(r, err.raw());
+            fuse_reply_err(r, err.code());
         }
     }
 
-  private:
+private:
     fuse_req_t req_;
     fuse_session *session_;
 };
@@ -645,8 +643,8 @@ void ReplyDirectory::ok() {
         std::memset(&st, 0, sizeof(st));
         st.st_ino = static_cast<ino_t>(e.ino);
         st.st_mode = type_bits(e.kind);
-        const size_t n = fuse_add_direntry(req, buf.data() + pos, state_->size - pos, e.name.c_str(),
-                                           &st, static_cast<off_t>(e.offset));
+        const size_t n = fuse_add_direntry(req, buf.data() + pos, state_->size - pos,
+                                           e.name.c_str(), &st, static_cast<off_t>(e.offset));
         if (n > state_->size - pos) {
             break;
         }
@@ -661,8 +659,7 @@ struct ReplyDirectoryPlus::State {
     size_t used = 0;
 };
 
-ReplyDirectoryPlus::ReplyDirectoryPlus(std::shared_ptr<ReplyCore> core,
-                                       const RequestScope *scope)
+ReplyDirectoryPlus::ReplyDirectoryPlus(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
     : ReplyEmpty(std::move(core), nullptr), state_(std::make_unique<State>()) {
     if (scope != nullptr) {
         state_->size = scope->readdir_size;
@@ -702,9 +699,9 @@ void ReplyDirectoryPlus::ok() {
         set_entry(e.attr, e.generation, &entry);
         entry.entry_timeout = seconds_of_duration(e.ttl);
         entry.attr_timeout = seconds_of_duration(e.ttl);
-        const size_t n = fuse_add_direntry_plus(req, buf.data() + pos, state_->size - pos,
-                                                e.name.c_str(), &entry,
-                                                static_cast<off_t>(e.offset));
+        const size_t n =
+            fuse_add_direntry_plus(req, buf.data() + pos, state_->size - pos, e.name.c_str(),
+                                   &entry, static_cast<off_t>(e.offset));
         if (n > state_->size - pos) {
             break;
         }
@@ -772,9 +769,6 @@ std::expected<BackingId, std::string> BackingId::create(fuse_req_t req, int fd) 
     return BackingId(backing, target);
 }
 
-
-
-
 // ---------------------------------------------------------------------------
 // The adapter of one session (fuser session.rs 124-141) and the access check
 // of its dispatch (request.rs 72-98)
@@ -808,8 +802,7 @@ void cb_flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
 void cb_release(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
 void cb_fsync(fuse_req_t req, fuse_ino_t ino, int datasync, struct fuse_file_info *fi);
 void cb_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
-void cb_readdir(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
-                struct fuse_file_info *fi);
+void cb_readdir(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, struct fuse_file_info *fi);
 void cb_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
                     struct fuse_file_info *fi);
 void cb_releasedir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
@@ -836,10 +829,8 @@ void cb_getlk(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi, struct 
 void cb_setlk(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi, struct flock *lock,
               int sleep);
 void cb_bmap(fuse_req_t req, fuse_ino_t ino, size_t blocksize, uint64_t idx);
-void cb_poll(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi,
-             struct fuse_pollhandle *ph);
+void cb_poll(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi, struct fuse_pollhandle *ph);
 void cb_forget_multi(fuse_req_t req, size_t count, struct fuse_forget_data *forgets);
-
 
 // Declared here, defined after every callback below.
 void cb_init(void *userdata, struct fuse_conn_info *conn);
@@ -866,8 +857,7 @@ void cb_flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
 void cb_release(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
 void cb_fsync(fuse_req_t req, fuse_ino_t ino, int datasync, struct fuse_file_info *fi);
 void cb_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
-void cb_readdir(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
-                struct fuse_file_info *fi);
+void cb_readdir(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, struct fuse_file_info *fi);
 void cb_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
                     struct fuse_file_info *fi);
 void cb_releasedir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
@@ -894,10 +884,8 @@ void cb_getlk(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi, struct 
 void cb_setlk(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi, struct flock *lock,
               int sleep);
 void cb_bmap(fuse_req_t req, fuse_ino_t ino, size_t blocksize, uint64_t idx);
-void cb_poll(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi,
-             struct fuse_pollhandle *ph);
+void cb_poll(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi, struct fuse_pollhandle *ph);
 void cb_forget_multi(fuse_req_t req, size_t count, struct fuse_forget_data *forgets);
-
 
 struct AdapterOps; // defined below: the fuse_lowlevel_ops table of the session
 
@@ -963,15 +951,19 @@ Request request_of(SessionState *st, fuse_req_t req) {
 // answering destroys it and its destructor replies EIO (fuser reply.rs
 // 139-149); a call that threw after answering has already sent its answer.
 template <class Reply, class Fn>
-void dispatch(fuse_req_t req, Fn fn, const RequestScope *scope = nullptr) {
+void dispatch(fuse_req_t req, Fn fn, const RequestScope *scope = nullptr, bool acl_exempt = false) {
     SessionState *st = static_cast<SessionState *>(fuse_req_userdata(req));
     if (st == nullptr || st->filesystem == nullptr) {
         fuse_reply_err(req, EIO);
         return;
     }
+    // fuser request.rs 72-97: with an ACL narrower than All, only the operations
+    // the kernel may issue without a uid (read, write, fsync, release, forget,
+    // readdir, ...) survive a foreign uid; every other one answers EACCES.
+    // libfuse3 hands no opcode to the callbacks, so each excludes itself.
     const struct fuse_ctx *ctx = fuse_req_ctx(req);
     const uint32_t uid = ctx != nullptr ? static_cast<uint32_t>(ctx->uid) : 0;
-    if (!st->acl_allows(uid)) {
+    if (!acl_exempt && !st->acl_allows(uid)) {
         fuse_reply_err(req, EACCES);
         return;
     }
@@ -1021,7 +1013,6 @@ void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg) {
 } // namespace
 
 namespace {
-
 
 // The fuse_lowlevel_ops of the session: one table, every callback below.
 struct AdapterOps {
@@ -1274,25 +1265,31 @@ void cb_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
 }
 
 void cb_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, struct fuse_file_info *fi) {
-    dispatch<ReplyData>(req, [&](SessionState *st, const Request &r, ReplyData reply) {
-        st->filesystem->read(r, INodeNo(ino), FileHandle(fi->fh), static_cast<uint64_t>(off),
-                             static_cast<uint32_t>(size), OpenFlags(fi->flags),
-                             lock_owner_of(fi), std::move(reply));
-    });
+    dispatch<ReplyData>(
+        req,
+        [&](SessionState *st, const Request &r, ReplyData reply) {
+            st->filesystem->read(r, INodeNo(ino), FileHandle(fi->fh), static_cast<uint64_t>(off),
+                                 static_cast<uint32_t>(size), OpenFlags(fi->flags),
+                                 lock_owner_of(fi), std::move(reply));
+        },
+        nullptr, true);
 }
 
 void cb_write(fuse_req_t req, fuse_ino_t ino, const char *buf, size_t size, off_t off,
               struct fuse_file_info *fi) {
-    dispatch<ReplyWrite>(req, [&](SessionState *st, const Request &r, ReplyWrite reply) {
-        // fuser ll/request.rs write_flags: FUSE_WRITE_CACHE is fi->writepage.
-        WriteFlags write_flags{};
-        if (fi->writepage != 0) {
-            write_flags |= WriteFlags::FUSE_WRITE_CACHE;
-        }
-        st->filesystem->write(r, INodeNo(ino), FileHandle(fi->fh), static_cast<uint64_t>(off), buf,
-                              size, write_flags, OpenFlags(fi->flags), lock_owner_of(fi),
-                              std::move(reply));
-    });
+    dispatch<ReplyWrite>(
+        req,
+        [&](SessionState *st, const Request &r, ReplyWrite reply) {
+            // fuser ll/request.rs write_flags: FUSE_WRITE_CACHE is fi->writepage.
+            WriteFlags write_flags{};
+            if (fi->writepage != 0) {
+                write_flags |= WriteFlags::FUSE_WRITE_CACHE;
+            }
+            st->filesystem->write(r, INodeNo(ino), FileHandle(fi->fh), static_cast<uint64_t>(off),
+                                  buf, size, write_flags, OpenFlags(fi->flags), lock_owner_of(fi),
+                                  std::move(reply));
+        },
+        nullptr, true);
 }
 
 void cb_flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
@@ -1303,17 +1300,23 @@ void cb_flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
 }
 
 void cb_release(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
-    dispatch<ReplyEmpty>(req, [&](SessionState *st, const Request &r, ReplyEmpty reply) {
-        st->filesystem->release(r, INodeNo(ino), FileHandle(fi->fh), OpenFlags(fi->flags),
-                                lock_owner_of(fi), fi->flush != 0, std::move(reply));
-    });
+    dispatch<ReplyEmpty>(
+        req,
+        [&](SessionState *st, const Request &r, ReplyEmpty reply) {
+            st->filesystem->release(r, INodeNo(ino), FileHandle(fi->fh), OpenFlags(fi->flags),
+                                    lock_owner_of(fi), fi->flush != 0, std::move(reply));
+        },
+        nullptr, true);
 }
 
 void cb_fsync(fuse_req_t req, fuse_ino_t ino, int datasync, struct fuse_file_info *fi) {
-    dispatch<ReplyEmpty>(req, [&](SessionState *st, const Request &r, ReplyEmpty reply) {
-        st->filesystem->fsync(r, INodeNo(ino), FileHandle(fi->fh), datasync != 0,
-                              std::move(reply));
-    });
+    dispatch<ReplyEmpty>(
+        req,
+        [&](SessionState *st, const Request &r, ReplyEmpty reply) {
+            st->filesystem->fsync(r, INodeNo(ino), FileHandle(fi->fh), datasync != 0,
+                                  std::move(reply));
+        },
+        nullptr, true);
 }
 
 void cb_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
@@ -1322,13 +1325,15 @@ void cb_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
     });
 }
 
-void cb_readdir(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
-                struct fuse_file_info *fi) {
+void cb_readdir(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, struct fuse_file_info *fi) {
     const RequestScope scope{size};
-    dispatch<ReplyDirectory>(req, [&](SessionState *st, const Request &r, ReplyDirectory reply) {
-        st->filesystem->readdir(r, INodeNo(ino), FileHandle(fi->fh), static_cast<uint64_t>(off),
-                                std::move(reply));
-    }, &scope);
+    dispatch<ReplyDirectory>(
+        req,
+        [&](SessionState *st, const Request &r, ReplyDirectory reply) {
+            st->filesystem->readdir(r, INodeNo(ino), FileHandle(fi->fh), static_cast<uint64_t>(off),
+                                    std::move(reply));
+        },
+        &scope, true);
 }
 
 void cb_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
@@ -1340,21 +1345,27 @@ void cb_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
             st->filesystem->readdirplus(r, INodeNo(ino), FileHandle(fi->fh),
                                         static_cast<uint64_t>(off), std::move(reply));
         },
-        &scope);
+        &scope, true);
 }
 
 void cb_releasedir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
-    dispatch<ReplyEmpty>(req, [&](SessionState *st, const Request &r, ReplyEmpty reply) {
-        st->filesystem->releasedir(r, INodeNo(ino), FileHandle(fi->fh), OpenFlags(fi->flags),
-                                   std::move(reply));
-    });
+    dispatch<ReplyEmpty>(
+        req,
+        [&](SessionState *st, const Request &r, ReplyEmpty reply) {
+            st->filesystem->releasedir(r, INodeNo(ino), FileHandle(fi->fh), OpenFlags(fi->flags),
+                                       std::move(reply));
+        },
+        nullptr, true);
 }
 
 void cb_fsyncdir(fuse_req_t req, fuse_ino_t ino, int datasync, struct fuse_file_info *fi) {
-    dispatch<ReplyEmpty>(req, [&](SessionState *st, const Request &r, ReplyEmpty reply) {
-        st->filesystem->fsyncdir(r, INodeNo(ino), FileHandle(fi->fh), datasync != 0,
-                                 std::move(reply));
-    });
+    dispatch<ReplyEmpty>(
+        req,
+        [&](SessionState *st, const Request &r, ReplyEmpty reply) {
+            st->filesystem->fsyncdir(r, INodeNo(ino), FileHandle(fi->fh), datasync != 0,
+                                     std::move(reply));
+        },
+        nullptr, true);
 }
 
 void cb_statfs(fuse_req_t req, fuse_ino_t ino) {
@@ -1427,11 +1438,10 @@ void cb_copy_file_range(fuse_req_t req, fuse_ino_t ino_in, off_t off_in,
                         struct fuse_file_info *fi_in, fuse_ino_t ino_out, off_t off_out,
                         struct fuse_file_info *fi_out, size_t len, int flags) {
     dispatch<ReplyWrite>(req, [&](SessionState *st, const Request &r, ReplyWrite reply) {
-        st->filesystem->copy_file_range(r, INodeNo(ino_in), FileHandle(fi_in->fh),
-                                        static_cast<uint64_t>(off_in), INodeNo(ino_out),
-                                        FileHandle(fi_out->fh), static_cast<uint64_t>(off_out),
-                                        len, CopyFileRangeFlags(static_cast<uint64_t>(flags)),
-                                        std::move(reply));
+        st->filesystem->copy_file_range(
+            r, INodeNo(ino_in), FileHandle(fi_in->fh), static_cast<uint64_t>(off_in),
+            INodeNo(ino_out), FileHandle(fi_out->fh), static_cast<uint64_t>(off_out), len,
+            CopyFileRangeFlags(static_cast<uint64_t>(flags)), std::move(reply));
     });
 }
 
@@ -1471,8 +1481,6 @@ void cb_poll(fuse_req_t req, fuse_ino_t /*ino*/, struct fuse_file_info * /*fi*/,
              struct fuse_pollhandle * /*ph*/) {
     fuse_reply_err(req, ENOSYS);
 }
-
-
 
 } // namespace
 
@@ -1735,8 +1743,8 @@ void Filesystem::symlink(const Request & /*req*/, INodeNo /*parent*/,
 }
 
 void Filesystem::rename(const Request & /*req*/, INodeNo /*parent*/, std::string_view /*name*/,
-                        INodeNo /*newparent*/, std::string_view /*newname*/,
-                        RenameFlags /*flags*/, ReplyEmpty reply) {
+                        INodeNo /*newparent*/, std::string_view /*newname*/, RenameFlags /*flags*/,
+                        ReplyEmpty reply) {
     reply.error(Errno::ENOSYS_);
 }
 
@@ -1833,9 +1841,8 @@ void Filesystem::lseek(const Request & /*req*/, INodeNo /*ino*/, FileHandle /*fh
     reply.error(Errno::ENOSYS_);
 }
 
-void Filesystem::copy_file_range(const Request & /*req*/, INodeNo /*ino_in*/,
-                                 FileHandle /*fh_in*/, uint64_t /*offset_in*/,
-                                 INodeNo /*ino_out*/, FileHandle /*fh_out*/,
+void Filesystem::copy_file_range(const Request & /*req*/, INodeNo /*ino_in*/, FileHandle /*fh_in*/,
+                                 uint64_t /*offset_in*/, INodeNo /*ino_out*/, FileHandle /*fh_out*/,
                                  uint64_t /*offset_out*/, uint64_t /*len*/,
                                  CopyFileRangeFlags /*flags*/, ReplyWrite reply) {
     reply.error(Errno::ENOSYS_);
@@ -1849,8 +1856,8 @@ std::expected<void, Errno> Notifier::inval_inode(INodeNo ino, int64_t offset, in
     if (se_ == nullptr) {
         return std::unexpected(Errno::ENODEV_);
     }
-    const int res = fuse_lowlevel_notify_inval_inode(se_, static_cast<fuse_ino_t>(ino.v), offset,
-                                                     len);
+    const int res =
+        fuse_lowlevel_notify_inval_inode(se_, static_cast<fuse_ino_t>(ino.v), offset, len);
     // fuser's send_inval: ENOENT is harmless for an invalidation (notify.rs
     // 108-116).
     if (res == -ENOENT || res == 0) {
@@ -1880,8 +1887,6 @@ void adapter_session_set(void *state, struct fuse_session *se) {
     static_cast<SessionState *>(state)->se = se;
 }
 
-
-
 // fuser check_option_conflicts (mnt/mount_options.rs 101-118) and its
 // conflicts_with pairs: the options that contradict each other.
 std::expected<void, std::string> check_option_conflicts(const Config &config) {
@@ -1889,19 +1894,45 @@ std::expected<void, std::string> check_option_conflicts(const Config &config) {
         MountOption::Kind opposite = MountOption::Kind::CUSTOM;
         bool paired = true;
         switch (option.kind()) {
-        case MountOption::Kind::Dev: opposite = MountOption::Kind::NoDev; break;
-        case MountOption::Kind::NoDev: opposite = MountOption::Kind::Dev; break;
-        case MountOption::Kind::Suid: opposite = MountOption::Kind::NoSuid; break;
-        case MountOption::Kind::NoSuid: opposite = MountOption::Kind::Suid; break;
-        case MountOption::Kind::RO: opposite = MountOption::Kind::RW; break;
-        case MountOption::Kind::RW: opposite = MountOption::Kind::RO; break;
-        case MountOption::Kind::Exec: opposite = MountOption::Kind::NoExec; break;
-        case MountOption::Kind::NoExec: opposite = MountOption::Kind::Exec; break;
-        case MountOption::Kind::Atime: opposite = MountOption::Kind::NoAtime; break;
-        case MountOption::Kind::NoAtime: opposite = MountOption::Kind::Atime; break;
-        case MountOption::Kind::Sync: opposite = MountOption::Kind::Async; break;
-        case MountOption::Kind::Async: opposite = MountOption::Kind::Sync; break;
-        default: paired = false; break;
+        case MountOption::Kind::Dev:
+            opposite = MountOption::Kind::NoDev;
+            break;
+        case MountOption::Kind::NoDev:
+            opposite = MountOption::Kind::Dev;
+            break;
+        case MountOption::Kind::Suid:
+            opposite = MountOption::Kind::NoSuid;
+            break;
+        case MountOption::Kind::NoSuid:
+            opposite = MountOption::Kind::Suid;
+            break;
+        case MountOption::Kind::RO:
+            opposite = MountOption::Kind::RW;
+            break;
+        case MountOption::Kind::RW:
+            opposite = MountOption::Kind::RO;
+            break;
+        case MountOption::Kind::Exec:
+            opposite = MountOption::Kind::NoExec;
+            break;
+        case MountOption::Kind::NoExec:
+            opposite = MountOption::Kind::Exec;
+            break;
+        case MountOption::Kind::Atime:
+            opposite = MountOption::Kind::NoAtime;
+            break;
+        case MountOption::Kind::NoAtime:
+            opposite = MountOption::Kind::Atime;
+            break;
+        case MountOption::Kind::Sync:
+            opposite = MountOption::Kind::Async;
+            break;
+        case MountOption::Kind::Async:
+            opposite = MountOption::Kind::Sync;
+            break;
+        default:
+            paired = false;
+            break;
         }
         if (!paired) {
             continue;
@@ -1915,7 +1946,6 @@ std::expected<void, std::string> check_option_conflicts(const Config &config) {
     }
     return {};
 }
-
 
 // The fuser constants outside the namespace (non-inline, so that their
 // symbols are not uniqued/internal and serve the other translation units).
