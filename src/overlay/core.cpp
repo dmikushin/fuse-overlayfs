@@ -390,6 +390,159 @@ OverlayFs::OverlayFs(OverlayConfig config_in, std::vector<OvlLayer> layers_in, i
                                                  trash_layer_paths(config), config.git_dir)),
       busy(std::move(busy_in)) {}
 
+/// Wake the trash classifier (see [`TrashShared::notify`]), starting its
+/// thread at the first wake (see `classifier_started`).
+void OverlayFs::trash_wake(bool recheck) {
+    if (config.trash && config.trash_max > 0) {
+        std::call_once(classifier_started, [this]() {
+            auto shared = trash_shared;
+            try {
+                std::thread t(trash_classifier, shared);
+                t.detach();
+            } catch (const std::system_error& e) {
+                LOG_ERROR(
+                    "trash: starting the classifying thread failed ({}); entries stay precious "
+                    "(never evicted)",
+                    e.what());
+            }
+        });
+    }
+    trash_shared->notify(recheck);
+}
+
+/// Try to open a file with FUSE passthrough; fall back to normal open.
+/// Reuses BackingId for the same FUSE inode (kernel requires same backing
+/// for concurrent opens of the same inode).
+/// `may_passthrough` must be false when a copy-up could still replace the
+/// file behind `ino`, see [`OverlayInner::may_passthrough`].
+void OverlayFs::reply_open_maybe_passthrough(uint64_t ino, std::shared_ptr<sys::UniqueFd> fd,
+                                             bool may_passthrough, BusyHold& busy_hold,
+                                             ReplyOpen reply) {
+    FopenFlags fuse_flags{};
+    if (config.timeout > 0.0) {
+        fuse_flags |= FopenFlags::FOPEN_KEEP_CACHE;
+    }
+
+    // With max_upper_bytes every data write must reach write() to be
+    // metered; a passthrough fd would write the upper behind its back.
+    if (may_passthrough && !quota::active() &&
+        passthrough_enabled.load(std::memory_order_relaxed)) {
+        // Check if we already have a BackingId for this inode (concurrent open).
+        // Use a single write lock to avoid TOCTOU race with concurrent release().
+        {
+            std::shared_ptr<BackingId> existing;
+            uint64_t fh = 0;
+            {
+                std::lock_guard<std::mutex> backings_guard(inode_backings_mutex);
+                auto it = inode_backings.find(ino);
+                if (it == inode_backings.end()) {
+                    existing = nullptr;
+                } else {
+                    fh = next_fh.fetch_add(1, std::memory_order_relaxed);
+                    existing = it->second.first;
+                    it->second.second += 1;
+                }
+            }
+            if (existing) {
+                busy_hold.keep();
+                {
+                    std::lock_guard<std::mutex> f_guard(open_files_mutex);
+                    open_files[fh] = std::move(fd);
+                }
+                {
+                    std::lock_guard<std::mutex> m_guard(fh_to_ino_mutex);
+                    fh_to_ino[fh] = ino;
+                }
+                LOG_DEBUG("open: reusing passthrough for fh={}, ino={}", fh, ino);
+                // FOPEN_KEEP_CACHE is incompatible with passthrough
+                reply.opened_passthrough(FileHandle(fh), FopenFlags{}, *existing);
+                return;
+            }
+        }
+
+        // Create a new BackingId for this inode.
+        auto backing = reply.open_backing(fd->as_raw_fd());
+        if (backing) {
+            const uint64_t fh = next_fh.fetch_add(1, std::memory_order_relaxed);
+            std::shared_ptr<BackingId> backing_id = std::make_shared<BackingId>(std::move(*backing));
+
+            // Re-check under lock: another thread may have inserted a
+            // backing for this inode between our check above and now.
+            std::shared_ptr<BackingId> chosen;
+            bool raced = false;
+            {
+                std::lock_guard<std::mutex> backings_guard(inode_backings_mutex);
+                auto it = inode_backings.find(ino);
+                if (it != inode_backings.end()) {
+                    // Another thread won the race -- reuse its backing and
+                    // discard the one we just created (it drops on scope exit).
+                    it->second.second += 1;
+                    chosen = it->second.first;
+                    raced = true;
+                } else {
+                    inode_backings[ino] = std::pair<std::shared_ptr<BackingId>, size_t>(backing_id, 1);
+                    chosen = backing_id;
+                }
+            }
+            // Rust drops the backings write guard before touching the open
+            // handles (drop(backings)); the three mutexes are never nested.
+            busy_hold.keep();
+            {
+                std::lock_guard<std::mutex> m_guard(fh_to_ino_mutex);
+                fh_to_ino[fh] = ino;
+            }
+            {
+                std::lock_guard<std::mutex> f_guard(open_files_mutex);
+                open_files[fh] = std::move(fd);
+            }
+            if (raced) {
+                LOG_DEBUG("open: race resolved, reusing passthrough for fh={}, ino={}", fh, ino);
+            } else {
+                LOG_DEBUG("open: using passthrough for fh={}, ino={}", fh, ino);
+            }
+            reply.opened_passthrough(FileHandle(fh), FopenFlags{}, *chosen);
+            return;
+        }
+        // Passthrough not supported at runtime, disable for future opens
+        LOG_INFO("passthrough disabled at runtime: {}", backing.error());
+        passthrough_enabled.store(false, std::memory_order_relaxed);
+        STAT_PASSTHROUGH.store(false, std::memory_order_relaxed);
+    }
+
+    const uint64_t fh = alloc_fh(std::move(fd), busy_hold);
+    reply.opened(FileHandle(fh), fuse_flags);
+}
+
+/// The size of the upper-layer file behind NODE_ID (0 when it has none).
+uint64_t OverlayFs::upper_size(const OverlayInner& inner, NodeId node_id) const {
+    if (!config.upperdir) {
+        return 0;
+    }
+    const std::string path = inner.node_path(node_id);
+    const std::string_view rel = trim_rel(path);
+    std::string full(*config.upperdir);
+    if (!full.empty() && full.back() != '/') {
+        full.push_back('/');
+    }
+    full.append(rel);
+    auto m = sys::stdfs::symlink_metadata(full);
+    if (!m) {
+        return 0;
+    }
+    return static_cast<uint64_t>(m->st_size);
+}
+
+bool OverlayFs::upper_file(const OverlayInner& inner, NodeId node_id) const {
+    if (!config.trash) {
+        return false;
+    }
+    if (!inner.upper_layer().has_value()) {
+        return false;
+    }
+    const OvlNode* n = inner.nodes.get(node_id);
+    return n != nullptr && n->layer_idx == 0 && !n->is_dir();
+}
+
 std::chrono::nanoseconds OverlayFs::timeout() const {
     return fuse::secs_f64(config.timeout); // Duration::from_secs_f64
 }
