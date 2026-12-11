@@ -459,6 +459,10 @@ uint64_t measure(const std::vector<std::string> &roots) {
         }
         // Rust: for e in rd.flatten() { let Ok(m) = e.metadata() else { continue }; ... }
         for (const auto &entry : *rd) {
+            // Rust: let Ok(m) = e.metadata() else { continue };
+            if (!entry.metadata) {
+                continue;
+            }
             const struct stat &m = *entry.metadata;
             if (S_ISDIR(m.st_mode)) {
                 stack.push_back(entry.path);
