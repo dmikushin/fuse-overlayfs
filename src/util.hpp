@@ -25,6 +25,14 @@ std::string from_utf8_lossy(std::string_view bytes);
 std::string rust_debug(std::string_view s);
 std::string rust_debug(const std::string &s);
 
+/// Rust: `{:?}` on an `OsStr` / `OsString`, which is NOT `{:?}` on a `&str`:
+/// valid UTF-8 is escaped by char::escape_debug as usual, but every byte that
+/// is not part of a well-formed sequence is printed as `\\xNN` with UPPERCASE
+/// hex, one escape per byte (`0xED 0xA0 0x80` -> `\\xED\\xA0\\x80`), where the
+/// str form would emit one U+FFFD for the whole malformed subsequence.
+/// Measured against rustc: see oracle-rust/osstr_corpus.txt.
+std::string rust_debug_os_str(std::string_view bytes);
+
 /// Rust: `{:?}` on a `Vec<String>` / `Vec<&str>`: `["a", "b"]`, `[]` when empty.
 std::string rust_debug(const std::vector<std::string> &v);
 std::string rust_debug(const std::vector<std::string_view> &v);
@@ -52,6 +60,8 @@ Dbg dbg(const std::string &s);
 Dbg dbg(const std::vector<std::string> &v);
 Dbg dbg(const std::vector<std::string_view> &v);
 Dbg dbg(const std::optional<std::string> &v);
+/// Rust `{:?}` on an `OsStr`; see rust_debug_os_str.
+Dbg dbg_os(std::string_view bytes);
 
 /// Rust: `u64::next_multiple_of` (0 stays 0).  `mult` must not be 0; Rust
 /// panics there, this returns `value`.
