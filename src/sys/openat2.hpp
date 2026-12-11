@@ -76,8 +76,8 @@ std::expected<UniqueFd, FsError> open_trusted(std::string_view path, int flags, 
 /// then `mknodat(fd_for_a/b, "c", ...)`.
 ///
 /// C++: the returned basename is a view into `path`, exactly as in Rust.
-std::pair<std::optional<SafeFd>, std::string_view> open_parent_safe(int dirfd,
-                                                                    std::string_view path);
+std::expected<std::pair<std::optional<SafeFd>, std::string_view>, FsError>
+open_parent_safe(int dirfd, std::string_view path);
 
 /// Like `open_parent_safe` but also converts the basename to CString.
 ///

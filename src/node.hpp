@@ -30,49 +30,17 @@
 #include <variant>
 #include <vector>
 
+// C++: node.rs names fuser::INodeNo (fuser::INodeNo::ROOT in forget()); the
+// adapter (owner: glue) declares it.
+#include "fuse/fuse.hpp"
 // Filesystem error type (owner: leaf).
 #include "error.hpp"
-// UniqueFd (owner: sysa).
-#include "sys/mod.hpp"
-
-// C++: fuser::INodeNo and fuser::FileHandle, used by this file as plain
-// numbers. The adapter (src/fuse/fuse.hpp, owner: glue) publishes them under
-// ovl::fuse; until it does, they are declared here, as in fuser 0.17
-// (registry fuser-0.17.0/src/ll/request.rs:81 and :133). node.rs itself
-// includes no fuse header and refers to them through the crate's `use` list.
-// Remove this block once "fuse/fuse.hpp" is available.
-namespace ovl::fuse {
-struct INodeNo {
-    uint64_t ino = 0;
-
-    constexpr INodeNo() = default;
-    constexpr explicit INodeNo(uint64_t value) : ino(value) {}
-
-    /// Filesystem root inode number. C++: Rust's const INodeNo(1), an
-    /// associated constant; C++ needs the static data member to be complete.
-    static const INodeNo ROOT;
-
-    constexpr operator uint64_t() const { return ino; }
-    friend constexpr bool operator==(INodeNo a, INodeNo b) { return a.ino == b.ino; }
-};
-struct FileHandle {
-    uint64_t fh = 0;
-
-    constexpr FileHandle() = default;
-    constexpr explicit FileHandle(uint64_t value) : fh(value) {}
-
-    constexpr operator uint64_t() const { return fh; }
-    friend constexpr bool operator==(FileHandle a, FileHandle b) { return a.fh == b.fh; }
-};
-inline constexpr INodeNo INodeNo::ROOT{1};
-
-} // namespace ovl::fuse
 
 namespace ovl {
 
 /// Opaque handle for a node in the arena. Never zero.
-/// C++: Rust derives Debug, Clone, Copy, PartialEq, Eq, Hash; the hash is the
-/// std::hash specialization right below (declared, defined in node.cpp).
+/// C++: Rust derives Debug, Clone, Copy, PartialEq, Eq, Hash; the hash is
+/// FxHash below (the Rust maps keyed by a NodeId take it as hasher).
 struct NodeId {
     uint64_t value = 0;
 
@@ -174,10 +142,9 @@ extern std::atomic<bool> STAT_PASSTHROUGH;
 // valid while the node sits in its slot, whatever the map does to its buckets
 // (OvlNode holds move-only child maps, and a lookup or insertion elsewhere
 // must not relocate the node a caller is looking at).
-// NodeIds are allocated from a free-list of vacated slots, never from a
-// per-insertion counter: a Rust HashMap stack cannot hand out a duplicate key,
-// and neither does this arena. The list is a stack, so of two ids vacant at
-// once the later-vacated one is reused first.
+// Ids come from a monotonic counter and are never reused: overlay's
+// lookup_node_id breaks ties between live nodes of one hardlink group by the
+// smallest NodeId, so a reused id would reorder that choice.
 class NodeArena {
 public:
     NodeArena();
@@ -203,7 +170,6 @@ public:
 
 private:
     std::unordered_map<NodeId, std::unique_ptr<OvlNode>, FxHash<NodeId>> map;
-    std::vector<NodeId> free_slots;
     uint64_t next_id = 1;
 };
 
@@ -272,6 +238,8 @@ public:
     OvlNode(const OvlNode &) = delete;
     OvlNode &operator=(const OvlNode &) = delete;
 
+    // C++: a moved-from node is never read (Rust cannot observe one either);
+    // it only exists long enough to reach NodeArena::insert.
     OvlNode(OvlNode &&) = default;
     OvlNode &operator=(OvlNode &&) = default;
 
@@ -352,7 +320,7 @@ public:
 
     /// Increment the lookup count for a FUSE inode.
     /// Uses atomic operation, safe to call under read lock.
-    void inc_lookup(const InodeKey &key);
+    void inc_lookup(const InodeKey &key) const;
 
     /// Process a FUSE forget: decrement lookup count and free if zero.
     bool forget(uint64_t fuse_ino, uint64_t nlookup);
@@ -362,7 +330,9 @@ private:
     /// its own FUSE inode.  Mirrors kernel overlayfs which breaks hardlinks
     /// on copy-up.
     std::optional<std::pair<uint64_t, InodeKey>>
-    register_broken_hardlink(NodeId node_id, InodeKey _real_key, uint32_t mode);
+    // C++: the Rust parameter `_real_key: InodeKey` is unused there too; a
+    // parameter name is not kept because -Wunused-parameter would fire.
+    register_broken_hardlink(NodeId node_id, InodeKey, uint32_t mode);
 
     /// Map from (ino, dev) key to a heap-allocated OvlIno.
     std::unordered_map<InodeKey, std::unique_ptr<OvlIno>, FxHash<InodeKey>> table;
