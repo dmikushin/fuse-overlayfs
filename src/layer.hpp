@@ -43,13 +43,13 @@ namespace layer {
 /// Returns the vector of all layers, the upper one (when present) first.
 // C++: Rust returns `Result<Vec<OvlLayer>, String>`; the error is a message
 // main prints as `fuse-overlayfs: <message>`, so it stays a std::string.
-std::expected<std::vector<OvlLayer>, std::string> init_layers(
-    std::string_view lowerdir, std::optional<std::string_view> upperdir,
-    int nfs_filehandles_config, int xattr_permissions);
+std::expected<std::vector<OvlLayer>, std::string>
+init_layers(std::string_view lowerdir, std::optional<std::string_view> upperdir,
+            int nfs_filehandles_config, int xattr_permissions);
 
 /// Check if all layers share the same device, enabling inode passthrough.
 bool all_same_device(const std::vector<OvlLayer> &layers);
 
-}  // namespace layer
+} // namespace layer
 
-}  // namespace ovl
+} // namespace ovl

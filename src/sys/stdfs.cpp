@@ -128,7 +128,7 @@ std::expected<void, int> remove_dir_all_dir(const std::string &path) {
     // behind. Collecting first keeps the result std::fs::remove_dir_all
     // promises, an empty directory removed; the outward behaviour (errors,
     // missing path accepted) is unchanged.
-    std::vector<std::pair<std::string, uint8_t>> names;
+    std::vector<std::string> names;
     {
         auto stream = DirStream::from_fd(UniqueFd(raw));
         if (!stream) {
@@ -142,11 +142,10 @@ std::expected<void, int> remove_dir_all_dir(const std::string &path) {
             if (entry->name == "." || entry->name == "..") {
                 continue;
             }
-            names.emplace_back(entry->name, entry->dtype);
+            names.push_back(entry->name);
         }
     }
-    for (const auto &[name, dtype] : names) {
-        (void)dtype;
+    for (const auto &name : names) {
         std::string child = path + "/" + name;
         // remove_dir_all decides for itself: a directory is emptied and removed,
         // anything else is unlinked. Calling the emptying helper here instead
