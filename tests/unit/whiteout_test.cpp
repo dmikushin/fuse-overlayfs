@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Behavioural tests of src/whiteout.cpp on a real directory tree: they are not
+// ports of Rust #[test]s (whiteout.rs has none), they exist because the whiteout
+// code is otherwise only exercised through a live FUSE mount at P4.
+//
+// The tree is opened through copyup's DirectAccess, so the tests also run the
+// same openat2 path the daemon uses. Unprivileged, mknod of a char device fails
+// with EPERM and the code must fall back to the .wh.<name> file; privileged, the
+// char device is created. Both outcomes are accepted where the Rust leaves the
+// choice to the kernel.
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdlib>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+
+#include <gtest/gtest.h>
+
+#include "direct.hpp"
+#include "sys/fs.hpp"
+#include "whiteout.hpp"
+#include "xattr.hpp"
+
+namespace {
+
+class TempDir {
+public:
+    TempDir() {
+        std::string tmpl = "/dev/shm/ovl-whiteout-XXXXXX";
+        if (::mkdtemp(tmpl.data()) == nullptr) {
+            throw std::runtime_error("mkdtemp failed");
+        }
+        path_ = tmpl;
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+    TempDir(const TempDir &) = delete;
+    TempDir &operator=(const TempDir &) = delete;
+
+    const std::string &path() const { return path_; }
+    std::string child(const std::string &name) const { return path_ + "/" + name; }
+
+private:
+    std::string path_;
+};
+
+bool is_char_whiteout(const std::string &path) {
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0) {
+        return false;
+    }
+    return (st.st_mode & S_IFMT) == S_IFCHR && major(st.st_rdev) == 0 && minor(st.st_rdev) == 0;
+}
+
+} // namespace
+
+TEST(Whiteout, test_create_whiteout_falls_back_to_wh_file) {
+    TempDir dir;
+    ASSERT_EQ(::mkdir(dir.child("sub").c_str(), 0700), 0);
+
+    ovl::DirectAccess ds;
+    ASSERT_TRUE(ds.load_data_source(dir.path()).has_value());
+
+    // can_mknod = false: the Rust code must create .wh.<name> directly.
+    ASSERT_TRUE(ovl::whiteout::create_whiteout(ds.root_fd(), "sub", "gone", false).has_value());
+    EXPECT_TRUE(std::filesystem::exists(dir.child("sub/.wh.gone")));
+    EXPECT_FALSE(std::filesystem::exists(dir.child("sub/gone")));
+}
+
+TEST(Whiteout, test_create_whiteout_with_mknod_creates_a_char_device_or_falls_back) {
+    TempDir dir;
+    ASSERT_EQ(::mkdir(dir.child("sub").c_str(), 0700), 0);
+
+    ovl::DirectAccess ds;
+    ASSERT_TRUE(ds.load_data_source(dir.path()).has_value());
+
+    ASSERT_TRUE(ovl::whiteout::create_whiteout(ds.root_fd(), "sub", "gone", true).has_value());
+    // Either the kernel overlayfs form (char device 0,0) or, unprivileged, the
+    // .wh. form -- exactly the Rust fallback.
+    const bool device = is_char_whiteout(dir.child("sub/gone"));
+    const bool wh_file = std::filesystem::exists(dir.child("sub/.wh.gone"));
+    EXPECT_TRUE(device || wh_file);
+
+    // Creating it twice succeeds in both forms (EEXIST is resolved when the
+    // existing entry is already a whiteout).
+    EXPECT_TRUE(ovl::whiteout::create_whiteout(ds.root_fd(), "sub", "gone", true).has_value());
+}
+
+TEST(Whiteout, test_delete_whiteout_removes_both_forms) {
+    TempDir dir;
+    ASSERT_EQ(::mkdir(dir.child("sub").c_str(), 0700), 0);
+
+    ovl::DirectAccess ds;
+    ASSERT_TRUE(ds.load_data_source(dir.path()).has_value());
+
+    ASSERT_TRUE(ovl::whiteout::create_whiteout(ds.root_fd(), "sub", "gone", false).has_value());
+    ASSERT_TRUE(
+        ovl::whiteout::delete_whiteout(ds.root_fd(), std::nullopt, "sub", "gone").has_value());
+    EXPECT_FALSE(std::filesystem::exists(dir.child("sub/.wh.gone")));
+
+    // Deleting a whiteout that is not there is not an error (ENOENT of the .wh.
+    // file is accepted), which is what copyup relies on.
+    EXPECT_TRUE(
+        ovl::whiteout::delete_whiteout(ds.root_fd(), std::nullopt, "sub", "gone").has_value());
+}
+
+TEST(Whiteout, test_is_directory_opaque_detects_the_sentinel) {
+    TempDir dir;
+    ASSERT_EQ(::mkdir(dir.child("plain").c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(dir.child("opq").c_str(), 0700), 0);
+    ASSERT_EQ(::close(::open(dir.child("opq/.wh..wh..opq").c_str(), O_CREAT | O_WRONLY, 0700)), 0);
+
+    ovl::DirectAccess ds;
+    ASSERT_TRUE(ds.load_data_source(dir.path()).has_value());
+
+    const auto plain = ovl::whiteout::is_directory_opaque(ds, "plain");
+    ASSERT_TRUE(plain.has_value());
+    EXPECT_FALSE(*plain);
+
+    const auto opq = ovl::whiteout::is_directory_opaque(ds, "opq");
+    ASSERT_TRUE(opq.has_value());
+    EXPECT_TRUE(*opq);
+}
+
+TEST(Whiteout, test_set_fd_opaque_creates_the_sentinel) {
+    TempDir dir;
+    ASSERT_EQ(::mkdir(dir.child("d").c_str(), 0700), 0);
+
+    ovl::DirectAccess ds;
+    ASSERT_TRUE(ds.load_data_source(dir.path()).has_value());
+
+    // Open the directory read-only: fsetxattr needs a real file description,
+    // an O_PATH fd answers EBADF (the daemon passes the dirfd it already holds).
+    auto opened = ovl::sys::safe_openat(ds.root_fd(), "d", O_RDONLY | O_DIRECTORY, 0);
+    ASSERT_TRUE(opened.has_value());
+
+    // Even where the privileged xattr is refused, the .wh..wh..opq sentinel is
+    // created and the call reports success (Rust: `opq_result.is_ok() ||
+    // xattr_set`).
+    EXPECT_TRUE(ovl::whiteout::set_fd_opaque(opened->as_raw_fd()).has_value());
+    EXPECT_TRUE(std::filesystem::exists(dir.child("d/.wh..wh..opq")));
+}
+
+TEST(Whiteout, test_delete_whiteout_rejects_names_with_nul) {
+    TempDir dir;
+    ovl::DirectAccess ds;
+    ASSERT_TRUE(ds.load_data_source(dir.path()).has_value());
+
+    // Rust: cstr_bytes returns EINVAL for a name holding a NUL byte.
+    const std::string_view bad("a\0b", 3);
+    const auto removed = ovl::whiteout::delete_whiteout(ds.root_fd(), std::nullopt, ".", bad);
+    ASSERT_FALSE(removed.has_value());
+    EXPECT_EQ(removed.error().err, EINVAL);
+}

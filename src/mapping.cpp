@@ -6,6 +6,7 @@
 #include "mapping.hpp"
 
 #include <charconv>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -59,7 +60,7 @@ std::optional<uint32_t> read_proc_id(std::string_view path) {
     return parse_u32(std::string_view(text).substr(begin, end - begin + 1));
 }
 
-}  // namespace
+} // namespace
 
 OverflowIds OverflowIds::read() {
     OverflowIds ids;
@@ -71,8 +72,9 @@ OverflowIds OverflowIds::read() {
 std::expected<std::vector<IdMapping>, std::string> parse_mappings(std::string_view s) {
     // Rust echoes the whole input string in every error message.
     const std::string spec(s);
+    // Rust: `format!("invalid mapping specified: {}", s)`.
     const auto invalid = [&spec]() {
-        return std::unexpected("invalid mapping specified: " + spec);
+        return std::unexpected(std::format("invalid mapping specified: {}", spec));
     };
 
     // Rust: `s.split(':').filter(|p| !p.is_empty())`.
@@ -137,4 +139,4 @@ uint32_t find_mapping(uint32_t id, const std::vector<IdMapping> &mappings, bool 
     return overflow_id;
 }
 
-}  // namespace ovl::mapping
+} // namespace ovl::mapping

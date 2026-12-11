@@ -302,6 +302,11 @@ private:
 class BusyLock {
 public:
     explicit BusyLock(std::optional<sys::UniqueFd> fd);
+    /// C++: Rust moves a `BusyLock` into OverlayFs::new by value; main builds
+    /// it from the opened .busy descriptor. A move carries the fd and the
+    /// handle count (a moved-from lock holds no fd).
+    BusyLock(BusyLock&& other) noexcept;
+    BusyLock& operator=(BusyLock&&) = delete;
 
     /// Count one more open handle, taking the lock at the 0 to 1
     /// transition. The returned hold is handed to alloc_fh/alloc_dh, or
@@ -573,12 +578,6 @@ public:
     OverlayFs(OverlayConfig config, std::vector<OvlLayer> layers, int workdir_fd,
               std::shared_ptr<NotifierSlot> notifier, BusyLock busy);
 
-    // C++: Rust `self.inner`: RwLock<OverlayInner> is ovl::RwLock<OverlayInner>
-    // (src/sync.hpp). `self.inner.read()` / `self.inner.write()` are
-    // `inner.read()` / `inner.write()`; a guard gives `->` to the members and
-    // unlocks at scope exit, like the Rust guard.
-    ovl::RwLock<OverlayInner> inner;
-
     std::chrono::nanoseconds timeout() const;
 
     /// Allocate a file handle and store the fd.
@@ -837,6 +836,16 @@ public:
 
     OverlayConfig config;
 
+    // C++: Rust `self.inner`: RwLock<OverlayInner> is ovl::RwLock<OverlayInner>
+    // (src/sync.hpp). `self.inner.read()` / `self.inner.write()` are
+    // `inner.read()` / `inner.write()`; a guard gives `->` to the members and
+    // unlocks at scope exit, like the Rust guard. The Rust field order is
+    // config, inner, open_files, next_fh, ...; member order is construction
+    // order, so it is kept.
+    // C++: mutable, because Rust's `&self` methods (protect_state, upper_size,
+    // ...) call RwLock::read(), which is non-const on our side.
+    mutable ovl::RwLock<OverlayInner> inner;
+
     /// Open file handles, separated from inner for concurrent I/O.
     mutable std::mutex open_files_mutex;
     std::unordered_map<uint64_t, std::shared_ptr<sys::UniqueFd>> open_files; // open_files_mutex
@@ -1056,6 +1065,10 @@ ProtectState protect_walk(const std::vector<std::string_view>& pat,
 /// wait for it. nullopt: the Rust Err(()), .git unreadable now: retried.
 std::optional<GitdirState> trash_gitdir(const std::vector<std::string>& layers,
                                         std::string_view mountpoint);
+
+/// Rust `Path::starts_with`: whether PATH has BASE as its leading component
+/// sequence (whole components only: "/m/wx" does not start with "/m/w").
+bool path_starts_with(std::string_view path, std::string_view base);
 
 /// Whether PATH, with its symlinks resolved, is MOUNT or below it, decided
 /// without ever looking anything up inside MOUNT: components are resolved

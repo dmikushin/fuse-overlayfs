@@ -28,13 +28,16 @@ void expect_cases(const std::vector<Case> &cases, std::string (*fn)(std::string_
     }
 }
 
-}  // namespace
+} // namespace
 
 TEST(Util, test_from_utf8_lossy_matches_rust) {
     // Rust: String::from_utf8_lossy
     const std::vector<Case> cases{
         {"a\xFF", "a\xEF\xBF\xBD"},
-        {"\xFF" "b", "\xEF\xBF\xBD" "b"},
+        {"\xFF"
+         "b",
+         "\xEF\xBF\xBD"
+         "b"},
         {"\xC3(", "\xEF\xBF\xBD("},
         // An overlong pair and a surrogate are invalid byte by byte, so each
         // byte gets its own U+FFFD, exactly as Rust's error_len decides.
@@ -66,7 +69,10 @@ TEST(Util, test_is_valid_utf8) {
 TEST(Util, test_rust_debug_str_matches_rust) {
     // Rust: {:?} on a &str / String
     const std::vector<Case> cases{
-        {"a\xFF" "b", "\"a\xEF\xBF\xBD" "b\""},
+        {"a\xFF"
+         "b",
+         "\"a\xEF\xBF\xBD"
+         "b\""},
         {"a\"b", "\"a\\\"b\""},
         {"a\\b", "\"a\\\\b\""},
         {std::string_view("\x00", 1), "\"\\0\""},
@@ -92,7 +98,9 @@ TEST(Util, test_rust_debug_os_str_matches_rust) {
         {"\xED\xA0\x80", "\"\\xED\\xA0\\x80\""},
         {"\xF4\x90\x80\x80", "\"\\xF4\\x90\\x80\\x80\""},
         {"a\"b", "\"a\\\"b\""},
-        {"a\xFF" "b", "\"a\\xFFb\""},
+        {"a\xFF"
+         "b",
+         "\"a\\xFFb\""},
         {"\xC2\xA9", "\"\xC2\xA9\""},
         {std::string_view("\x00", 1), "\"\\0\""},
         {"\xC2\x85", "\"\\u{85}\""},

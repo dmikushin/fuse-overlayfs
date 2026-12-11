@@ -147,13 +147,23 @@ std::expected<void, int> remove_dir_all_dir(const std::string &path) {
     }
     for (const auto &name : names) {
         std::string child = path + "/" + name;
-        // remove_dir_all decides for itself: a directory is emptied and removed,
-        // anything else is unlinked. Calling the emptying helper here instead
-        // left the child directory itself in place, and the parent then failed
-        // rmdir with ENOTEMPTY (measured).
-        auto removed = remove_dir_all(child);
-        if (!removed) {
+        // The child's own type, by lstat and not by d_type (DT_UNKNOWN on some
+        // filesystems): a directory is emptied and removed, everything else --
+        // a symlink included -- is unlinked. Calling remove_dir_all on the child
+        // would now fail ENOTDIR for a plain file, which is what
+        // std::fs::remove_dir_all does at the top level; and calling only the
+        // emptying helper left the child directory itself behind, so the parent
+        // failed rmdir with ENOTEMPTY (both measured).
+        auto st = symlink_metadata(child);
+        if (!st) {
             // An entry removed by someone else in the meantime is not an error.
+            if (st.error() == ENOENT) {
+                continue;
+            }
+            return std::unexpected(st.error());
+        }
+        auto removed = S_ISDIR(st->st_mode) ? remove_dir_all(child) : remove_file(child);
+        if (!removed) {
             if (removed.error() == ENOENT) {
                 continue;
             }
@@ -258,15 +268,24 @@ std::expected<void, int> remove_dir(std::string_view path) {
 std::expected<void, int> remove_dir_all(std::string_view path) {
     auto st = symlink_metadata(path);
     if (!st) {
-        if (st.error() == ENOENT) {
-            return {};
-        }
+        // Measured on rustc: std::fs::remove_dir_all of a missing path is
+        // Err(NotFound), not Ok -- "tree again" below returns code 2. The trash
+        // eviction call site (overlay.rs:5887) takes a different arm on Ok, so
+        // this must not be swallowed.
         return std::unexpected(st.error());
     }
-    // Rust's remove_dir_all unlinks a path that is not a directory (a symlink to
-    // one included) instead of failing with ENOTDIR.
-    if (!S_ISDIR(st->st_mode)) {
+    // Measured on rustc, the three non-directory cases:
+    //   a symlink (to a directory or dangling) -> Ok, only the link is removed,
+    //     the target survives;
+    //   a regular file -> Err(NotADirectory) code 20, the file SURVIVES.
+    // So a symlink is unlinked here, and anything else that is not a directory
+    // is ENOTDIR. Never unlink a non-directory in this function: that would
+    // delete a file Rust refuses to touch.
+    if (S_ISLNK(st->st_mode)) {
         return remove_file(path);
+    }
+    if (!S_ISDIR(st->st_mode)) {
+        return std::unexpected(ENOTDIR);
     }
     auto c = cpath(path);
     if (!c) {
@@ -403,9 +422,12 @@ std::expected<std::vector<DirEntry>, int> read_dir(std::string_view path) {
         } else {
             item.path = std::string(path) + "/" + entry->name;
         }
-        // Rust's DirEntry::metadata() runs lstat on the entry -- it must not
-        // traverse a symlink the entry points at -- when the caller asks; here
-        // the whole listing is resolved at once. A caller that asked for every
+        // Resolved with symlink_metadata (lstat on the full path), which is what
+        // Rust's DirEntry::metadata() does -- it must not traverse a symlink the
+        // entry points at. Measured: for a symlink to a longer file Rust gives
+        // is_symlink with the link's own length, and stat(2) gave the target's.
+        // Rust resolves lazily, when the caller asks; here it is resolved once
+        // per entry while the listing is built. A caller that asked for every
         // entry's metadata, as the Rust call sites did, sees the same results.
         auto st = symlink_metadata(item.path);
         if (st) {
