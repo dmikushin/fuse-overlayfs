@@ -177,8 +177,12 @@ void OverlayInner::load_dir_impl(NodeId parent_id, std::string_view path,
         }
 
         while (auto entry = (*dir)->next_entry()) {
-            if (entry->name == "." || entry->name == ".." ||
-                entry->name == xattr::OPAQUE_WHITEOUT) {
+            // C++: the name is a std::string and OPAQUE_WHITEOUT is a
+            // std::string_view; comparing the two needs a std::string/string_view
+            // operator that is not portable across standard libraries, so the
+            // comparison is made between two views.
+            const std::string_view entry_name = entry->name;
+            if (entry_name == "." || entry_name == ".." || entry_name == xattr::OPAQUE_WHITEOUT) {
                 continue;
             }
 
