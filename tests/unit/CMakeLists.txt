@@ -1,0 +1,53 @@
+# Unit tests: one executable per tests/unit/*.cpp, all linked against ovl and
+# GoogleTest, all registered with ctest.
+#
+# One binary per test file, and not one binary for all of them, because the
+# overlay translators land their .cpp in sequence: a single tests/unit/overlay_*.cpp
+# that calls an OverlayInner method whose owner has not landed yet makes the
+# whole test binary refuse to link, which would take every other agent's tests
+# down with it. With a binary per file, only that file's tests are missing and
+# everything else keeps running. `ctest --preset default` is unchanged.
+#
+# The owner of a translated module adds tests/unit/<module>_test.cpp and its
+# TEST() cases are picked up here without editing this file: the glob below is
+# CONFIGURE_DEPENDS, so CMake re-runs and re-globs when a file is added.
+# Do not define main() in a _test.cpp file; GTest::gtest_main provides it.
+#
+# `cmake --build build --target unit_tests` still builds all of them: unit_tests
+# is a custom target that depends on every per-file executable.
+
+file(GLOB OVL_UNIT_TESTS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
+list(FILTER OVL_UNIT_TESTS EXCLUDE REGEX "/all_headers\\.cpp$")
+list(SORT OVL_UNIT_TESTS)
+
+add_custom_target(unit_tests)
+
+if(NOT TARGET GTest::gtest_main)
+    message(STATUS "unit_tests: GoogleTest target absent, skipped")
+    return()
+endif()
+
+if(NOT OVL_UNIT_TESTS)
+    message(STATUS "unit_tests: no tests/unit/*.cpp yet, skipped")
+    return()
+endif()
+
+include(GoogleTest)
+
+foreach(test_source IN LISTS OVL_UNIT_TESTS)
+    get_filename_component(test_stem "${test_source}" NAME_WE)
+    set(test_target "unit_${test_stem}")
+
+    add_executable(${test_target} "${test_source}")
+    target_include_directories(${test_target} PRIVATE "${CMAKE_SOURCE_DIR}")
+    target_link_libraries(${test_target} PRIVATE ovl GTest::gtest GTest::gtest_main)
+    set_target_properties(${test_target} PROPERTIES
+                          RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    add_dependencies(unit_tests ${test_target})
+
+    # The test list is discovered from the built binary, so a TEST() that fails
+    # to register is a build-level error and not a silent zero-test pass.
+    gtest_discover_tests(${test_target}
+                         DISCOVERY_TIMEOUT 60
+                         TEST_LIST "${CMAKE_BINARY_DIR}/${test_target}.list")
+endforeach()

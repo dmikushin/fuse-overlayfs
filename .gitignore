@@ -1,2 +1,5 @@
 /target/
 .cargo/
+
+# CMake build tree (preset `default` puts it at build/).
+/build/
