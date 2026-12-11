@@ -113,9 +113,12 @@ struct DirEntry {
     /// lstat, unreadable parent) keeps its error here rather than failing the
     /// whole listing, so a caller translates Rust's
     /// `let Ok(m) = e.metadata() else { continue }` directly. Every caller MUST
-    /// test has_value() before dereferencing: `*metadata` on the error state is
-    /// undefined and quota.cpp was calling it that way.
+    /// test the result before dereferencing: `*metadata` on the error state is
+    /// undefined, and quota.cpp was doing exactly that. ok() exists so the check
+    /// reads as one: `if (!entry.ok()) { continue; }`.
     std::expected<struct ::stat, int> metadata;
+
+    bool ok() const { return metadata.has_value(); }
 };
 
 /// std::fs::read_dir: every entry except "." and ".." (Rust's ReadDir skips
