@@ -19,9 +19,6 @@ namespace {
 // C++: <fcntl.h> defines MAX_HANDLE_SZ as a macro (128), so the constant has its own name.
 constexpr size_t RAW_HANDLE_SZ = 128;
 
-// FsError::last(): the errno of the call that just failed, EIO if errno is unset.
-FsError last_error() { return FsError(errno); }
-
 } // namespace
 
 /// Call name_to_handle_at to get a file handle for the given path.
@@ -55,7 +52,7 @@ std::expected<FileHandle, FsError> name_to_handle_at(int dirfd, std::string_view
                                   reinterpret_cast<struct file_handle *>(&fh), &mount_id, flags);
 
     if (ret < 0) {
-        return std::unexpected(last_error());
+        return std::unexpected(FsError::last());
     }
 
     size_t bytes = (size_t)fh.handle_bytes;
