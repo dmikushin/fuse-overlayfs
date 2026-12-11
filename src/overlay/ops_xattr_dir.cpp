@@ -38,7 +38,9 @@ namespace {
 
 // The bytes of a `Vec<u8>` as a string view (paths and names are raw bytes end
 // to end, PLAN.md section 2).
-std::string_view bytes(const std::vector<char> &v) { return std::string_view(v.data(), v.size()); }
+std::string_view bytes(const std::vector<uint8_t> &v) {
+    return std::string_view(reinterpret_cast<const char *>(v.data()), v.size());
+}
 
 // One element of the `Vec<_>` that readdirplus collects while it still holds
 // the directory lock: Rust's `(i, name, ino, mode, attr, node_id)` tuple.
@@ -225,8 +227,8 @@ void OverlayFs::getxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
     }
 
     if (size == 0) {
-        std::vector<char> buf(65536, 0);
-        auto s = layer.ds->getxattr(path, *encoded, std::span<char>(buf));
+        std::vector<uint8_t> buf(65536, 0);
+        auto s = layer.ds->getxattr(path, *encoded, std::span<uint8_t>(buf));
         if (s) {
             reply.size(static_cast<uint32_t>(*s));
         } else {
@@ -234,11 +236,11 @@ void OverlayFs::getxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
         }
     } else {
         const size_t alloc_size = std::min(static_cast<size_t>(size), static_cast<size_t>(65536));
-        std::vector<char> buf(alloc_size, 0);
-        auto s = layer.ds->getxattr(path, *encoded, std::span<char>(buf));
+        std::vector<uint8_t> buf(alloc_size, 0);
+        auto s = layer.ds->getxattr(path, *encoded, std::span<uint8_t>(buf));
         if (s) {
             buf.resize(*s);
-            reply.data(bytes(buf));
+            reply.data(buf);
         } else {
             reply.error(fuse::Errno::from_i32(s.error().err));
         }
@@ -267,9 +269,9 @@ void OverlayFs::listxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, uin
         return;
     }
     const OvlLayer &layer = *node_layer->second;
-    std::vector<char> buf(
+    std::vector<uint8_t> buf(
         size == 0 ? 65536 : std::min(static_cast<size_t>(size), static_cast<size_t>(65536)), 0);
-    auto s = layer.ds->listxattr(path, std::span<char>(buf));
+    auto s = layer.ds->listxattr(path, std::span<uint8_t>(buf));
     if (s) {
         buf.resize(*s);
         const std::string filtered =
@@ -492,9 +494,14 @@ void OverlayFs::releasedir(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*
     const uint64_t fh_u64 = static_cast<uint64_t>(fh);
     LOG_DEBUG("releasedir(fh={})", fh_u64);
     // C++: `self.open_dirs.write().remove(&fh).is_some()` -- erase() returns
-    // how many entries it removed.
-    std::lock_guard<std::mutex> dirs(this->open_dirs_mutex);
-    if (this->open_dirs.erase(fh_u64) > 0) {
+    // how many entries it removed, and Rust drops the lock the condition took
+    // before the block runs, so the scope ends here.
+    bool had_dir = false;
+    {
+        std::lock_guard<std::mutex> dirs(this->open_dirs_mutex);
+        had_dir = this->open_dirs.erase(fh_u64) > 0;
+    }
+    if (had_dir) {
         this->busy.closed();
     }
     reply.ok();
