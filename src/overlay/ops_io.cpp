@@ -443,7 +443,7 @@ void OverlayFs::ioctl(const Request /*req*/ &, INodeNo ino, FileHandle fh, Ioctl
     LOG_DEBUG("ioctl(ino={}, fh={}, cmd={})", static_cast<uint64_t>(ino), static_cast<uint64_t>(fh),
               cmd);
 
-    if (flags.contains(fuse::IoctlFlags::FUSE_IOCTL_COMPAT)) {
+    if (flags.contains(fuse::IoctlFlags::FUSE_IOCTL_COMPAT_)) {
         reply.error(Errno::ENOSYS_);
         return;
     }
