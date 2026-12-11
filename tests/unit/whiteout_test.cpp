@@ -27,6 +27,7 @@
 
 #include "direct.hpp"
 #include "sys/fs.hpp"
+#include "sys/xattr.hpp"
 #include "whiteout.hpp"
 #include "xattr.hpp"
 
@@ -72,10 +73,12 @@ TEST(Whiteout, test_create_whiteout_falls_back_to_wh_file) {
     ovl::DirectAccess ds;
     ASSERT_TRUE(ds.load_data_source(dir.path()).has_value());
 
-    // can_mknod = false: the Rust code must create .wh.<name> directly.
+    // can_mknod = false: the Rust code must create .wh.<name> directly, and no
+    // entry at the original name (in particular no char device).
     ASSERT_TRUE(ovl::whiteout::create_whiteout(ds.root_fd(), "sub", "gone", false).has_value());
     EXPECT_TRUE(std::filesystem::exists(dir.child("sub/.wh.gone")));
     EXPECT_FALSE(std::filesystem::exists(dir.child("sub/gone")));
+    EXPECT_FALSE(is_char_whiteout(dir.child("sub/gone")));
 }
 
 TEST(Whiteout, test_create_whiteout_with_mknod_creates_a_char_device_or_falls_back) {
@@ -150,6 +153,29 @@ TEST(Whiteout, test_set_fd_opaque_creates_the_sentinel) {
     // xattr_set`).
     EXPECT_TRUE(ovl::whiteout::set_fd_opaque(opened->as_raw_fd()).has_value());
     EXPECT_TRUE(std::filesystem::exists(dir.child("d/.wh..wh..opq")));
+
+    // Exactly one of the two namespaces holds the flag, with the value "y" of
+    // length 1: root gets trusted.overlay.opaque, a normal user gets
+    // user.overlay.opaque after trusted.* is refused with EPERM. Both were
+    // measured on this host (logs/whiteout-probe.txt in the port scratch tree).
+    const auto read_xattr = [&](std::string_view name) {
+        char value[8] = {0};
+        return ovl::sys::fgetxattr(opened->as_raw_fd(), name, reinterpret_cast<uint8_t *>(value),
+                                   sizeof(value))
+            .transform([&](size_t n) { return std::string(value, n); });
+    };
+    const auto trusted = read_xattr(ovl::xattr::PRIVILEGED_OPAQUE_XATTR);
+    const auto unprivileged = read_xattr(ovl::xattr::UNPRIVILEGED_OPAQUE_XATTR);
+    const bool root_set = trusted.has_value();
+    if (::geteuid() == 0) {
+        EXPECT_TRUE(root_set) << "root should set trusted.overlay.opaque";
+        EXPECT_FALSE(unprivileged.has_value());
+    } else {
+        EXPECT_FALSE(root_set) << "trusted.* needs CAP_SYS_ADMIN";
+        EXPECT_TRUE(unprivileged.has_value())
+            << "the EPERM fallback should set user.overlay.opaque";
+    }
+    EXPECT_EQ(root_set ? *trusted : *unprivileged, "y");
 }
 
 TEST(Whiteout, test_delete_whiteout_rejects_names_with_nul) {
