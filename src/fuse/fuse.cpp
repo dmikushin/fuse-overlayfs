@@ -47,6 +47,8 @@
 
 namespace ovl::fuse {
 
+
+
 // ---------------------------------------------------------------------------
 // Constants of fuser (lib.rs, session.rs)
 // ---------------------------------------------------------------------------
@@ -58,9 +60,9 @@ constexpr uint32_t MAX_WRITE_SIZE_VALUE = 16u * 1024u * 1024u;
 // fuser lib.rs 120-126: the INIT flags of every fuser filesystem, plus
 // FUSE_MAX_PAGES when the kernel offers it.
 InitFlags default_init_flags(InitFlags capabilities) {
-    InitFlags flags = InitFlags::FUSE_ASYNC_READ | InitFlags::FUSE_BIG_WRITES;
-    if (capabilities.contains(InitFlags::FUSE_MAX_PAGES)) {
-        flags |= InitFlags::FUSE_MAX_PAGES;
+    InitFlags flags = InitFlags::FUSE_ASYNC_READ_ | InitFlags::FUSE_BIG_WRITES_;
+    if (capabilities.contains(InitFlags::FUSE_MAX_PAGES_)) {
+        flags |= InitFlags::FUSE_MAX_PAGES_;
     }
     return flags;
 }
@@ -359,6 +361,8 @@ void ReplyAttr::error(Errno err) {
         core_->err(err);
     }
 }
+
+ReplyOpen::~ReplyOpen() = default;
 
 void ReplyOpen::opened(FileHandle fh, FopenFlags flags) {
     if (!core_) {
@@ -776,7 +780,126 @@ std::expected<BackingId, std::string> BackingId::create(fuse_req_t req, int fd) 
 // of its dispatch (request.rs 72-98)
 // ---------------------------------------------------------------------------
 
-struct AdapterOps;
+namespace {
+
+// The callbacks of fuse_lowlevel_ops (fuser request.rs 106-548). Declared here,
+// defined below the adapter state they dispatch into.
+void cb_init(void *userdata, struct fuse_conn_info *conn);
+void cb_destroy(void *userdata);
+void cb_lookup(fuse_req_t req, fuse_ino_t parent, const char *name);
+void cb_forget(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup);
+void cb_getattr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
+void cb_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int to_set,
+                struct fuse_file_info *fi);
+void cb_readlink(fuse_req_t req, fuse_ino_t ino);
+void cb_mknod(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode, dev_t rdev);
+void cb_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode);
+void cb_unlink(fuse_req_t req, fuse_ino_t parent, const char *name);
+void cb_rmdir(fuse_req_t req, fuse_ino_t parent, const char *name);
+void cb_symlink(fuse_req_t req, const char *link, fuse_ino_t parent, const char *name);
+void cb_rename(fuse_req_t req, fuse_ino_t parent, const char *name, fuse_ino_t newparent,
+               const char *newname, unsigned int flags);
+void cb_link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t newparent, const char *newname);
+void cb_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
+void cb_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, struct fuse_file_info *fi);
+void cb_write(fuse_req_t req, fuse_ino_t ino, const char *buf, size_t size, off_t off,
+              struct fuse_file_info *fi);
+void cb_flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
+void cb_release(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
+void cb_fsync(fuse_req_t req, fuse_ino_t ino, int datasync, struct fuse_file_info *fi);
+void cb_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
+void cb_readdir(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
+                struct fuse_file_info *fi);
+void cb_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
+                    struct fuse_file_info *fi);
+void cb_releasedir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
+void cb_fsyncdir(fuse_req_t req, fuse_ino_t ino, int datasync, struct fuse_file_info *fi);
+void cb_statfs(fuse_req_t req, fuse_ino_t ino);
+void cb_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name, const char *value, size_t size,
+                 int flags);
+void cb_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name, size_t size);
+void cb_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size);
+void cb_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name);
+void cb_access(fuse_req_t req, fuse_ino_t ino, int mask);
+void cb_create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
+               struct fuse_file_info *fi);
+void cb_fallocate(fuse_req_t req, fuse_ino_t ino, int mode, off_t offset, off_t length,
+                  struct fuse_file_info *fi);
+void cb_lseek(fuse_req_t req, fuse_ino_t ino, off_t off, int whence, struct fuse_file_info *fi);
+void cb_copy_file_range(fuse_req_t req, fuse_ino_t ino_in, off_t off_in,
+                        struct fuse_file_info *fi_in, fuse_ino_t ino_out, off_t off_out,
+                        struct fuse_file_info *fi_out, size_t len, int flags);
+void cb_ioctl(fuse_req_t req, fuse_ino_t ino, unsigned int cmd, void *arg,
+              struct fuse_file_info *fi, unsigned flags, const void *in_buf, size_t in_bufsz,
+              size_t out_bufsz);
+void cb_getlk(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi, struct flock *lock);
+void cb_setlk(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi, struct flock *lock,
+              int sleep);
+void cb_bmap(fuse_req_t req, fuse_ino_t ino, size_t blocksize, uint64_t idx);
+void cb_poll(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi,
+             struct fuse_pollhandle *ph);
+void cb_forget_multi(fuse_req_t req, size_t count, struct fuse_forget_data *forgets);
+
+
+// Declared here, defined after every callback below.
+void cb_init(void *userdata, struct fuse_conn_info *conn);
+void cb_destroy(void *userdata);
+void cb_lookup(fuse_req_t req, fuse_ino_t parent, const char *name);
+void cb_forget(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup);
+void cb_getattr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
+void cb_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int to_set,
+                struct fuse_file_info *fi);
+void cb_readlink(fuse_req_t req, fuse_ino_t ino);
+void cb_mknod(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode, dev_t rdev);
+void cb_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode);
+void cb_unlink(fuse_req_t req, fuse_ino_t parent, const char *name);
+void cb_rmdir(fuse_req_t req, fuse_ino_t parent, const char *name);
+void cb_symlink(fuse_req_t req, const char *link, fuse_ino_t parent, const char *name);
+void cb_rename(fuse_req_t req, fuse_ino_t parent, const char *name, fuse_ino_t newparent,
+               const char *newname, unsigned int flags);
+void cb_link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t newparent, const char *newname);
+void cb_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
+void cb_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, struct fuse_file_info *fi);
+void cb_write(fuse_req_t req, fuse_ino_t ino, const char *buf, size_t size, off_t off,
+              struct fuse_file_info *fi);
+void cb_flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
+void cb_release(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
+void cb_fsync(fuse_req_t req, fuse_ino_t ino, int datasync, struct fuse_file_info *fi);
+void cb_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
+void cb_readdir(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
+                struct fuse_file_info *fi);
+void cb_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
+                    struct fuse_file_info *fi);
+void cb_releasedir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi);
+void cb_fsyncdir(fuse_req_t req, fuse_ino_t ino, int datasync, struct fuse_file_info *fi);
+void cb_statfs(fuse_req_t req, fuse_ino_t ino);
+void cb_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name, const char *value, size_t size,
+                 int flags);
+void cb_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name, size_t size);
+void cb_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size);
+void cb_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name);
+void cb_access(fuse_req_t req, fuse_ino_t ino, int mask);
+void cb_create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
+               struct fuse_file_info *fi);
+void cb_fallocate(fuse_req_t req, fuse_ino_t ino, int mode, off_t offset, off_t length,
+                  struct fuse_file_info *fi);
+void cb_lseek(fuse_req_t req, fuse_ino_t ino, off_t off, int whence, struct fuse_file_info *fi);
+void cb_copy_file_range(fuse_req_t req, fuse_ino_t ino_in, off_t off_in,
+                        struct fuse_file_info *fi_in, fuse_ino_t ino_out, off_t off_out,
+                        struct fuse_file_info *fi_out, size_t len, int flags);
+void cb_ioctl(fuse_req_t req, fuse_ino_t ino, unsigned int cmd, void *arg,
+              struct fuse_file_info *fi, unsigned flags, const void *in_buf, size_t in_bufsz,
+              size_t out_bufsz);
+void cb_getlk(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi, struct flock *lock);
+void cb_setlk(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi, struct flock *lock,
+              int sleep);
+void cb_bmap(fuse_req_t req, fuse_ino_t ino, size_t blocksize, uint64_t idx);
+void cb_poll(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi,
+             struct fuse_pollhandle *ph);
+void cb_forget_multi(fuse_req_t req, size_t count, struct fuse_forget_data *forgets);
+
+
+struct AdapterOps; // defined below: the fuse_lowlevel_ops table of the session
 
 struct SessionState {
     Filesystem *filesystem = nullptr;
@@ -784,7 +907,7 @@ struct SessionState {
     SessionACL acl = SessionACL::Owner;
     uint32_t owner = 0;
     fuse_session *se = nullptr;
-    std::shared_ptr<AdapterOps> ops;
+    std::shared_ptr<AdapterOps> ops; // AdapterOps is defined at the end of this file
     std::mutex threads_lock;
     std::vector<std::thread::id> thread_ids;
     std::vector<std::string> thread_names;
@@ -820,8 +943,6 @@ struct SessionState {
         thread_names.push_back(name);
     }
 };
-
-namespace {
 
 // fuser: the request header of fuse_req_t. libfuse3 keeps it inside the
 // request; fuse_req_ctx() is its accessor. The unique id is libfuse3's private
@@ -879,8 +1000,13 @@ KernelConfig kernel_config_of(const struct fuse_conn_info *conn) {
 void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg) {
     // add_capabilities refuses what the kernel does not offer, so requested is
     // a subset of the kernel's capabilities.
+    // fuser writes the low 32 bits into want and the whole set into want_ext
+    // (session.rs 469: init.reply(&config) with fuse_init_out.flags); the
+    // legacy `want` is left alone here: libfuse3 sets it from want_ext and
+    // rejects a bit there whose CAP_ name it does not know ("unknown
+    // connection 'want' flags", measured on 3.18 with FUSE_BIG_WRITES = 1<<5,
+    // which has no FUSE_CAP_ name and needs none in libfuse3).
     conn->want_ext = cfg.requested().bits();
-    conn->want = static_cast<uint32_t>(cfg.requested().bits());
     conn->max_readahead = cfg.max_readahead();
     conn->max_write = cfg.max_write();
     conn->max_background = cfg.max_background();
@@ -893,11 +1019,61 @@ void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg) {
 
 } // namespace
 
+namespace {
+
+
+// The fuse_lowlevel_ops of the session: one table, every callback below.
+struct AdapterOps {
+    struct fuse_lowlevel_ops ops;
+    AdapterOps() {
+        std::memset(&ops, 0, sizeof(ops));
+        ops.init = cb_init;
+        ops.destroy = cb_destroy;
+        ops.lookup = cb_lookup;
+        ops.forget = cb_forget;
+        ops.getattr = cb_getattr;
+        ops.setattr = cb_setattr;
+        ops.readlink = cb_readlink;
+        ops.mknod = cb_mknod;
+        ops.mkdir = cb_mkdir;
+        ops.unlink = cb_unlink;
+        ops.rmdir = cb_rmdir;
+        ops.symlink = cb_symlink;
+        ops.rename = cb_rename;
+        ops.link = cb_link;
+        ops.open = cb_open;
+        ops.read = cb_read;
+        ops.write = cb_write;
+        ops.flush = cb_flush;
+        ops.release = cb_release;
+        ops.fsync = cb_fsync;
+        ops.opendir = cb_opendir;
+        ops.readdir = cb_readdir;
+        ops.releasedir = cb_releasedir;
+        ops.fsyncdir = cb_fsyncdir;
+        ops.statfs = cb_statfs;
+        ops.setxattr = cb_setxattr;
+        ops.getxattr = cb_getxattr;
+        ops.listxattr = cb_listxattr;
+        ops.removexattr = cb_removexattr;
+        ops.access = cb_access;
+        ops.create = cb_create;
+        ops.getlk = cb_getlk;
+        ops.setlk = cb_setlk;
+        ops.bmap = cb_bmap;
+        ops.ioctl = cb_ioctl;
+        ops.poll = cb_poll;
+        ops.forget_multi = cb_forget_multi;
+        ops.fallocate = cb_fallocate;
+        ops.readdirplus = cb_readdirplus;
+        ops.copy_file_range = cb_copy_file_range;
+        ops.lseek = cb_lseek;
+    }
+};
 
 // ---------------------------------------------------------------------------
 // The callbacks of fuse_lowlevel_ops (fuser request.rs 106-548)
 // ---------------------------------------------------------------------------
-namespace {
 
 // --operations without a reply object--
 
@@ -1264,7 +1440,7 @@ void cb_ioctl(fuse_req_t req, fuse_ino_t ino, unsigned int cmd, void *arg,
     (void)arg; // the request's in/out buffers are in_buf and out_bufsz
     // fuser request.rs 425-439: an unrestricted ioctl is ENOSYS before the
     // filesystem is called.
-    if ((flags & FUSE_IOCTL_UNRESTRICTED) != 0) {
+    if ((flags & IoctlFlags::FUSE_IOCTL_UNRESTRICTED_.bits()) != 0) {
         fuse_reply_err(req, ENOSYS);
         return;
     }
@@ -1295,82 +1471,9 @@ void cb_poll(fuse_req_t req, fuse_ino_t /*ino*/, struct fuse_file_info * /*fi*/,
     fuse_reply_err(req, ENOSYS);
 }
 
-} // namespace
 
-// ---------------------------------------------------------------------------
-// fuse_lowlevel_ops, built once per session
-// ---------------------------------------------------------------------------
-
-namespace {
-
-struct AdapterOps {
-    struct fuse_lowlevel_ops ops;
-    AdapterOps() {
-        std::memset(&ops, 0, sizeof(ops));
-        ops.init = cb_init;
-        ops.destroy = cb_destroy;
-        ops.lookup = cb_lookup;
-        ops.forget = cb_forget;
-        ops.getattr = cb_getattr;
-        ops.setattr = cb_setattr;
-        ops.readlink = cb_readlink;
-        ops.mknod = cb_mknod;
-        ops.mkdir = cb_mkdir;
-        ops.unlink = cb_unlink;
-        ops.rmdir = cb_rmdir;
-        ops.symlink = cb_symlink;
-        ops.rename = cb_rename;
-        ops.link = cb_link;
-        ops.open = cb_open;
-        ops.read = cb_read;
-        ops.write = cb_write;
-        ops.flush = cb_flush;
-        ops.release = cb_release;
-        ops.fsync = cb_fsync;
-        ops.opendir = cb_opendir;
-        ops.readdir = cb_readdir;
-        ops.releasedir = cb_releasedir;
-        ops.fsyncdir = cb_fsyncdir;
-        ops.statfs = cb_statfs;
-        ops.setxattr = cb_setxattr;
-        ops.getxattr = cb_getxattr;
-        ops.listxattr = cb_listxattr;
-        ops.removexattr = cb_removexattr;
-        ops.access = cb_access;
-        ops.create = cb_create;
-        ops.getlk = cb_getlk;
-        ops.setlk = cb_setlk;
-        ops.bmap = cb_bmap;
-        ops.ioctl = cb_ioctl;
-        ops.poll = cb_poll;
-        ops.forget_multi = cb_forget_multi;
-        ops.fallocate = cb_fallocate;
-        ops.readdirplus = cb_readdirplus;
-        ops.copy_file_range = cb_copy_file_range;
-        ops.lseek = cb_lseek;
-    }
-};
 
 } // namespace
-
-
-// ---------------------------------------------------------------------------
-// Notifier (fuser notify.rs)
-// ---------------------------------------------------------------------------
-
-std::expected<void, Errno> Notifier::inval_inode(INodeNo ino, int64_t offset, int64_t len) const {
-    if (se_ == nullptr) {
-        return std::unexpected(Errno::ENODEV_);
-    }
-    const int res = fuse_lowlevel_notify_inval_inode(se_, static_cast<fuse_ino_t>(ino.v), offset,
-                                                     len);
-    // fuser's send_inval: ENOENT is harmless for an invalidation (notify.rs
-    // 108-116).
-    if (res == -ENOENT || res == 0) {
-        return {};
-    }
-    return std::unexpected(Errno::from_i32(-res));
-}
 
 std::expected<void, Errno> Notifier::inval_entry(INodeNo parent, std::string_view name) const {
     if (se_ == nullptr) {
@@ -1452,7 +1555,7 @@ std::expected<uint32_t, uint32_t> KernelConfig::set_max_readahead(uint32_t value
 }
 
 InitFlags KernelConfig::capabilities() const {
-    return InitFlags(capabilities_.bits() & ~InitFlags::FUSE_INIT_EXT.bits());
+    return InitFlags(capabilities_.bits() & ~InitFlags::FUSE_INIT_EXT_.bits());
 }
 
 std::expected<void, InitFlags> KernelConfig::add_capabilities(InitFlags capabilities_to_add) {
@@ -1537,4 +1640,442 @@ std::string MountOption::to_string() const {
     return {};
 }
 
+// ---------------------------------------------------------------------------
+// Filesystem defaults (fuser lib.rs 394-1043): an operation a filesystem does
+// not override warns and answers ENOSYS, except open/opendir (an empty open),
+// release/releasedir (ok), forget (nothing) and statfs (zeros).
+// ---------------------------------------------------------------------------
+
+std::expected<void, int> Filesystem::init(const Request & /*req*/, KernelConfig & /*config*/) {
+    return {};
+}
+
+void Filesystem::destroy() {}
+
+void Filesystem::forget(const Request & /*req*/, INodeNo /*ino*/, uint64_t /*nlookup*/) {}
+
+void Filesystem::open(const Request & /*req*/, INodeNo /*ino*/, OpenFlags /*flags*/,
+                      ReplyOpen reply) {
+    reply.opened(FileHandle(0), FopenFlags{});
+}
+
+void Filesystem::opendir(const Request & /*req*/, INodeNo /*ino*/, OpenFlags /*flags*/,
+                         ReplyOpen reply) {
+    reply.opened(FileHandle(0), FopenFlags{});
+}
+
+void Filesystem::release(const Request & /*req*/, INodeNo /*ino*/, FileHandle /*fh*/,
+                         OpenFlags /*flags*/, std::optional<LockOwner> /*lock_owner*/,
+                         bool /*flush*/, ReplyEmpty reply) {
+    reply.ok();
+}
+
+void Filesystem::releasedir(const Request & /*req*/, INodeNo /*ino*/, FileHandle /*fh*/,
+                            OpenFlags /*flags*/, ReplyEmpty reply) {
+    reply.ok();
+}
+
+void Filesystem::statfs(const Request & /*req*/, INodeNo /*ino*/, ReplyStatfs reply) {
+    reply.statfs(0, 0, 0, 0, 0, 512, 255, 0);
+}
+
+void Filesystem::lookup(const Request & /*req*/, INodeNo /*parent*/, std::string_view /*name*/,
+                        ReplyEntry reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::getattr(const Request & /*req*/, INodeNo /*ino*/, std::optional<FileHandle> /*fh*/,
+                         ReplyAttr reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::setattr(const Request & /*req*/, INodeNo /*ino*/, std::optional<uint32_t> /*mode*/,
+                         std::optional<uint32_t> /*uid*/, std::optional<uint32_t> /*gid*/,
+                         std::optional<uint64_t> /*size*/, std::optional<TimeOrNow> /*atime*/,
+                         std::optional<TimeOrNow> /*mtime*/,
+                         std::optional<std::chrono::system_clock::time_point> /*ctime*/,
+                         std::optional<FileHandle> /*fh*/,
+                         std::optional<std::chrono::system_clock::time_point> /*crtime*/,
+                         std::optional<std::chrono::system_clock::time_point> /*chgtime*/,
+                         std::optional<std::chrono::system_clock::time_point> /*bkuptime*/,
+                         std::optional<BsdFileFlags> /*flags*/, ReplyAttr reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::readlink(const Request & /*req*/, INodeNo /*ino*/, ReplyData reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::mknod(const Request & /*req*/, INodeNo /*parent*/, std::string_view /*name*/,
+                       uint32_t /*mode*/, uint32_t /*umask*/, uint32_t /*rdev*/, ReplyEntry reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::mkdir(const Request & /*req*/, INodeNo /*parent*/, std::string_view /*name*/,
+                       uint32_t /*mode*/, uint32_t /*umask*/, ReplyEntry reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::unlink(const Request & /*req*/, INodeNo /*parent*/, std::string_view /*name*/,
+                        ReplyEmpty reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::rmdir(const Request & /*req*/, INodeNo /*parent*/, std::string_view /*name*/,
+                       ReplyEmpty reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::symlink(const Request & /*req*/, INodeNo /*parent*/,
+                         std::string_view /*link_name*/, std::string_view /*target*/,
+                         ReplyEntry reply) {
+    // fuser lib.rs 533: symlink's default is EPERM, not ENOSYS.
+    reply.error(Errno::EPERM_);
+}
+
+void Filesystem::rename(const Request & /*req*/, INodeNo /*parent*/, std::string_view /*name*/,
+                        INodeNo /*newparent*/, std::string_view /*newname*/,
+                        RenameFlags /*flags*/, ReplyEmpty reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::link(const Request & /*req*/, INodeNo /*ino*/, INodeNo /*newparent*/,
+                      std::string_view /*newname*/, ReplyEntry reply) {
+    // fuser lib.rs 566: link's default is EPERM.
+    reply.error(Errno::EPERM_);
+}
+
+void Filesystem::read(const Request & /*req*/, INodeNo /*ino*/, FileHandle /*fh*/,
+                      uint64_t /*offset*/, uint32_t /*size*/, OpenFlags /*flags*/,
+                      std::optional<LockOwner> /*lock_owner*/, ReplyData reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::write(const Request & /*req*/, INodeNo /*ino*/, FileHandle /*fh*/,
+                       uint64_t /*offset*/, const void * /*data*/, size_t /*data_len*/,
+                       WriteFlags /*write_flags*/, OpenFlags /*flags*/,
+                       std::optional<LockOwner> /*lock_owner*/, ReplyWrite reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::flush(const Request & /*req*/, INodeNo /*ino*/, FileHandle /*fh*/,
+                       LockOwner /*lock_owner*/, ReplyEmpty reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::fsync(const Request & /*req*/, INodeNo /*ino*/, FileHandle /*fh*/,
+                       bool /*datasync*/, ReplyEmpty reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::readdir(const Request & /*req*/, INodeNo /*ino*/, FileHandle /*fh*/,
+                         uint64_t /*offset*/, ReplyDirectory reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::readdirplus(const Request & /*req*/, INodeNo /*ino*/, FileHandle /*fh*/,
+                             uint64_t /*offset*/, ReplyDirectoryPlus reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::fsyncdir(const Request & /*req*/, INodeNo /*ino*/, FileHandle /*fh*/,
+                          bool /*datasync*/, ReplyEmpty reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::setxattr(const Request & /*req*/, INodeNo /*ino*/, std::string_view /*name*/,
+                          const void * /*value*/, size_t /*value_len*/, int32_t /*flags*/,
+                          uint32_t /*position*/, ReplyEmpty reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::getxattr(const Request & /*req*/, INodeNo /*ino*/, std::string_view /*name*/,
+                          uint32_t /*size*/, ReplyXattr reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::listxattr(const Request & /*req*/, INodeNo /*ino*/, uint32_t /*size*/,
+                           ReplyXattr reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::removexattr(const Request & /*req*/, INodeNo /*ino*/, std::string_view /*name*/,
+                             ReplyEmpty reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::access(const Request & /*req*/, INodeNo /*ino*/, AccessFlags /*mask*/,
+                        ReplyEmpty reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::create(const Request & /*req*/, INodeNo /*parent*/, std::string_view /*name*/,
+                        uint32_t /*mode*/, uint32_t /*umask*/, int32_t /*flags*/,
+                        ReplyCreate reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::ioctl(const Request & /*req*/, INodeNo /*ino*/, FileHandle /*fh*/,
+                       IoctlFlags /*flags*/, uint32_t /*cmd*/, const void * /*in_data*/,
+                       size_t /*in_data_len*/, uint32_t /*out_size*/, ReplyIoctl reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::fallocate(const Request & /*req*/, INodeNo /*ino*/, FileHandle /*fh*/,
+                           uint64_t /*offset*/, uint64_t /*length*/, int32_t /*mode*/,
+                           ReplyEmpty reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::lseek(const Request & /*req*/, INodeNo /*ino*/, FileHandle /*fh*/,
+                       int64_t /*offset*/, int32_t /*whence*/, ReplyLseek reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+void Filesystem::copy_file_range(const Request & /*req*/, INodeNo /*ino_in*/,
+                                 FileHandle /*fh_in*/, uint64_t /*offset_in*/,
+                                 INodeNo /*ino_out*/, FileHandle /*fh_out*/,
+                                 uint64_t /*offset_out*/, uint64_t /*len*/,
+                                 CopyFileRangeFlags /*flags*/, ReplyWrite reply) {
+    reply.error(Errno::ENOSYS_);
+}
+
+// ---------------------------------------------------------------------------
+// Notifier (fuser notify.rs)
+// ---------------------------------------------------------------------------
+
+std::expected<void, Errno> Notifier::inval_inode(INodeNo ino, int64_t offset, int64_t len) const {
+    if (se_ == nullptr) {
+        return std::unexpected(Errno::ENODEV_);
+    }
+    const int res = fuse_lowlevel_notify_inval_inode(se_, static_cast<fuse_ino_t>(ino.v), offset,
+                                                     len);
+    // fuser's send_inval: ENOENT is harmless for an invalidation (notify.rs
+    // 108-116).
+    if (res == -ENOENT || res == 0) {
+        return {};
+    }
+    return std::unexpected(Errno::from_i32(-res));
+}
+
+// fuser: the adapter state of one session, kept alive by the Session.
+std::shared_ptr<void> adapter_state_new(Filesystem *fs, SessionACL acl) {
+    auto st = std::make_shared<SessionState>();
+    st->filesystem = fs;
+    st->acl = acl;
+    st->owner = static_cast<uint32_t>(::geteuid());
+    st->ops = std::make_shared<AdapterOps>();
+    return st;
+}
+
+const void *adapter_lowlevel_ops(const void *state) {
+    const auto *st = static_cast<const SessionState *>(state);
+    return st != nullptr && st->ops ? static_cast<const void *>(&st->ops->ops) : nullptr;
+}
+
+size_t adapter_lowlevel_ops_size() { return sizeof(struct fuse_lowlevel_ops); }
+
+void adapter_session_set(void *state, struct fuse_session *se) {
+    static_cast<SessionState *>(state)->se = se;
+}
+
+
+
+// fuser check_option_conflicts (mnt/mount_options.rs 101-118) and its
+// conflicts_with pairs: the options that contradict each other.
+std::expected<void, std::string> check_option_conflicts(const Config &config) {
+    for (const MountOption &option : config.mount_options) {
+        MountOption::Kind opposite = MountOption::Kind::CUSTOM;
+        bool paired = true;
+        switch (option.kind()) {
+        case MountOption::Kind::Dev: opposite = MountOption::Kind::NoDev; break;
+        case MountOption::Kind::NoDev: opposite = MountOption::Kind::Dev; break;
+        case MountOption::Kind::Suid: opposite = MountOption::Kind::NoSuid; break;
+        case MountOption::Kind::NoSuid: opposite = MountOption::Kind::Suid; break;
+        case MountOption::Kind::RO: opposite = MountOption::Kind::RW; break;
+        case MountOption::Kind::RW: opposite = MountOption::Kind::RO; break;
+        case MountOption::Kind::Exec: opposite = MountOption::Kind::NoExec; break;
+        case MountOption::Kind::NoExec: opposite = MountOption::Kind::Exec; break;
+        case MountOption::Kind::Atime: opposite = MountOption::Kind::NoAtime; break;
+        case MountOption::Kind::NoAtime: opposite = MountOption::Kind::Atime; break;
+        case MountOption::Kind::Sync: opposite = MountOption::Kind::Async; break;
+        case MountOption::Kind::Async: opposite = MountOption::Kind::Sync; break;
+        default: paired = false; break;
+        }
+        if (!paired) {
+            continue;
+        }
+        for (const MountOption &other : config.mount_options) {
+            if (other.kind() == opposite) {
+                return std::unexpected(std::string("Conflicting mount options found: [") +
+                                       option.to_string() + "], [" + other.to_string() + "]");
+            }
+        }
+    }
+    return {};
+}
+
+
+// The fuser constants outside the namespace (non-inline, so that their
+// symbols are not uniqued/internal and serve the other translation units).
+const Errno Errno::EPERM_{EPERM};
+const Errno Errno::ENOENT_{ENOENT};
+const Errno Errno::ESRCH_{ESRCH};
+const Errno Errno::EINTR_{EINTR};
+const Errno Errno::EIO_{EIO};
+const Errno Errno::ENXIO_{ENXIO};
+const Errno Errno::E2BIG_{E2BIG};
+const Errno Errno::ENOEXEC_{ENOEXEC};
+const Errno Errno::EBADF_{EBADF};
+const Errno Errno::ECHILD_{ECHILD};
+const Errno Errno::EAGAIN_{EAGAIN};
+const Errno Errno::ENOMEM_{ENOMEM};
+const Errno Errno::EACCES_{EACCES};
+const Errno Errno::EFAULT_{EFAULT};
+const Errno Errno::ENOTBLK_{ENOTBLK};
+const Errno Errno::EBUSY_{EBUSY};
+const Errno Errno::EEXIST_{EEXIST};
+const Errno Errno::EXDEV_{EXDEV};
+const Errno Errno::ENODEV_{ENODEV};
+const Errno Errno::ENOTDIR_{ENOTDIR};
+const Errno Errno::EISDIR_{EISDIR};
+const Errno Errno::EINVAL_{EINVAL};
+const Errno Errno::ENFILE_{ENFILE};
+const Errno Errno::EMFILE_{EMFILE};
+const Errno Errno::ENOTTY_{ENOTTY};
+const Errno Errno::ETXTBSY_{ETXTBSY};
+const Errno Errno::EFBIG_{EFBIG};
+const Errno Errno::ENOSPC_{ENOSPC};
+const Errno Errno::ESPIPE_{ESPIPE};
+const Errno Errno::EROFS_{EROFS};
+const Errno Errno::EMLINK_{EMLINK};
+const Errno Errno::EPIPE_{EPIPE};
+const Errno Errno::EDOM_{EDOM};
+const Errno Errno::ERANGE_{ERANGE};
+const Errno Errno::EDEADLK_{EDEADLK};
+const Errno Errno::ENAMETOOLONG_{ENAMETOOLONG};
+const Errno Errno::ENOLCK_{ENOLCK};
+const Errno Errno::ENOSYS_{ENOSYS};
+const Errno Errno::ENOTEMPTY_{ENOTEMPTY};
+const Errno Errno::ELOOP_{ELOOP};
+const Errno Errno::EWOULDBLOCK_{EWOULDBLOCK};
+const Errno Errno::ENOMSG_{ENOMSG};
+const Errno Errno::EIDRM_{EIDRM};
+const Errno Errno::EREMOTE_{EREMOTE};
+const Errno Errno::ENOLINK_{ENOLINK};
+const Errno Errno::EPROTO_{EPROTO};
+const Errno Errno::EMULTIHOP_{EMULTIHOP};
+const Errno Errno::EBADMSG_{EBADMSG};
+const Errno Errno::EOVERFLOW_{EOVERFLOW};
+const Errno Errno::EILSEQ_{EILSEQ};
+const Errno Errno::EUSERS_{EUSERS};
+const Errno Errno::ENOTSOCK_{ENOTSOCK};
+const Errno Errno::EDESTADDRREQ_{EDESTADDRREQ};
+const Errno Errno::EMSGSIZE_{EMSGSIZE};
+const Errno Errno::EPROTOTYPE_{EPROTOTYPE};
+const Errno Errno::ENOPROTOOPT_{ENOPROTOOPT};
+const Errno Errno::EPROTONOSUPPORT_{EPROTONOSUPPORT};
+const Errno Errno::ESOCKTNOSUPPORT_{ESOCKTNOSUPPORT};
+const Errno Errno::EOPNOTSUPP_{EOPNOTSUPP};
+const Errno Errno::EPFNOSUPPORT_{EPFNOSUPPORT};
+const Errno Errno::EAFNOSUPPORT_{EAFNOSUPPORT};
+const Errno Errno::EADDRINUSE_{EADDRINUSE};
+const Errno Errno::EADDRNOTAVAIL_{EADDRNOTAVAIL};
+const Errno Errno::ENETDOWN_{ENETDOWN};
+const Errno Errno::ENETUNREACH_{ENETUNREACH};
+const Errno Errno::ENETRESET_{ENETRESET};
+const Errno Errno::ECONNABORTED_{ECONNABORTED};
+const Errno Errno::ECONNRESET_{ECONNRESET};
+const Errno Errno::ENOBUFS_{ENOBUFS};
+const Errno Errno::EISCONN_{EISCONN};
+const Errno Errno::ENOTCONN_{ENOTCONN};
+const Errno Errno::ESHUTDOWN_{ESHUTDOWN};
+const Errno Errno::ETOOMANYREFS_{ETOOMANYREFS};
+const Errno Errno::ETIMEDOUT_{ETIMEDOUT};
+const Errno Errno::ECONNREFUSED_{ECONNREFUSED};
+const Errno Errno::EHOSTDOWN_{EHOSTDOWN};
+const Errno Errno::EHOSTUNREACH_{EHOSTUNREACH};
+const Errno Errno::EALREADY_{EALREADY};
+const Errno Errno::EINPROGRESS_{EINPROGRESS};
+const Errno Errno::ESTALE_{ESTALE};
+const Errno Errno::EDQUOT_{EDQUOT};
+const Errno Errno::ECANCELED_{ECANCELED};
+const Errno Errno::EOWNERDEAD_{EOWNERDEAD};
+const Errno Errno::ENOTRECOVERABLE_{ENOTRECOVERABLE};
+const Errno Errno::ENOTSUP_{ENOTSUP};
+const Errno Errno::ENODATA_{ENODATA};
+const Errno Errno::NO_XATTR_{ENODATA};
+// Constants outside a namespace so that each is a non-internal object: an
+// `inline const` object at namespace scope gets internal/uniqued linkage
+// (-fvisibility-inlines-hidden) and cannot serve another object file.
+const FopenFlags FopenFlags::FOPEN_DIRECT_IO{1};
+const FopenFlags FopenFlags::FOPEN_KEEP_CACHE{2};
+const FopenFlags FopenFlags::FOPEN_NONSEEKABLE{4};
+const FopenFlags FopenFlags::FOPEN_CACHE_DIR{8};
+const FopenFlags FopenFlags::FOPEN_STREAM{16};
+const FopenFlags FopenFlags::FOPEN_NOFLUSH{32};
+const FopenFlags FopenFlags::FOPEN_PARALLEL_DIRECT_WRITES{64};
+const FopenFlags FopenFlags::FOPEN_PASSTHROUGH{128};
+const WriteFlags WriteFlags::FUSE_WRITE_CACHE{1};
+const WriteFlags WriteFlags::FUSE_WRITE_LOCKOWNER{2};
+const WriteFlags WriteFlags::FUSE_WRITE_KILL_SUIDGID{4};
+const IoctlFlags IoctlFlags::FUSE_IOCTL_COMPAT_{1};
+const IoctlFlags IoctlFlags::FUSE_IOCTL_UNRESTRICTED_{2};
+const IoctlFlags IoctlFlags::FUSE_IOCTL_RETRY_{4};
+const IoctlFlags IoctlFlags::FUSE_IOCTL_32BIT_{8};
+const IoctlFlags IoctlFlags::FUSE_IOCTL_DIR_{16};
+const IoctlFlags IoctlFlags::FUSE_IOCTL_COMPAT_X32_{32};
+const RenameFlags RenameFlags::RENAME_NOREPLACE_{1};
+const RenameFlags RenameFlags::RENAME_EXCHANGE_{2};
+const RenameFlags RenameFlags::RENAME_WHITEOUT_{4};
+const AccessFlags AccessFlags::F_OK_{0};
+const AccessFlags AccessFlags::X_OK_{1};
+const AccessFlags AccessFlags::W_OK_{2};
+const AccessFlags AccessFlags::R_OK_{4};
+const InitFlags InitFlags::FUSE_ASYNC_READ_{1ULL};
+const InitFlags InitFlags::FUSE_POSIX_LOCKS_{2ULL};
+const InitFlags InitFlags::FUSE_FILE_OPS_{4ULL};
+const InitFlags InitFlags::FUSE_ATOMIC_O_TRUNC_{8ULL};
+const InitFlags InitFlags::FUSE_EXPORT_SUPPORT_{16ULL};
+const InitFlags InitFlags::FUSE_BIG_WRITES_{32ULL};
+const InitFlags InitFlags::FUSE_DONT_MASK_{64ULL};
+const InitFlags InitFlags::FUSE_SPLICE_WRITE_{128ULL};
+const InitFlags InitFlags::FUSE_SPLICE_MOVE_{256ULL};
+const InitFlags InitFlags::FUSE_SPLICE_READ_{512ULL};
+const InitFlags InitFlags::FUSE_FLOCK_LOCKS_{1024ULL};
+const InitFlags InitFlags::FUSE_HAS_IOCTL_DIR_{2048ULL};
+const InitFlags InitFlags::FUSE_AUTO_INVAL_DATA_{4096ULL};
+const InitFlags InitFlags::FUSE_DO_READDIRPLUS_{8192ULL};
+const InitFlags InitFlags::FUSE_READDIRPLUS_AUTO_{16384ULL};
+const InitFlags InitFlags::FUSE_ASYNC_DIO_{32768ULL};
+const InitFlags InitFlags::FUSE_WRITEBACK_CACHE_{65536ULL};
+const InitFlags InitFlags::FUSE_NO_OPEN_SUPPORT_{131072ULL};
+const InitFlags InitFlags::FUSE_PARALLEL_DIROPS_{262144ULL};
+const InitFlags InitFlags::FUSE_HANDLE_KILLPRIV_{524288ULL};
+const InitFlags InitFlags::FUSE_POSIX_ACL_{1048576ULL};
+const InitFlags InitFlags::FUSE_ABORT_ERROR_{2097152ULL};
+const InitFlags InitFlags::FUSE_MAX_PAGES_{4194304ULL};
+const InitFlags InitFlags::FUSE_CACHE_SYMLINKS_{8388608ULL};
+const InitFlags InitFlags::FUSE_NO_OPENDIR_SUPPORT_{16777216ULL};
+const InitFlags InitFlags::FUSE_EXPLICIT_INVAL_DATA_{33554432ULL};
+const InitFlags InitFlags::FUSE_MAP_ALIGNMENT_{67108864ULL};
+const InitFlags InitFlags::FUSE_SUBMOUNTS_{134217728ULL};
+const InitFlags InitFlags::FUSE_HANDLE_KILLPRIV_V2_{268435456ULL};
+const InitFlags InitFlags::FUSE_SETXATTR_EXT_{536870912ULL};
+const InitFlags InitFlags::FUSE_INIT_EXT_{1073741824ULL};
+const InitFlags InitFlags::FUSE_INIT_RESERVED_{2147483648ULL};
+const InitFlags InitFlags::FUSE_SECURITY_CTX_{4294967296ULL};
+const InitFlags InitFlags::FUSE_HAS_INODE_DAX_{8589934592ULL};
+const InitFlags InitFlags::FUSE_CREATE_SUPP_GROUP_{17179869184ULL};
+const InitFlags InitFlags::FUSE_HAS_EXPIRE_ONLY_{34359738368ULL};
+const InitFlags InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP_{68719476736ULL};
+const InitFlags InitFlags::FUSE_PASSTHROUGH_{137438953472ULL};
+const InitFlags InitFlags::FUSE_NO_EXPORT_SUPPORT_{274877906944ULL};
+const InitFlags InitFlags::FUSE_HAS_RESEND_{549755813888ULL};
+const InitFlags InitFlags::FUSE_ALLOW_IDMAP_{1099511627776ULL};
+const InitFlags InitFlags::FUSE_OVER_IO_URING_{2199023255552ULL};
+const InitFlags InitFlags::FUSE_REQUEST_TIMEOUT_{4398046511104ULL};
+
+const TimeOrNow TimeOrNow::Now{};
+const TimeOrNow::NowTag TimeOrNow::SpecificTime{};
 } // namespace ovl::fuse
