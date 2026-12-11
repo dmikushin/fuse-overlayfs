@@ -37,6 +37,7 @@ namespace ovl {
 // ---------------------------------------------------------------------------
 
 void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen reply) {
+    (void)req; // C++: Rust `_req`
     // C++: OpenFlags carries the raw i32 as `.v` (fuser's OpenFlags.0).
     const int flags_raw = flags.v;
     if ((flags_raw & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND)) != 0 && this->protected_inode(ino)) {
@@ -175,8 +176,9 @@ void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen
 // read
 // ---------------------------------------------------------------------------
 
-void OverlayFs::read(const Request &req, INodeNo ino, FileHandle fh, uint64_t offset, uint32_t size,
-                     OpenFlags flags, std::optional<LockOwner> lock_owner, ReplyData reply) {
+void OverlayFs::read(const Request /*req*/ &, INodeNo /*ino*/, FileHandle fh, uint64_t offset,
+                     uint32_t size, OpenFlags /*flags*/, std::optional<LockOwner> /*lock_owner*/,
+                     ReplyData reply) {
     LOG_DEBUG("read(fh={}, offset={}, size={})", static_cast<uint64_t>(fh), offset, size);
     auto fd = this->get_file(fh);
     if (!fd) {
@@ -202,9 +204,10 @@ void OverlayFs::read(const Request &req, INodeNo ino, FileHandle fh, uint64_t of
 // write
 // ---------------------------------------------------------------------------
 
-void OverlayFs::write(const Request &req, INodeNo ino, FileHandle fh, uint64_t offset,
+void OverlayFs::write(const Request /*req*/ &, INodeNo /*ino*/, FileHandle fh, uint64_t offset,
                       const void *data, size_t data_len, fuse::WriteFlags write_flags,
-                      OpenFlags flags, std::optional<LockOwner> lock_owner, ReplyWrite reply) {
+                      OpenFlags /*flags*/, std::optional<LockOwner> /*lock_owner*/,
+                      ReplyWrite reply) {
     const std::string_view data_view(static_cast<const char *>(data), data_len);
     LOG_DEBUG("write(fh={}, offset={}, size={})", static_cast<uint64_t>(fh), offset,
               data_view.size());
@@ -256,8 +259,9 @@ void OverlayFs::write(const Request &req, INodeNo ino, FileHandle fh, uint64_t o
 // release
 // ---------------------------------------------------------------------------
 
-void OverlayFs::release(const Request &req, INodeNo ino, FileHandle fh, OpenFlags flags,
-                        std::optional<LockOwner> lock_owner, bool flush, ReplyEmpty reply) {
+void OverlayFs::release(const Request /*req*/ &, INodeNo /*ino*/, FileHandle fh,
+                        OpenFlags /*flags*/, std::optional<LockOwner> /*lock_owner*/,
+                        bool /*flush*/, ReplyEmpty reply) {
     bool had_backing = false;
     // C++: one std::mutex guards each map (PLAN section 3); the Rust code
     // took the fh_to_ino write lock and then the inode_backings write lock,
@@ -296,7 +300,7 @@ void OverlayFs::release(const Request &req, INodeNo ino, FileHandle fh, OpenFlag
 // fsync
 // ---------------------------------------------------------------------------
 
-void OverlayFs::fsync(const Request &req, INodeNo ino, FileHandle fh, bool datasync,
+void OverlayFs::fsync(const Request /*req*/ &, INodeNo /*ino*/, FileHandle fh, bool datasync,
                       ReplyEmpty reply) {
     LOG_DEBUG("fsync(fh={}, datasync={})", static_cast<uint64_t>(fh), datasync);
     if (!this->config.fsync) {
@@ -321,7 +325,7 @@ void OverlayFs::fsync(const Request &req, INodeNo ino, FileHandle fh, bool datas
 // fallocate
 // ---------------------------------------------------------------------------
 
-void OverlayFs::fallocate(const Request &req, INodeNo ino, FileHandle fh, uint64_t offset,
+void OverlayFs::fallocate(const Request /*req*/ &, INodeNo /*ino*/, FileHandle fh, uint64_t offset,
                           uint64_t length, int32_t mode, ReplyEmpty reply) {
     LOG_DEBUG("fallocate(fh={}, offset={}, length={}, mode={})", static_cast<uint64_t>(fh), offset,
               length, mode);
@@ -353,7 +357,7 @@ void OverlayFs::fallocate(const Request &req, INodeNo ino, FileHandle fh, uint64
 // lseek
 // ---------------------------------------------------------------------------
 
-void OverlayFs::lseek(const Request &req, INodeNo ino, FileHandle fh, int64_t offset,
+void OverlayFs::lseek(const Request /*req*/ &, INodeNo /*ino*/, FileHandle fh, int64_t offset,
                       int32_t whence, ReplyLseek reply) {
     LOG_DEBUG("lseek(fh={}, offset={}, whence={})", static_cast<uint64_t>(fh), offset, whence);
     auto fd = this->get_file(fh);
@@ -373,9 +377,9 @@ void OverlayFs::lseek(const Request &req, INodeNo ino, FileHandle fh, int64_t of
 // copy_file_range
 // ---------------------------------------------------------------------------
 
-void OverlayFs::copy_file_range(const Request &req, INodeNo ino_in, FileHandle fh_in,
-                                uint64_t offset_in, INodeNo ino_out, FileHandle fh_out,
-                                uint64_t offset_out, uint64_t len, CopyFileRangeFlags flags,
+void OverlayFs::copy_file_range(const Request /*req*/ &, INodeNo /*ino_in*/, FileHandle fh_in,
+                                uint64_t offset_in, INodeNo /*ino_out*/, FileHandle fh_out,
+                                uint64_t offset_out, uint64_t len, CopyFileRangeFlags /*flags*/,
                                 ReplyWrite reply) {
     LOG_DEBUG("copy_file_range(fh_in={}, fh_out={}, len={})", static_cast<uint64_t>(fh_in),
               static_cast<uint64_t>(fh_out), len);
@@ -416,7 +420,7 @@ void OverlayFs::copy_file_range(const Request &req, INodeNo ino_in, FileHandle f
 // ioctl
 // ---------------------------------------------------------------------------
 
-void OverlayFs::ioctl(const Request &req, INodeNo ino, FileHandle fh, IoctlFlags flags,
+void OverlayFs::ioctl(const Request /*req*/ &, INodeNo ino, FileHandle fh, IoctlFlags flags,
                       uint32_t cmd, const void *in_data, size_t in_data_len, uint32_t out_size,
                       ReplyIoctl reply) {
     const std::string_view in_data_view(static_cast<const char *>(in_data), in_data_len);
