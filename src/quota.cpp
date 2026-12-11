@@ -1,12 +1,46 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// `-o max_upper_bytes=N` -- unit tests. Kept in one file with the
-// implementation (still built into ovl by tests/unit/CMakeLists.txt, which
-// compiles a listed file in place), so that the build does not depend on a
-// file the integrator owns.
+// `-o max_upper_bytes=N`: a bound on what the worktree costs its filesystem.
+// Translated from src/quota.rs (commit 04ca1ff).
+//
+// The measure is, over the distinct inodes below the upper directory
+// (hard links counted once; the trash is not counted: it has its own bound,
+// trash_max, so deleting a file always gives its charge back): the data
+// charge (see [`allocated`]:
+// for a regular file its size rounded up to pages, or its allocation when
+// that is larger; holes inside the size are charged as data) + INODE_COST
+// (the inode and its directory entry, a fixed cost) + the bytes of its
+// xattr names and values.
+//
+// Holes are charged because the writeback of a shared mmap cannot be
+// refused: a store into a hole of a mapped file reaches this daemon only
+// when the kernel writes the page back, after the writer was told it
+// succeeded, and a refusal there loses the data with no error. Charging
+// the size means the growth is refused where a caller can see it: at
+// ftruncate (setattr), write, fallocate, copy_file_range or copy-up. For
+// the same reason the writeback cache is off while the bound is active (a
+// buffered write() must reach write() to be refused), see overlay.rs init.
+//
+// Every operation of this mount that adds to the measure first reserves its
+// estimated growth: the reservation is a check-and-add under one lock, so
+// concurrent callers cannot all pass the same check. After the call the
+// reservation is replaced by the measured growth. Releases (unlink, rename
+// over, truncation, hole punch) subtract their measured
+// charge at once, so deleting files makes writes work again immediately.
+//
+// The counter lives in memory: no refusal ever walks a directory. A
+// background thread measures the trees: once at start (the mount does not
+// wait for it), and again after a refusal or a release that could not be
+// measured exactly, at most once per RECONCILE, to correct what the counter
+// cannot see (writers bypassing the mount, whiteouts, copied-up
+// directories). Growth admitted while a measurement runs is added to its
+// result (a file counted twice is corrected by the next measurement; one
+// missed never is). Until the first measurement completes, growth is
+// admitted while the growth since start fits in N.
+//
+// An upper already above N at mount is accepted as is: nothing is deleted,
+// every growth fails until it shrinks.
 
-#ifndef OVL_QUOTA_CPP_TESTED
-#define OVL_QUOTA_CPP_TESTED
 #include "quota.hpp"
 
 #include <dirent.h>
@@ -425,9 +459,6 @@ uint64_t measure(const std::vector<std::string> &roots) {
         }
         // Rust: for e in rd.flatten() { let Ok(m) = e.metadata() else { continue }; ... }
         for (const auto &entry : *rd) {
-            if (!entry.metadata.has_value()) {
-                continue;
-            }
             const struct stat &m = *entry.metadata;
             if (S_ISDIR(m.st_mode)) {
                 stack.push_back(entry.path);
@@ -451,41 +482,3 @@ std::expected<Held, int> hold(uint64_t growth) {
 }
 
 } // namespace ovl::quota
-
-// ===========================================================================
-// Unit tests of src/quota.rs, ported one to one (PLAN section 1: the Rust
-// #[test] exists as a GoogleTest TEST() with the same name).
-// The Rust test lives in the module and reaches its private data_charge();
-// C++ reaches data_charge through the public functions that use it
-// (allocated(); size_charge() is the same function for "no allocation"), so
-// every assertion of the Rust test stays literal.
-// ===========================================================================
-#ifdef OVL_QUOTA_TESTS
-#include <gtest/gtest.h>
-
-namespace {
-
-struct stat make_stat(mode_t mode, off_t size, blkcnt_t blocks) {
-    struct stat st{};
-    st.st_mode = mode;
-    st.st_size = size;
-    st.st_blocks = blocks;
-    return st;
-}
-
-} // namespace
-
-TEST(Quota, holes_are_charged_as_data) {
-    // A sparse 8 MiB regular file: charged its size, not its blocks.
-    EXPECT_EQ(ovl::quota::allocated(make_stat(S_IFREG | 0644, 8 << 20, 0)), 8u << 20);
-    // Allocation beyond the size (fallocate KEEP_SIZE) is charged.
-    EXPECT_EQ(ovl::quota::allocated(make_stat(S_IFREG | 0644, 10, 16)), 8192u);
-    // Rounded up to a page.
-    EXPECT_EQ(ovl::quota::allocated(make_stat(S_IFREG | 0644, 1, 0)), 4096u);
-    // A directory or a symlink: its allocation.
-    EXPECT_EQ(ovl::quota::allocated(make_stat(S_IFDIR | 0755, 4096, 0)), 0u);
-    EXPECT_EQ(ovl::quota::allocated(make_stat(S_IFLNK | 0777, 30, 8)), 4096u);
-}
-#endif
-
-#endif // OVL_QUOTA_CPP_TESTED

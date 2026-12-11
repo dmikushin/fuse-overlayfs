@@ -1,23 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Unit tests of src/quota.rs, ported one to one (PLAN section 1: every Rust
+// Unit test of src/quota.rs, ported one to one (PLAN section 1: the Rust
 // #[test] exists as a GoogleTest TEST() with the same name).
 //
-// C++: the test lives here, but it needs data_charge(), which quota.rs keeps
-// private and whose assertions (blocks, a directory, a symlink) the public
-// allocated() carries. A _test.cpp cannot be built on its own either
-// (tests/unit/CMakeLists.txt), so this file includes src/quota.cpp with
-// OVL_QUOTA_TESTS: the TEST() below sits in the module, the way the Rust one
-// does. Defined in a #ifdef, it is invisible to the ovl library build; the
-// file that keeps unit_tests linking the ovl objects is
-// tests/unit/quota_link_quota.cpp.
+// The Rust test reaches data_charge(), private to the module; its
+// assertions are made here through the public functions that use it:
+// allocated() for the block counts and the non-regular modes, size_charge()
+// is the same data_charge for a regular file with no allocation.
 
-// The test hook of src/quota.cpp (see above). OVL_QUOTA_TESTS is set
-// OVL_QUOTA_TEST_HOOK_INCLUDED here and the file is not included: both TUs
-// include src/quota.cpp.
-#ifndef OVL_QUOTA_TEST_HOOK_INCLUDED
-#error "OVL_QUOTA_TEST_HOOK_INCLUDED missing: build this file with -DOVL_QUOTA_TEST_HOOK_INCLUDED"
-#endif
+#include <gtest/gtest.h>
+
+#include <sys/stat.h>
+
+#include "quota.hpp"
+
+namespace {
+
+struct stat make_stat(mode_t mode, off_t size, blkcnt_t blocks) {
+    struct stat st{};
+    st.st_mode = mode;
+    st.st_size = size;
+    st.st_blocks = blocks;
+    return st;
+}
+
+} // namespace
 
 TEST(Quota, holes_are_charged_as_data) {
     // A sparse 8 MiB regular file: charged its size, not its blocks.
