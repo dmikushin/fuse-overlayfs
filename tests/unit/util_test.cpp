@@ -7,6 +7,7 @@
 // and 1112597 for Debug on OsStr, all identical to Rust.
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -123,13 +124,35 @@ TEST(Util, test_rust_debug_vec_and_option) {
 }
 
 TEST(Util, test_io_error_display_matches_rust) {
-    // rustc: format!("{}", io::Error::from_raw_os_error(n))
+    // Rust: `io::Error::from_raw_os_error(n)` Display is
+    // "<strerror(n)> (os error n)", where the text comes from strerror_r, i.e.
+    // from the HOST libc. glibc says "Success" for errno 0 and "Operation not
+    // supported" for 95; musl says "No error information" and "Not supported".
+    // Both are what the Rust oracle prints on that libc, so the reference here
+    // is this libc's strerror(), not a literal -- a literal would assert the
+    // host instead of the port.
+    for (const int e : {0, 2, 5, 13, 17, 22, 30, 95, 116, 200, 9999, -5}) {
+        const std::string want =
+            std::string(std::strerror(e)) + " (os error " + std::to_string(e) + ")";
+        EXPECT_EQ(ovl::io_error_display(e), want) << "errno " << e;
+    }
+
+    // The suffix and the errno rendering are the port's own work, so they are
+    // pinned without depending on any libc's text.
+    EXPECT_TRUE(ovl::io_error_display(2).ends_with(" (os error 2)"));
+    EXPECT_TRUE(ovl::io_error_display(9999).ends_with(" (os error 9999)"));
+    EXPECT_TRUE(ovl::io_error_display(-5).ends_with(" (os error -5)"));
+
+#if defined(__GLIBC__)
+    // On glibc these were measured against a rustc binary built here; they are
+    // checked only where the libc is glibc, since the texts are the libc's.
     EXPECT_EQ(ovl::io_error_display(0), "Success (os error 0)");
     EXPECT_EQ(ovl::io_error_display(2), "No such file or directory (os error 2)");
     EXPECT_EQ(ovl::io_error_display(17), "File exists (os error 17)");
     EXPECT_EQ(ovl::io_error_display(22), "Invalid argument (os error 22)");
     EXPECT_EQ(ovl::io_error_display(95), "Operation not supported (os error 95)");
     EXPECT_EQ(ovl::io_error_display(9999), "Unknown error 9999 (os error 9999)");
+#endif
 }
 
 TEST(Util, test_rust_octal) {
