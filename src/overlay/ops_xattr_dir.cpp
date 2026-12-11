@@ -10,15 +10,11 @@
 // Same functions in the same order, same control flow, same syscall order.
 //
 // C++: names are the Rust names, as declared by ovcore in src/overlay.hpp and
-// by glue in src/fuse/fuse.hpp (PLAN.md section 4). The declarations were not
-// published when this file was written; the assumptions about them are marked
-// with a `// C++:` comment naming the owner of the declaration.
+// by glue in src/fuse/fuse.hpp (PLAN.md section 4). Every place where the C++
+// cannot be the Rust line for line carries a `// C++:` comment saying why.
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
-#include <cstring>
-#include <format>
 #include <mutex>
 #include <optional>
 #include <string>
