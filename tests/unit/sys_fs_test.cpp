@@ -296,13 +296,15 @@ TEST(sys_fs_extra, open_parent_safe_splits_parent) {
     TempDir dir;
     ASSERT_EQ(::mkdir((dir.path() + "/a").c_str(), 0755), 0);
     ovl::sys::UniqueFd dirfd = open_dir(dir.path());
-    auto [parent, basename] = ovl::sys::open_parent_safe(dirfd.as_raw_fd(), "a/b");
-    ASSERT_TRUE(parent.has_value());
-    ASSERT_EQ(basename, std::string_view("b"));
-    ASSERT_GE(parent->as_raw_fd(), 0);
-    auto [none, whole] = ovl::sys::open_parent_safe(dirfd.as_raw_fd(), "b");
-    ASSERT_FALSE(none.has_value());
-    ASSERT_EQ(whole, std::string_view("b"));
+    auto split = ovl::sys::open_parent_safe(dirfd.as_raw_fd(), "a/b");
+    ASSERT_TRUE(split.has_value()) << std::strerror(split.error().err);
+    ASSERT_TRUE(split->first.has_value());
+    ASSERT_EQ(split->second, std::string_view("b"));
+    ASSERT_GE(split->first->as_raw_fd(), 0);
+    auto whole_split = ovl::sys::open_parent_safe(dirfd.as_raw_fd(), "b");
+    ASSERT_TRUE(whole_split.has_value());
+    ASSERT_FALSE(whole_split->first.has_value());
+    ASSERT_EQ(whole_split->second, std::string_view("b"));
 
     auto full = ovl::sys::open_parent_safe_cstr(dirfd.as_raw_fd(), "a/b");
     ASSERT_TRUE(full.has_value());
@@ -329,4 +331,27 @@ TEST(sys_fs_extra, fstatat_reports_errno) {
     auto st = ovl::sys::fstatat(dirfd.as_raw_fd(), "missing", 0);
     ASSERT_FALSE(st.has_value());
     ASSERT_EQ(st.error().err, ENOENT);
+}
+
+TEST(sys_fs_extra, open_parent_safe_reports_failed_parent) {
+    // Rust: safe_openat(...)? -- a parent that cannot be opened is an error, never a
+    // fallback to dirfd with the whole path as a name (which would touch a different
+    // object and report ENOENT where the kernel said something else).
+    TempDir dir;
+    ovl::sys::UniqueFd dirfd = open_dir(dir.path());
+    auto split = ovl::sys::open_parent_safe(dirfd.as_raw_fd(), "missing/x");
+    ASSERT_FALSE(split.has_value());
+    ASSERT_EQ(split.error().err, ENOENT);
+    auto cstr = ovl::sys::open_parent_safe_cstr(dirfd.as_raw_fd(), "missing/x");
+    ASSERT_FALSE(cstr.has_value());
+    ASSERT_EQ(cstr.error().err, ENOENT);
+    // EACCES on an unreadable component must survive, not become ENOENT: opening a
+    // regular file as O_DIRECTORY|O_PATH yields ENOTDIR, which is the same class.
+    {
+        ovl::sys::UniqueFd created(::open((dir.path() + "/file").c_str(), O_CREAT | O_RDWR, 0600));
+        ASSERT_GE(created.as_raw_fd(), 0);
+    }
+    auto through_file = ovl::sys::open_parent_safe_cstr(dirfd.as_raw_fd(), "file/x");
+    ASSERT_FALSE(through_file.has_value());
+    ASSERT_EQ(through_file.error().err, ENOTDIR);
 }

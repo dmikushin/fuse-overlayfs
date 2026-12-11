@@ -16,7 +16,10 @@
 
 namespace ovl {
 
-/// Guard handed out by Mutex<T>::lock()/try_lock(); Rust: `MutexGuard<'_, T>`.
+/// Guard handed out by Mutex<T>::lock(); Rust: `MutexGuard<'_, T>`.
+// C++: `Mutex::try_lock` is not provided: Rust's returns an Option<MutexGuard>,
+// which a C++ guard cannot express as safely, and nothing outside Rust's tests
+// calls it.
 template <typename T>
 class MutexGuard {
 public:
@@ -76,12 +79,6 @@ public:
     Mutex &operator=(const Mutex &) = delete;
 
     MutexGuard<T> lock() { return MutexGuard<T>(std::unique_lock<std::mutex>(mutex_), &data_); }
-
-    /// Rust: `Mutex::try_lock` -- the guard's mutex is not held when the lock
-    /// is busy; callers must check `owns_lock()` through `try_lock_busy()`.
-    MutexGuard<T> try_lock() {
-        return MutexGuard<T>(std::unique_lock<std::mutex>(mutex_, std::try_to_lock), &data_);
-    }
 
     /// Rust: `Mutex::get_mut`.
     T &get_mut() { return data_; }
