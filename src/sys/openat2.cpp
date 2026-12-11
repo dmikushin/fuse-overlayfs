@@ -45,9 +45,6 @@ int syscall_openat2(int dirfd, const char *path, uint64_t flags, uint64_t mode, 
     return (int)::syscall(SYS_OPENAT2, dirfd, path, &how, sizeof(OpenHow), 0);
 }
 
-// FsError::last(): the errno of the call that just failed, EIO if errno is unset.
-FsError last_error() { return FsError(errno); }
-
 } // namespace
 
 /// Open a file relative to dirfd, using openat2 with RESOLVE_IN_ROOT to prevent
@@ -74,7 +71,7 @@ std::expected<SafeFd, FsError> safe_openat(int dirfd, std::string_view pathname,
     if (ret >= 0) {
         return SafeFd(UniqueFd(ret));
     }
-    return std::unexpected(last_error());
+    return std::unexpected(FsError::last());
 }
 
 /// Open a trusted path (not user-controlled). Used only for:
@@ -90,7 +87,7 @@ std::expected<UniqueFd, FsError> open_trusted(std::string_view path, int flags, 
     }
     int ret = ::open(c_path.c_str(), flags, mode);
     if (ret < 0) {
-        return std::unexpected(last_error());
+        return std::unexpected(FsError::last());
     } else {
         return UniqueFd(ret);
     }
@@ -104,43 +101,39 @@ std::expected<UniqueFd, FsError> open_trusted(std::string_view path, int flags, 
 /// `mknodat(root_fd, "a/b/c", ...)` into safe sequences:
 /// `open_parent_safe(root_fd, "a/b/c")` → `(fd_for_a/b, "c")`
 /// then `mknodat(fd_for_a/b, "c", ...)`.
-std::pair<std::optional<SafeFd>, std::string_view> open_parent_safe(int dirfd,
-                                                                    std::string_view path) {
+std::expected<std::pair<std::optional<SafeFd>, std::string_view>, FsError>
+open_parent_safe(int dirfd, std::string_view path) {
     size_t pos = path.rfind('/');
     if (pos != std::string_view::npos) {
         std::string_view parent = path.substr(0, pos);
         std::string_view basename = path.substr(pos + 1);
+        // Rust: safe_openat(...)?  A parent that cannot be opened is an error, not a
+        // fallback: operating under dirfd with the whole path as a name would touch a
+        // different object and would report ENOENT where the kernel said EACCES.
         auto parent_fd = safe_openat(dirfd, parent, O_DIRECTORY | O_PATH, 0);
-        if (parent_fd.has_value()) {
-            return {std::optional<SafeFd>(std::move(*parent_fd)), basename};
+        if (!parent_fd.has_value()) {
+            return std::unexpected(parent_fd.error());
         }
+        return std::make_pair(std::optional<SafeFd>(std::move(*parent_fd)), basename);
     }
-    return {std::nullopt, path};
+    return std::make_pair(std::nullopt, path);
 }
 
 /// Like `open_parent_safe` but also converts the basename to CString.
 std::expected<std::tuple<std::optional<SafeFd>, int, std::string>, FsError>
 open_parent_safe_cstr(int dirfd, std::string_view path) {
-    size_t pos = path.rfind('/');
-    if (pos != std::string_view::npos) {
-        std::string_view parent = path.substr(0, pos);
-        std::string_view basename = path.substr(pos + 1);
-        auto parent_fd = safe_openat(dirfd, parent, O_DIRECTORY | O_PATH, 0);
-        if (!parent_fd.has_value()) {
-            return std::unexpected(parent_fd.error());
-        }
-        int dirfd_raw = parent_fd->as_raw_fd();
-        // C++: cstr_bytes(basename): a NUL byte is EINVAL.
-        if (basename.find('\0') != std::string_view::npos) {
-            return std::unexpected(FsError(EINVAL));
-        }
-        return std::make_tuple(std::optional<SafeFd>(std::move(*parent_fd)), dirfd_raw,
-                               std::string(basename));
+    auto split = open_parent_safe(dirfd, path);
+    if (!split.has_value()) {
+        return std::unexpected(split.error());
     }
-    if (path.find('\0') != std::string_view::npos) {
+    std::optional<SafeFd> &parent_fd = split->first;
+    std::string_view basename = split->second;
+    int dirfd_raw = parent_fd.has_value() ? parent_fd->as_raw_fd() : dirfd;
+    // C++: cstr_bytes(basename): a NUL byte is EINVAL.
+    if (basename.find('\0') != std::string_view::npos) {
         return std::unexpected(FsError(EINVAL));
     }
-    return std::make_tuple(std::nullopt, dirfd, std::string(path));
+    return std::make_tuple(std::move(parent_fd), dirfd_raw, std::string(basename));
 }
 
 /// Build a `/proc/self/fd/<fd>/<basename>` path as raw bytes.
