@@ -25,7 +25,6 @@
 #include <vector>
 
 #include "fuse/fuse.hpp"
-#include "fuse/mnt/fuse_pure.hpp"
 
 namespace ovl::fuse {
 
@@ -34,6 +33,14 @@ class DevFuse;
 } // namespace ovl::fuse
 
 namespace ovl::fuse::mnt {
+
+// fuser: pub(crate) struct MountImpl, in fuse_pure.hpp. Only pointed to here:
+// including fuse_pure.hpp from this header closes an include cycle through
+// fuse.hpp (fuse.hpp -> session.hpp -> mount.hpp), and when fuse_pure.hpp is
+// already being read its guard leaves MountImpl undeclared. A std::unique_ptr
+// member needs the complete type only where Mount's special members are
+// defined, and those are out of line in mount.cpp.
+class MountImpl;
 
 // fuser: pub(crate) struct Mount (mod.rs 92-96)
 class Mount {
@@ -53,8 +60,12 @@ public:
     // user called 'umount'."
     ~Mount();
 
-    Mount(Mount &&) noexcept = default;
-    Mount &operator=(Mount &&) noexcept = default;
+    // C++: Rust's moves leave nothing behind, but std::optional keeps the
+    // moved-from object engaged with a moved-from MountImpl (a null
+    // fuse_device_), and the destructor would then unmount it. These moves
+    // empty the source, so a moved-from Mount behaves as the Rust one does.
+    Mount(Mount &&other) noexcept;
+    Mount &operator=(Mount &&other) noexcept;
     Mount(const Mount &) = delete;
     Mount &operator=(const Mount &) = delete;
 
@@ -63,9 +74,11 @@ private:
 
     std::expected<void, std::string> umount_impl();
 
-    // fuser: mount_impl: Option<MountImpl>. None once unmounted, which is what
-    // makes the destructor a no-op after an explicit umount.
-    std::optional<MountImpl> mount_impl_;
+    // fuser: mount_impl: Option<MountImpl>. Empty once unmounted, which is what
+    // makes the destructor a no-op after an explicit umount. C++: a
+    // std::unique_ptr because MountImpl is incomplete here (see above); the
+    // Rust field is an inline Option<MountImpl>.
+    std::unique_ptr<MountImpl> mount_impl_;
     std::string mount_point_;
 };
 

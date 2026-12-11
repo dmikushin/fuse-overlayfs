@@ -1,31 +1,34 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// fuser 0.17 API surface used by the Rust fuse-overlayfs, as C++ types over the
-// libfuse3 low-level API (fuse_lowlevel.h 3.18).
+// fuser 0.17's public API, as the Rust fuse-overlayfs uses it: the header that
+// `#include "fuse/fuse.hpp"` has always been and stays.
 //
-// The Rust sources are the specification: every type, method and constant keeps
-// the name and the semantics it has in fuser 0.17, so that
-// `impl Filesystem for OverlayFs` (src/overlay.rs 2511) and main.rs translate
-// line by line: same method names, same argument order, reply objects taken by
-// value and answered exactly once. What fuser implements itself (a
-// read/dispatch loop over /dev/fuse, the FUSE wire protocol, mount and unmount,
-// passthrough ioctls) is done by libfuse3 plus the glue in fuse.cpp. The places
-// where libfuse3 does not expose fuser's mechanism are marked "C++ deviation"
-// with the reason, as PLAN.md section 2 requires.
+// Until this rewrite fuse.hpp declared the whole surface itself and implemented
+// it over libfuse3 (src/fuse/fuse.cpp, fuse_session.cpp). The port replaces that
+// with fuser's own protocol stack, so every type now lives in the header that
+// translates the fuser file defining it (ruling F1 of PLAN2), under the name the
+// Rust code uses, and this file is the single include that pulls them together:
 //
-// Translation cheatsheet (Rust -> C++):
-//   INodeNo(1), u64::from(ino)      INodeNo(1), static_cast<uint64_t>(ino) (implicit too)
-//   INodeNo::ROOT                   INodeNo::ROOT (static constexpr uint64_t)
-//   Option<T>                       std::optional<T> (or T* / Has<T> for
-//                                   references and non-copyable values)
-//   Duration, Duration::ZERO        std::chrono::nanoseconds, ZERO_DURATION
-//   Duration::from_secs_f64(x)      secs_f64(x)
-//   SystemTime, UNIX_EPOCH          std::chrono::system_clock::time_point, UNIX_EPOCH
-//   Errno::from_i32(e), Errno::EIO  Errno::from_i32(e), Errno::EIO_ (and the
-//                                   rest: a trailing '_', see Errno below)
-//   reply.error(e), reply.data(&d)  reply.error(e), reply.data(d)
-//   Result<(), String>              std::expected<void, std::string>
-//   "{}", e (io::Error)             "{}", ovl::io_error_display(e) (leaf)
+//   fuser file                        this port
+//   ll/mod.rs                         src/fuse/ll/mod.hpp      (llreply)
+//   ll/fuse_abi.rs                    src/fuse/ll/fuse_abi.hpp (abi)
+//   ll/flags/*.rs                     src/fuse/ll/flags.hpp    (abi)
+//   memory/argument, ioslice_concat   src/fuse/ll/argument.hpp, ll/ioslice.hpp (abi)
+//   open_flags.rs, poll_events.rs     src/fuse/ll/open_flags.hpp, ll/poll_events.hpp (abi)
+//   time.rs, request_param.rs         src/fuse/time.hpp, request_param.hpp (abi)
+//   ll/request.rs                     src/fuse/ll/request.hpp  (llreq1, llreq2)
+//   ll/reply.rs, ll/notify.rs, ll/mod src/fuse/ll/reply.hpp, ll/notify.hpp (llreply)
+//   reply.rs                          src/fuse/reply.hpp       (reply)
+//   lib.rs                            src/fuse/filesystem.hpp  (dispatch: this file's owner)
+//   request.rs                        src/fuse/request.hpp     (dispatch)
+//   session.rs, channel.rs, dev_fuse.rs, read_buf.rs,
+//   notify.rs, passthrough.rs         src/fuse/session.hpp, channel.hpp, ... (session)
+//   mnt/mount_options.rs              src/fuse/mnt/mount_options.hpp (mnt), except the
+//                                     public Config/MountOption below (PLAN2 section 3)
+//
+// Nothing here is defined twice: what the adapter invented (adapter_state_new,
+// kernel_config_of, set_kernel_init_flags, apply_kernel_config, to/from_libfuse_caps,
+// RequestScope, ReplyCore) is gone with libfuse3.
 
 #ifndef OVL_FUSE_FUSE_HPP
 #define OVL_FUSE_FUSE_HPP
@@ -35,1021 +38,39 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
-#include <ostream>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
-// FUSE_USE_VERSION selects the libfuse3 3.18 API: fuse_lowlevel_ops::ioctl
-// takes `unsigned int cmd`, fuse_loop_config is an opaque handle, and
-// fuse_session_loop_mt takes a struct fuse_loop_config*. Defined here, before
-// <fuse_lowlevel.h>; any other TU that includes the header uses the same value,
-// which keeps struct fuse_lowlevel_ops identical across the program.
-#ifndef FUSE_USE_VERSION
-#define FUSE_USE_VERSION 318
-#endif
+// fuser lib.rs 32-82: the `pub use` list of the crate root, one header per
+// module. filesystem.hpp (lib.rs 106-1043: FileType, FileAttr, KernelConfig,
+// Filesystem, ForgetOne) comes first: the mount and session headers below name
+// MountOption, Config and Filesystem.
+#include "fuse/filesystem.hpp"
 
-struct fuse_session;
-struct fuse_req;
-struct fuse_conn_info;
-// libfuse3: fuse_req_t (fuse_lowlevel.h); declared here so that the header does
-// not need <fuse_lowlevel.h>.
-using fuse_req_t = struct fuse_req *;
+// ll/mod.rs, ll/fuse_abi.rs, ll/flags/*.rs, open_flags.rs, poll_events.rs,
+// time.rs and request_param.hpp are pulled in by filesystem.hpp; request.hpp
+// below pulls ll/request.rs and ll/reply.rs. These are the ones a caller of
+// fuse.hpp may still need directly.
+#include "fuse/request_param.hpp"
+#include "fuse/time.hpp"
 
-namespace ovl::fuse {
-
-// ---------------------------------------------------------------------------
-// Newtypes and enums (fuser: ll/request.rs, ll/mod.rs, lib.rs)
-// ---------------------------------------------------------------------------
-
-// fuser: INodeNo, FileHandle, LockOwner, Generation: tuple newtypes with From.
-// Each converts implicitly to uint64_t (Rust: u64::from(x)).
-struct INodeNo {
-    uint64_t v = 0;
-    constexpr INodeNo() = default;
-    constexpr explicit INodeNo(uint64_t value) : v(value) {}
-    constexpr operator uint64_t() const { return v; }
-    // fuser: INodeNo::ROOT (ll/request.rs, the mount root's inode number).
-    static constexpr uint64_t ROOT = 1;
-    friend constexpr bool operator==(INodeNo a, INodeNo b) { return a.v == b.v; }
-};
-
-struct FileHandle {
-    uint64_t v = 0;
-    constexpr FileHandle() = default;
-    constexpr explicit FileHandle(uint64_t value) : v(value) {}
-    constexpr operator uint64_t() const { return v; }
-    friend constexpr bool operator==(FileHandle a, FileHandle b) { return a.v == b.v; }
-};
-
-struct LockOwner {
-    uint64_t v = 0;
-    constexpr LockOwner() = default;
-    constexpr explicit LockOwner(uint64_t value) : v(value) {}
-    constexpr operator uint64_t() const { return v; }
-    friend constexpr bool operator==(LockOwner a, LockOwner b) { return a.v == b.v; }
-};
-
-struct Generation {
-    uint64_t v = 0;
-    constexpr Generation() = default;
-    constexpr explicit Generation(uint64_t value) : v(value) {}
-    constexpr operator uint64_t() const { return v; }
-    friend constexpr bool operator==(Generation a, Generation b) { return a.v == b.v; }
-};
-
-// fuser: Version (ll/mod.rs), the FUSE protocol version.
-struct Version {
-    uint32_t major = 0;
-    uint32_t minor = 0;
-    friend constexpr bool operator==(Version a, Version b) {
-        return a.major == b.major && a.minor == b.minor;
-    }
-    friend constexpr bool operator<(Version a, Version b) {
-        return a.major != b.major ? a.major < b.major : a.minor < b.minor;
-    }
-};
-
-// fuser: pub enum FileType, variant order kept.
-enum class FileType { NamedPipe, CharDevice, BlockDevice, Directory, RegularFile, Symlink, Socket };
-
-// fuser: OpenAccMode (open_flags.rs), OpenFlags::acc_mode(). C++ deviation: the
-// enumerators carry a trailing underscore, because <fcntl.h> defines O_RDONLY
-// and friends as macros. The overlay does not use acc_mode (it tests the raw
-// bits with O_ACCMODE).
-enum class OpenAccMode { O_RDONLY_ = 0, O_WRONLY_ = 1, O_RDWR_ = 2 };
-
-// fuser: pub struct OpenFlags(pub i32): the raw open(2) flags of a request.
-// `flags.0` in Rust reads `.v` in C++ (or use the implicit int conversion).
-struct OpenFlags {
-    int32_t v = 0;
-    constexpr OpenFlags() = default;
-    constexpr OpenFlags(int32_t value) : v(value) {}
-    constexpr operator int32_t() const { return v; }
-    constexpr OpenAccMode acc_mode() const {
-        // O_ACCMODE is 3 on every Linux architecture.
-        switch (v & 3) {
-        case 1:
-            return OpenAccMode::O_WRONLY_;
-        case 2:
-            return OpenAccMode::O_RDWR_;
-        default:
-            return OpenAccMode::O_RDONLY_;
-        }
-    }
-    friend constexpr bool operator==(OpenFlags a, OpenFlags b) { return a.v == b.v; }
-};
-
-// fuser: pub struct FileAttr (lib.rs 171-206): same fields, same order, so a
-// designated initializer reads like the Rust struct literal. fuser's
-// SystemTime fields are std::chrono::system_clock::time_point.
-struct FileAttr {
-    INodeNo ino{};
-    uint64_t size = 0;
-    uint64_t blocks = 0;
-    std::chrono::system_clock::time_point atime{};
-    std::chrono::system_clock::time_point mtime{};
-    std::chrono::system_clock::time_point ctime{};
-    std::chrono::system_clock::time_point crtime{};
-    FileType kind = FileType::RegularFile;
-    uint16_t perm = 0;
-    uint32_t nlink = 0;
-    uint32_t uid = 0;
-    uint32_t gid = 0;
-    uint32_t rdev = 0;
-    uint32_t blksize = 0;
-    uint32_t flags = 0;
-    friend bool operator==(const FileAttr &, const FileAttr &) = default;
-};
-
-// fuser: pub enum TimeOrNow { SpecificTime(SystemTime), Now } (ll/mod.rs).
-// `match at { TimeOrNow::SpecificTime(t) => .., TimeOrNow::Now => .. }` becomes
-// `if (at.is_now()) { .. } else { auto t = at.time(); .. }`.
-// `TimeOrNow::SpecificTime(t)` constructs from a time_point; `TimeOrNow::Now`
-// (the constant) is the Now value.
-struct TimeOrNow {
-    struct NowTag {};
-    TimeOrNow() = default;                             // fuser: TimeOrNow::Now
-    TimeOrNow(NowTag) {}                               // NOLINT, the same value
-    TimeOrNow(std::chrono::system_clock::time_point t) // NOLINT: SpecificTime(t)
-        : kind_(Kind::SpecificTime), time_(t) {}
-    // fuser: TimeOrNow::SpecificTime(t), spelled TimeOrNow{TimeOrNow::SpecificTime, t}
-    TimeOrNow(NowTag, std::chrono::system_clock::time_point t)
-        : kind_(Kind::SpecificTime), time_(t) {}
-
-    bool is_now() const { return kind_ == Kind::Now; }
-    std::chrono::system_clock::time_point time() const { return time_; }
-
-    static const TimeOrNow Now;
-    // fuser: TimeOrNow::SpecificTime(t), the constructor selector.
-    static const NowTag SpecificTime;
-
-private:
-    enum class Kind { SpecificTime, Now };
-    Kind kind_ = Kind::Now;
-    std::chrono::system_clock::time_point time_{};
-};
-
-// fuser: bitflags! types (ll/flags/*.rs, access_flags.rs, rename_flags.rs,
-// bsd_file_flags.rs). One class per fuser type, same constant names and
-// values, bitflags' methods: empty(), from_bits_retain(), bits(), contains(),
-// intersects(), operator| & |= &= ~, operator==. C++ deviation: bitflags'
-// Display/Debug of a flag set prints the decimal value; a flag set interpolated
-// with {} in a log is formatted by fmt_flags() here.
-#define OVL_FUSE_BITFLAG_TYPES(X)                                                                  \
-    X(FopenFlags)                                                                                  \
-    X(WriteFlags)                                                                                  \
-    X(IoctlFlags)                                                                                  \
-    X(CopyFileRangeFlags)                                                                          \
-    X(RenameFlags)                                                                                 \
-    X(AccessFlags)                                                                                 \
-    X(InitFlags)                                                                                   \
-    X(BsdFileFlags)
-
-namespace detail {
-
-// Inherited into T; the bit operations, contains() and empty() are free
-// functions below, because inside T a member named `empty` would hide
-// bitflags' `T::empty()`.
-template <class U> class BitFlagsStorage {
-public:
-    constexpr BitFlagsStorage() = default;
-    constexpr explicit BitFlagsStorage(U bits) : bits_(bits) {}
-    constexpr U bits() const { return bits_; }
-
-protected:
-    U bits_{0};
-};
-
-} // namespace detail
-
-// The fuser flag types below (ll/flags/*.rs, access_flags.rs, rename_flags.rs,
-// bsd_file_flags.rs): one small class each, same constant names and values as
-// fuser. bitflags' methods keep their names, except Self::empty() (the empty
-// set, a constant in Rust) which becomes the value FopenFlags{}, and is_empty()
-// (the Rust method). C++ deviation: fuser's `impl Display` of a flag set prints
-// its value; fmt_flags() does that, and operator<< forwards to it.
-#define OVL_FUSE_FLAGS_OPERATORS(T, U)                                                             \
-    constexpr T operator|(T a, T b) { return T(U(a.bits() | b.bits())); }                          \
-    constexpr T operator&(T a, T b) { return T(U(a.bits() & b.bits())); }                          \
-    constexpr T operator~(T a) { return T(U(~a.bits())); }                                         \
-    constexpr bool operator==(T a, T b) { return a.bits() == b.bits(); }                           \
-    constexpr bool operator!=(T a, T b) { return a.bits() != b.bits(); }                           \
-    inline std::string fmt_flags(T f) { return std::to_string(f.bits()); }                         \
-    inline std::ostream &operator<<(std::ostream &os, T f) { return os << fmt_flags(f); }
-
-// fuser: FopenFlags (ll/flags/fopen_flags.rs)
-class FopenFlags {
-public:
-    constexpr FopenFlags() = default;
-    constexpr explicit FopenFlags(uint32_t bits) : bits_(bits) {}
-    static constexpr FopenFlags from_bits_retain(uint32_t bits) { return FopenFlags(bits); }
-    constexpr uint32_t bits() const { return bits_; }
-    constexpr bool is_empty() const { return bits_ == 0; }
-    constexpr bool contains(FopenFlags other) const { return (bits_ & other.bits_) == other.bits_; }
-    constexpr bool intersects(FopenFlags other) const { return (bits_ & other.bits_) != 0; }
-    constexpr FopenFlags &operator|=(FopenFlags other) {
-        bits_ |= other.bits_;
-        return *this;
-    }
-    constexpr FopenFlags &operator&=(FopenFlags other) {
-        bits_ &= other.bits_;
-        return *this;
-    }
-    static const FopenFlags FOPEN_DIRECT_IO, FOPEN_KEEP_CACHE, FOPEN_NONSEEKABLE, FOPEN_CACHE_DIR,
-        FOPEN_STREAM, FOPEN_NOFLUSH, FOPEN_PARALLEL_DIRECT_WRITES, FOPEN_PASSTHROUGH;
-
-private:
-    uint32_t bits_ = 0;
-};
-OVL_FUSE_FLAGS_OPERATORS(FopenFlags, uint32_t)
-// The named constants: static const members defined out of line (fuse.cpp), so
-// that each one is a complete object.
-
-// fuser: WriteFlags (ll/flags/write_flags.rs)
-class WriteFlags {
-public:
-    constexpr WriteFlags() = default;
-    constexpr explicit WriteFlags(uint32_t bits) : bits_(bits) {}
-    static constexpr WriteFlags from_bits_retain(uint32_t bits) { return WriteFlags(bits); }
-    constexpr uint32_t bits() const { return bits_; }
-    constexpr bool is_empty() const { return bits_ == 0; }
-    constexpr bool contains(WriteFlags other) const { return (bits_ & other.bits_) == other.bits_; }
-    constexpr bool intersects(WriteFlags other) const { return (bits_ & other.bits_) != 0; }
-    constexpr WriteFlags &operator|=(WriteFlags other) {
-        bits_ |= other.bits_;
-        return *this;
-    }
-    constexpr WriteFlags &operator&=(WriteFlags other) {
-        bits_ &= other.bits_;
-        return *this;
-    }
-    static const WriteFlags FUSE_WRITE_CACHE, FUSE_WRITE_LOCKOWNER, FUSE_WRITE_KILL_SUIDGID;
-
-private:
-    uint32_t bits_ = 0;
-};
-OVL_FUSE_FLAGS_OPERATORS(WriteFlags, uint32_t)
-
-// fuser: IoctlFlags (ll/flags/ioctl_flags.rs)
-class IoctlFlags {
-public:
-    constexpr IoctlFlags() = default;
-    constexpr explicit IoctlFlags(uint32_t bits) : bits_(bits) {}
-    static constexpr IoctlFlags from_bits_retain(uint32_t bits) { return IoctlFlags(bits); }
-    constexpr uint32_t bits() const { return bits_; }
-    constexpr bool is_empty() const { return bits_ == 0; }
-    constexpr bool contains(IoctlFlags other) const { return (bits_ & other.bits_) == other.bits_; }
-    constexpr bool intersects(IoctlFlags other) const { return (bits_ & other.bits_) != 0; }
-    constexpr IoctlFlags &operator|=(IoctlFlags other) {
-        bits_ |= other.bits_;
-        return *this;
-    }
-    constexpr IoctlFlags &operator&=(IoctlFlags other) {
-        bits_ &= other.bits_;
-        return *this;
-    }
-    // C++ deviation: <linux/fuse.h> and <fuse3/fuse_common.h> define these as
-    // macros, so every name carries the trailing underscore like Errno.
-    static const IoctlFlags FUSE_IOCTL_COMPAT_, FUSE_IOCTL_UNRESTRICTED_, FUSE_IOCTL_RETRY_,
-        FUSE_IOCTL_32BIT_, FUSE_IOCTL_DIR_, FUSE_IOCTL_COMPAT_X32_;
-
-private:
-    uint32_t bits_ = 0;
-};
-OVL_FUSE_FLAGS_OPERATORS(IoctlFlags, uint32_t)
-
-// fuser: CopyFileRangeFlags (ll/flags/copy_file_range_flags.rs), u64, no names.
-class CopyFileRangeFlags {
-public:
-    constexpr CopyFileRangeFlags() = default;
-    constexpr explicit CopyFileRangeFlags(uint64_t bits) : bits_(bits) {}
-    static constexpr CopyFileRangeFlags from_bits_retain(uint64_t bits) {
-        return CopyFileRangeFlags(bits);
-    }
-    constexpr uint64_t bits() const { return bits_; }
-    constexpr bool is_empty() const { return bits_ == 0; }
-    constexpr bool contains(CopyFileRangeFlags other) const {
-        return (bits_ & other.bits_) == other.bits_;
-    }
-    constexpr bool intersects(CopyFileRangeFlags other) const { return (bits_ & other.bits_) != 0; }
-    constexpr CopyFileRangeFlags &operator|=(CopyFileRangeFlags other) {
-        bits_ |= other.bits_;
-        return *this;
-    }
-    constexpr CopyFileRangeFlags &operator&=(CopyFileRangeFlags other) {
-        bits_ &= other.bits_;
-        return *this;
-    }
-
-private:
-    uint64_t bits_ = 0;
-};
-OVL_FUSE_FLAGS_OPERATORS(CopyFileRangeFlags, uint64_t)
-
-// fuser: RenameFlags (rename_flags.rs), the renameat2 flags. C++ deviation:
-// glibc stdio.h defines RENAME_NOREPLACE (and siblings) as macros under
-// __USE_GNU, a portable C++ TU cannot rely on them being absent, so the three
-// constants carry a trailing underscore: RENAME_NOREPLACE_ .
-class RenameFlags {
-public:
-    constexpr RenameFlags() = default;
-    constexpr explicit RenameFlags(uint32_t bits) : bits_(bits) {}
-    static constexpr RenameFlags from_bits_retain(uint32_t bits) { return RenameFlags(bits); }
-    constexpr uint32_t bits() const { return bits_; }
-    constexpr bool is_empty() const { return bits_ == 0; }
-    constexpr bool contains(RenameFlags other) const {
-        return (bits_ & other.bits_) == other.bits_;
-    }
-    constexpr bool intersects(RenameFlags other) const { return (bits_ & other.bits_) != 0; }
-    constexpr RenameFlags &operator|=(RenameFlags other) {
-        bits_ |= other.bits_;
-        return *this;
-    }
-    constexpr RenameFlags &operator&=(RenameFlags other) {
-        bits_ &= other.bits_;
-        return *this;
-    }
-    static const RenameFlags RENAME_NOREPLACE_, RENAME_EXCHANGE_, RENAME_WHITEOUT_;
-
-private:
-    uint32_t bits_ = 0;
-};
-OVL_FUSE_FLAGS_OPERATORS(RenameFlags, uint32_t)
-
-// fuser: AccessFlags (access_flags.rs, i32 bitflags). F_OK_ is the empty set
-// (<unistd.h> defines F_OK // fuser: AccessFlags (access_flags.rs, i32 bitflags). F_OK is the empty
-// set. co. as macros, hence the trailing underscore).
-class AccessFlags {
-public:
-    constexpr AccessFlags() = default;
-    constexpr explicit AccessFlags(uint32_t bits) : bits_(bits) {}
-    static constexpr AccessFlags from_bits_retain(uint32_t bits) { return AccessFlags(bits); }
-    constexpr uint32_t bits() const { return bits_; }
-    constexpr bool is_empty() const { return bits_ == 0; }
-    constexpr bool contains(AccessFlags other) const {
-        return (bits_ & other.bits_) == other.bits_;
-    }
-    constexpr bool intersects(AccessFlags other) const { return (bits_ & other.bits_) != 0; }
-    constexpr AccessFlags &operator|=(AccessFlags other) {
-        bits_ |= other.bits_;
-        return *this;
-    }
-    constexpr AccessFlags &operator&=(AccessFlags other) {
-        bits_ &= other.bits_;
-        return *this;
-    }
-    static const AccessFlags F_OK_, X_OK_, W_OK_, R_OK_;
-
-private:
-    uint32_t bits_ = 0;
-};
-OVL_FUSE_FLAGS_OPERATORS(AccessFlags, uint32_t)
-
-// fuser: InitFlags (ll/flags/init_flags.rs), u64. C++ deviation: <linux/fuse.h>
-// defines every FUSE_* capability as a macro, so each constant carries the
-// trailing underscore (InitFlags::FUSE_DONT_MASK_). macOS-only names
-// (FUSE_ALLOCATE etc.) are not defined: this port is Linux.
-class InitFlags {
-public:
-    constexpr InitFlags() = default;
-    constexpr explicit InitFlags(uint64_t bits) : bits_(bits) {}
-    static constexpr InitFlags from_bits_retain(uint64_t bits) { return InitFlags(bits); }
-    constexpr uint64_t bits() const { return bits_; }
-    constexpr bool is_empty() const { return bits_ == 0; }
-    constexpr bool contains(InitFlags other) const { return (bits_ & other.bits_) == other.bits_; }
-    constexpr bool intersects(InitFlags other) const { return (bits_ & other.bits_) != 0; }
-    constexpr InitFlags &operator|=(InitFlags other) {
-        bits_ |= other.bits_;
-        return *this;
-    }
-    constexpr InitFlags &operator&=(InitFlags other) {
-        bits_ &= other.bits_;
-        return *this;
-    }
-    static const InitFlags FUSE_ASYNC_READ_, FUSE_POSIX_LOCKS_, FUSE_FILE_OPS_,
-        FUSE_ATOMIC_O_TRUNC_, FUSE_EXPORT_SUPPORT_, FUSE_BIG_WRITES_, FUSE_DONT_MASK_,
-        FUSE_SPLICE_WRITE_, FUSE_SPLICE_MOVE_, FUSE_SPLICE_READ_, FUSE_FLOCK_LOCKS_,
-        FUSE_HAS_IOCTL_DIR_, FUSE_AUTO_INVAL_DATA_, FUSE_DO_READDIRPLUS_, FUSE_READDIRPLUS_AUTO_,
-        FUSE_ASYNC_DIO_, FUSE_WRITEBACK_CACHE_, FUSE_NO_OPEN_SUPPORT_, FUSE_PARALLEL_DIROPS_,
-        FUSE_HANDLE_KILLPRIV_, FUSE_POSIX_ACL_, FUSE_ABORT_ERROR_, FUSE_MAX_PAGES_,
-        FUSE_CACHE_SYMLINKS_, FUSE_NO_OPENDIR_SUPPORT_, FUSE_EXPLICIT_INVAL_DATA_,
-        FUSE_MAP_ALIGNMENT_, FUSE_SUBMOUNTS_, FUSE_HANDLE_KILLPRIV_V2_, FUSE_SETXATTR_EXT_,
-        FUSE_INIT_EXT_, FUSE_INIT_RESERVED_, FUSE_SECURITY_CTX_, FUSE_HAS_INODE_DAX_,
-        FUSE_CREATE_SUPP_GROUP_, FUSE_HAS_EXPIRE_ONLY_, FUSE_DIRECT_IO_ALLOW_MMAP_,
-        FUSE_PASSTHROUGH_, FUSE_NO_EXPORT_SUPPORT_, FUSE_HAS_RESEND_, FUSE_ALLOW_IDMAP_,
-        FUSE_OVER_IO_URING_, FUSE_REQUEST_TIMEOUT_;
-
-private:
-    uint64_t bits_ = 0;
-};
-OVL_FUSE_FLAGS_OPERATORS(InitFlags, uint64_t)
-
-// fuser: BsdFileFlags (bsd_file_flags.rs), macOS only, always None on Linux.
-class BsdFileFlags {
-public:
-    constexpr BsdFileFlags() = default;
-    constexpr explicit BsdFileFlags(uint32_t bits) : bits_(bits) {}
-    static constexpr BsdFileFlags from_bits_retain(uint32_t bits) { return BsdFileFlags(bits); }
-    constexpr uint32_t bits() const { return bits_; }
-    constexpr bool is_empty() const { return bits_ == 0; }
-    constexpr bool contains(BsdFileFlags other) const {
-        return (bits_ & other.bits_) == other.bits_;
-    }
-    constexpr bool intersects(BsdFileFlags other) const { return (bits_ & other.bits_) != 0; }
-    constexpr BsdFileFlags &operator|=(BsdFileFlags other) {
-        bits_ |= other.bits_;
-        return *this;
-    }
-    constexpr BsdFileFlags &operator&=(BsdFileFlags other) {
-        bits_ &= other.bits_;
-        return *this;
-    }
-
-private:
-    uint32_t bits_ = 0;
-};
-OVL_FUSE_FLAGS_OPERATORS(BsdFileFlags, uint32_t)
+// reply.rs (fuser high-level Reply* objects), before the session headers that
+// produce the ChannelSender they reply through.
+#include "fuse/reply.hpp"
 
 // ---------------------------------------------------------------------------
-// Errno (fuser: ll/mod.rs 66-290)
-// ---------------------------------------------------------------------------
-
-// fuser: pub struct Errno(NonZeroI32): a positive errno value. The constants
-// are the fuser ones. The implicit constructor from int is fuser's
-// Errno::from_i32 ("defaulting to EIO if it is not positive") without the
-// assert: a non-positive value becomes EIO, so `reply.error(errno_int)` with a
-// positive errno is exact and a zero never aborts the daemon (AGENTS.md).
-// C++ deviation: <errno.h> defines EPERM & co. as macros, which cannot be class
-// members, so every constant carries a trailing underscore: Errno::ENOENT_
-// (fuser: Errno::ENOENT), Errno::NO_XATTR_ (fuser: NO_XATTR).
-class Errno {
-public:
-    Errno() = default;
-    Errno(int code) : code_((code > 0) ? code : EIO_CODE) {}
-
-    static Errno from_i32(int err) { return Errno(err); }
-    // fuser: the positive value (NonZeroI32::get)
-    int code() const { return code_; }
-    // The value fuse_reply_err takes: the negated errno.
-    int raw() const { return -code_; }
-
-    friend bool operator==(Errno a, Errno b) { return a.code_ == b.code_; }
-    friend bool operator!=(Errno a, Errno b) { return a.code_ != b.code_; }
-
-    static constexpr int EIO_CODE = 5;
-
-    static const Errno EPERM_, ENOENT_, ESRCH_, EINTR_, EIO_, ENXIO_, E2BIG_, ENOEXEC_, EBADF_,
-        ECHILD_, EAGAIN_, ENOMEM_, EACCES_, EFAULT_, ENOTBLK_, EBUSY_, EEXIST_, EXDEV_, ENODEV_,
-        ENOTDIR_, EISDIR_, EINVAL_, ENFILE_, EMFILE_, ENOTTY_, ETXTBSY_, EFBIG_, ENOSPC_, ESPIPE_,
-        EROFS_, EMLINK_, EPIPE_, EDOM_, ERANGE_, EDEADLK_, ENAMETOOLONG_, ENOLCK_, ENOSYS_,
-        ENOTEMPTY_, ELOOP_, EWOULDBLOCK_, ENOMSG_, EIDRM_, EREMOTE_, ENOLINK_, EPROTO_, EMULTIHOP_,
-        EBADMSG_, EOVERFLOW_, EILSEQ_, EUSERS_, ENOTSOCK_, EDESTADDRREQ_, EMSGSIZE_, EPROTOTYPE_,
-        ENOPROTOOPT_, EPROTONOSUPPORT_, ESOCKTNOSUPPORT_, EOPNOTSUPP_, EPFNOSUPPORT_, EAFNOSUPPORT_,
-        EADDRINUSE_, EADDRNOTAVAIL_, ENETDOWN_, ENETUNREACH_, ENETRESET_, ECONNABORTED_,
-        ECONNRESET_, ENOBUFS_, EISCONN_, ENOTCONN_, ESHUTDOWN_, ETOOMANYREFS_, ETIMEDOUT_,
-        ECONNREFUSED_, EHOSTDOWN_, EHOSTUNREACH_, EALREADY_, EINPROGRESS_, ESTALE_, EDQUOT_,
-        ECANCELED_, EOWNERDEAD_, ENOTRECOVERABLE_, ENOTSUP_, ENODATA_, NO_XATTR_;
-
-private:
-    int code_ = EIO_CODE;
-};
-
-// ---------------------------------------------------------------------------
-// Time helpers (fuser: std::time)
-// ---------------------------------------------------------------------------
-
-using Duration = std::chrono::nanoseconds;
-// fuser: Duration::ZERO
-inline constexpr Duration ZERO_DURATION{0};
-// fuser: Duration::from_secs_f64(secs): rounds to the nearest nanosecond, and
-// maps a negative or non-finite value to the Duration that fuser's own
-// conversion produces only for finite values; see fuse.cpp.
-Duration secs_f64(double secs);
-// fuser: UNIX_EPOCH
-inline constexpr std::chrono::system_clock::time_point UNIX_EPOCH{};
-
-// fuser: Option<T> for a T that is not copyable (a reply object handed to a
-// helper). Has<T> stands for a possibly empty optional WITHOUT stating that its
-// payload is copyable, which std::optional<T> would require; Rust moves the
-// value out of the Option, and so does take().
-template <class T> class Has {
-public:
-    Has() = default;
-    Has(T value)
-        : value_(std::make_unique<T>(std::move(value))) {} // NOLINT: implicit, like Some(x)
-    Has(const Has &) = delete;
-    Has &operator=(const Has &) = delete;
-    Has(Has &&) noexcept = default;
-    Has &operator=(Has &&) noexcept = default;
-
-    bool has_value() const { return value_ != nullptr; }
-    // fuser: Option::is_some / is_none
-    bool is_some() const { return has_value(); }
-    bool is_none() const { return !has_value(); }
-    T &operator*() { return *value_; }
-    const T &operator*() const { return *value_; }
-    T *operator->() { return value_.get(); }
-    const T *operator->() const { return value_.get(); }
-    T *get() { return value_.get(); }
-    const T *get() const { return value_.get(); }
-    // fuser: Option::take()
-    Has take() { return Has(std::move(value_)); }
-
-private:
-    Has(std::unique_ptr<T> value) : value_(std::move(value)) {}
-    std::unique_ptr<T> value_;
-};
-
-// ---------------------------------------------------------------------------
-// Request (fuser: request_param.rs)
-// ---------------------------------------------------------------------------
-
-// fuser: pub struct Request: the kernel's request header. fuser parses the
-// header itself; libfuse3 keeps it inside fuse_req_t and exposes it through
-// fuse_req_ctx(), so fuse.cpp fills this struct before dispatch.
-class Request {
-public:
-    // Returns the unique identifier of this request
-    uint64_t unique() const { return unique_; }
-    // Returns the uid of this request
-    uint32_t uid() const { return uid_; }
-    // Returns the gid of this request
-    uint32_t gid() const { return gid_; }
-    // Returns the pid of this request
-    uint32_t pid() const { return pid_; }
-
-    Request() = default;
-    Request(uint64_t unique, uint32_t uid, uint32_t gid, uint32_t pid)
-        : unique_(unique), uid_(uid), gid_(gid), pid_(pid) {}
-
-private:
-    uint64_t unique_ = 0;
-    uint32_t uid_ = 0;
-    uint32_t gid_ = 0;
-    uint32_t pid_ = 0;
-};
-
-// The request context the reply objects read after the fuse_req_t they hold:
-// the readdir reply buffer size (fuse_readdir's `size`), which fuser's reply
-// objects take as a constructor argument. Defined in fuse.cpp.
-struct RequestScope;
-
-// ---------------------------------------------------------------------------
-// Replies (fuser: reply.rs)
+// Mount options and session configuration (fuser: mnt/mount_options.rs)
 // ---------------------------------------------------------------------------
 //
-// In fuser a reply object is consumed by the one reply method called on it ("A
-// reply *must always* be used (by calling either `ok()` or `error()` exactly
-// once)", reply.rs 6-7) and answered with EIO if dropped unused (reply.rs
-// 139-149). Here every reply type is move-only and holds a shared handle to the
-// request; the first reply method answers it, and a reply object destroyed
-// unanswered answers EIO. All reply methods are void, like fuser's.
+// fuser's pub struct Config and pub enum MountOption are part of the public
+// surface of fuse.hpp (PLAN2 section 3), so they stay declared here: the mount
+// and session headers include fuse.hpp for them. Their bodies -- to_string,
+// check_option_conflicts, the option classification -- are in
+// src/fuse/mnt/mount_options.cpp (owner: mnt).
 
-// fuser: BackingId (passthrough.rs): a reference to an fd registered with the
-// kernel for FUSE passthrough. Created by open_backing (fuse_passthrough_open)
-// and released in the destructor (fuse_passthrough_close), like fuser's Drop;
-// move-only, shared as std::shared_ptr (Rust: Arc<BackingId>).
-class BackingId {
-public:
-    BackingId() = default;
-    // SESSION_FD: the /dev/fuse descriptor the id was registered on; fuser's
-    // Drop sends FUSE_DEV_IOC_BACKING_CLOSE on the channel it holds, and the
-    // adapter only has the fd the create happened on.
-    BackingId(int backing_id, int target_fd, int session_fd)
-        : backing_id_(backing_id), session_fd_(session_fd), target_fd_(target_fd) {}
-    BackingId(BackingId &&other) noexcept;
-    BackingId &operator=(BackingId &&other) noexcept;
-    BackingId(const BackingId &) = delete;
-    BackingId &operator=(const BackingId &) = delete;
-    ~BackingId();
-
-    // fuser: BackingId::backing_id, the value written into fuse_open_out.
-    int backing_id() const { return backing_id_; }
-
-    // fuser: BackingId::create (passthrough.rs), used by the reply objects:
-    // registers FD with the kernel through the request's /dev/fuse connection
-    // (libfuse3: fuse_passthrough_open(req, fd)). Err: the text of the failing
-    // ioctl, as fuser's io::Error Displays it.
-    static std::expected<BackingId, std::string> create(fuse_req_t req, int fd);
-
-private:
-    void release();
-    int backing_id_ = -1;
-    int session_fd_ = -1;
-    // C++ deviation: fuser's FUSE_DEV_IOC_BACKING_OPEN keeps the target fd in
-    // the kernel and the daemon keeps it open; fuse_passthrough_open does not
-    // take ownership of the fd, so the adapter closes the duplicate it made.
-    int target_fd_ = -1;
-};
-
-class ReplyCore; // fuse.cpp: one fuse_req_t, answered once
-
-#define OVL_FUSE_REPLY_TYPES(X)                                                                    \
-    X(ReplyEmpty)                                                                                  \
-    X(ReplyData)                                                                                   \
-    X(ReplyEntry)                                                                                  \
-    X(ReplyAttr)                                                                                   \
-    X(ReplyOpen)                                                                                   \
-    X(ReplyWrite)                                                                                  \
-    X(ReplyStatfs)                                                                                 \
-    X(ReplyCreate)                                                                                 \
-    X(ReplyIoctl)                                                                                  \
-    X(ReplyLseek)                                                                                  \
-    X(ReplyXattr)                                                                                  \
-    X(ReplyDirectory)                                                                              \
-    X(ReplyDirectoryPlus)
-
-// fuser: ReplyEmpty
-class ReplyEmpty {
-public:
-    ReplyEmpty(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
-        : core_(std::move(core)) {
-        (void)scope;
-    }
-    ReplyEmpty(ReplyEmpty &&) noexcept = default;
-    ReplyEmpty &operator=(ReplyEmpty &&) noexcept = default;
-    ReplyEmpty(const ReplyEmpty &) = delete;
-    ReplyEmpty &operator=(const ReplyEmpty &) = delete;
-    ~ReplyEmpty();
-
-    // Reply to a request with nothing
-    void ok();
-    // Reply to a request with the given error code
-    void error(Errno err);
-
-protected:
-    ReplyEmpty() = default;
-    std::shared_ptr<ReplyCore> core_;
-};
-
-// fuser: ReplyData
-class ReplyData {
-public:
-    ReplyData(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) {
-        (void)scope;
-    }
-    ReplyData(ReplyData &&) noexcept = default;
-    ReplyData &operator=(ReplyData &&) noexcept = default;
-    ReplyData(const ReplyData &) = delete;
-    ReplyData &operator=(const ReplyData &) = delete;
-    ~ReplyData();
-
-    // Reply to a request with the given data (`&[u8]`, `&Vec<u8>`)
-    void data(const void *buf, size_t len);
-    void data(std::string_view buf) { data(buf.data(), buf.size()); }
-    void data(const std::vector<uint8_t> &buf) { data(buf.data(), buf.size()); }
-    // Reply to a request with the given error code
-    void error(Errno err);
-
-private:
-    std::shared_ptr<ReplyCore> core_;
-};
-
-// fuser: ReplyEntry
-class ReplyEntry {
-public:
-    ReplyEntry(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
-        : core_(std::move(core)) {
-        (void)scope;
-    }
-    ReplyEntry(ReplyEntry &&) noexcept = default;
-    ReplyEntry &operator=(ReplyEntry &&) noexcept = default;
-    ReplyEntry(const ReplyEntry &) = delete;
-    ReplyEntry &operator=(const ReplyEntry &) = delete;
-    ~ReplyEntry();
-
-    // Reply to a request with the given entry (fuser sends ttl as entry_valid
-    // and as attr_valid, reply.rs 223-233)
-    void entry(const Duration &ttl, const FileAttr &attr, Generation generation);
-    // Reply to a request with the given error code
-    void error(Errno err);
-
-private:
-    std::shared_ptr<ReplyCore> core_;
-};
-
-// fuser: ReplyAttr
-class ReplyAttr {
-public:
-    ReplyAttr(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) {
-        (void)scope;
-    }
-    ReplyAttr(ReplyAttr &&) noexcept = default;
-    ReplyAttr &operator=(ReplyAttr &&) noexcept = default;
-    ReplyAttr(const ReplyAttr &) = delete;
-    ReplyAttr &operator=(const ReplyAttr &) = delete;
-    ~ReplyAttr();
-
-    // Reply to a request with the given attribute
-    void attr(const Duration &ttl, const FileAttr &attr);
-    // Reply to a request with the given error code
-    void error(Errno err);
-
-private:
-    std::shared_ptr<ReplyCore> core_;
-};
-
-// fuser: ReplyOpen
-class ReplyOpen {
-public:
-    ReplyOpen(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) {
-        (void)scope;
-    }
-    ReplyOpen(ReplyOpen &&) noexcept = default;
-    ReplyOpen &operator=(ReplyOpen &&) noexcept = default;
-    ReplyOpen(const ReplyOpen &) = delete;
-    ReplyOpen &operator=(const ReplyOpen &) = delete;
-    ~ReplyOpen();
-
-    // Reply to a request with the given open result
-    void opened(FileHandle fh, FopenFlags flags);
-    // Registers a fd for passthrough, returning a BackingId for a later
-    // opened_passthrough (fuser reply.rs 325-348). Err: the text fuser's
-    // io::Error would Display ("..." from the failing ioctl), logged by the
-    // caller as info!("passthrough disabled at runtime: {}", e).
-    std::expected<BackingId, std::string> open_backing(int fd) const;
-    // Reply to a request with an opened backing id
-    void opened_passthrough(FileHandle fh, FopenFlags flags, const BackingId &backing_id);
-    // Reply to a request with the given error code
-    void error(Errno err);
-
-private:
-    std::shared_ptr<ReplyCore> core_;
-};
-
-// fuser: ReplyWrite
-class ReplyWrite {
-public:
-    ReplyWrite(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
-        : core_(std::move(core)) {
-        (void)scope;
-    }
-    ReplyWrite(ReplyWrite &&) noexcept = default;
-    ReplyWrite &operator=(ReplyWrite &&) noexcept = default;
-    ReplyWrite(const ReplyWrite &) = delete;
-    ReplyWrite &operator=(const ReplyWrite &) = delete;
-    ~ReplyWrite();
-
-    // Reply to a request with the number of bytes written
-    void written(uint32_t size);
-    // Reply to a request with the given error code
-    void error(Errno err);
-
-private:
-    std::shared_ptr<ReplyCore> core_;
-};
-
-// fuser: ReplyStatfs
-class ReplyStatfs {
-public:
-    ReplyStatfs(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
-        : core_(std::move(core)) {
-        (void)scope;
-    }
-    ReplyStatfs(ReplyStatfs &&) noexcept = default;
-    ReplyStatfs &operator=(ReplyStatfs &&) noexcept = default;
-    ReplyStatfs(const ReplyStatfs &) = delete;
-    ReplyStatfs &operator=(const ReplyStatfs &) = delete;
-    ~ReplyStatfs();
-
-    // Reply to a statfs request with filesystem information (fuser's argument
-    // order, reply.rs 400-417)
-    void statfs(uint64_t blocks, uint64_t bfree, uint64_t bavail, uint64_t files, uint64_t ffree,
-                uint32_t bsize, uint32_t namelen, uint32_t frsize);
-    // Reply to a request with the given error code
-    void error(Errno err);
-
-private:
-    std::shared_ptr<ReplyCore> core_;
-};
-
-// fuser: ReplyCreate
-class ReplyCreate {
-public:
-    ReplyCreate(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
-        : core_(std::move(core)) {
-        (void)scope;
-    }
-    ReplyCreate(ReplyCreate &&) noexcept = default;
-    ReplyCreate &operator=(ReplyCreate &&) noexcept = default;
-    ReplyCreate(const ReplyCreate &) = delete;
-    ReplyCreate &operator=(const ReplyCreate &) = delete;
-    ~ReplyCreate();
-
-    // Reply to a request with a newly created file entry and its open handle
-    void created(const Duration &ttl, const FileAttr &attr, Generation generation, FileHandle fh,
-                 FopenFlags flags);
-    // fuser: ReplyCreate::open_backing
-    std::expected<BackingId, std::string> open_backing(int fd) const;
-    // Reply to a request with an opened backing id
-    void created_passthrough(const Duration &ttl, const FileAttr &attr, Generation generation,
-                             FileHandle fh, FopenFlags flags, const BackingId &backing_id);
-    // Reply to a request with the given error code
-    void error(Errno err);
-
-private:
-    std::shared_ptr<ReplyCore> core_;
-};
-
-// fuser: ReplyIoctl
-class ReplyIoctl {
-public:
-    ReplyIoctl(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
-        : core_(std::move(core)) {
-        (void)scope;
-    }
-    ReplyIoctl(ReplyIoctl &&) noexcept = default;
-    ReplyIoctl &operator=(ReplyIoctl &&) noexcept = default;
-    ReplyIoctl(const ReplyIoctl &) = delete;
-    ReplyIoctl &operator=(const ReplyIoctl &) = delete;
-    ~ReplyIoctl();
-
-    // Reply to a request with an ioctl: `result` is fuse_ioctl_out's result
-    // field, followed by the output data (fuser reply.rs 575-586).
-    void ioctl(int32_t result, const void *buf, size_t len);
-    void ioctl(int32_t result, std::string_view buf) { ioctl(result, buf.data(), buf.size()); }
-    // Reply to a request with the given error code
-    void error(Errno err);
-
-private:
-    std::shared_ptr<ReplyCore> core_;
-};
-
-// fuser: ReplyLseek
-class ReplyLseek {
-public:
-    ReplyLseek(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
-        : core_(std::move(core)) {
-        (void)scope;
-    }
-    ReplyLseek(ReplyLseek &&) noexcept = default;
-    ReplyLseek &operator=(ReplyLseek &&) noexcept = default;
-    ReplyLseek(const ReplyLseek &) = delete;
-    ReplyLseek &operator=(const ReplyLseek &) = delete;
-    ~ReplyLseek();
-
-    // Reply to a request with seeked offset
-    void offset(int64_t offset);
-    // Reply to a request with the given error code
-    void error(Errno err);
-
-private:
-    std::shared_ptr<ReplyCore> core_;
-};
-
-// fuser: ReplyXattr
-class ReplyXattr {
-public:
-    ReplyXattr(std::shared_ptr<ReplyCore> core, const RequestScope *scope)
-        : core_(std::move(core)) {
-        (void)scope;
-    }
-    ReplyXattr(ReplyXattr &&) noexcept = default;
-    ReplyXattr &operator=(ReplyXattr &&) noexcept = default;
-    ReplyXattr(const ReplyXattr &) = delete;
-    ReplyXattr &operator=(const ReplyXattr &) = delete;
-    ~ReplyXattr();
-
-    // Reply to a request with the size of an extended attribute
-    void size(uint32_t size);
-    // Reply to a request with the data of an extended attribute
-    void data(const void *buf, size_t len);
-    void data(std::string_view buf) { data(buf.data(), buf.size()); }
-    void data(const std::vector<uint8_t> &buf) { data(buf.data(), buf.size()); }
-    // Reply to a request with the given error code
-    void error(Errno err);
-
-private:
-    std::shared_ptr<ReplyCore> core_;
-};
-
-// fuser: ReplyDirectory (the request size is captured at creation, as fuser's
-// DirEntList)
-class ReplyDirectory : public ReplyEmpty {
-public:
-    ReplyDirectory(std::shared_ptr<ReplyCore> core, const RequestScope *scope);
-    ReplyDirectory(ReplyDirectory &&) noexcept;
-    ReplyDirectory &operator=(ReplyDirectory &&) noexcept;
-    ReplyDirectory(const ReplyDirectory &) = delete;
-    ReplyDirectory &operator=(const ReplyDirectory &) = delete;
-    ~ReplyDirectory();
-
-    // Add an entry to the directory reply buffer. Returns true if the buffer
-    // is full and the entry was not added.
-    bool add(INodeNo ino, uint64_t offset, FileType kind, std::string_view name);
-    // Reply to a request with the filled directory buffer
-    void ok();
-    // Reply to a request with the given error code (ReplyEmpty::error)
-
-private:
-    struct State; // fuse.cpp: the entries added so far
-    std::unique_ptr<State> state_;
-};
-
-// fuser: ReplyDirectoryPlus
-class ReplyDirectoryPlus : public ReplyEmpty {
-public:
-    ReplyDirectoryPlus(std::shared_ptr<ReplyCore> core, const RequestScope *scope);
-    ReplyDirectoryPlus(ReplyDirectoryPlus &&) noexcept;
-    ReplyDirectoryPlus &operator=(ReplyDirectoryPlus &&) noexcept;
-    ReplyDirectoryPlus(const ReplyDirectoryPlus &) = delete;
-    ReplyDirectoryPlus &operator=(const ReplyDirectoryPlus &) = delete;
-    ~ReplyDirectoryPlus();
-
-    // Add an entry to the directory reply buffer (ttl is entry_valid and
-    // attr_valid, as fuser reply.rs 687-706). Returns true if the buffer is
-    // full and the entry was not added.
-    bool add(INodeNo ino, uint64_t offset, std::string_view name, const Duration &ttl,
-             const FileAttr &attr, Generation generation);
-    // Reply to a request with the filled directory buffer
-    void ok();
-    // Reply to a request with the given error code (ReplyEmpty::error)
-
-private:
-    struct State; // fuse.cpp: the entries added so far
-    std::unique_ptr<State> state_;
-};
-
-// ---------------------------------------------------------------------------
-// Notifier (fuser: notify.rs)
-// ---------------------------------------------------------------------------
-
-// fuser: pub struct Notifier(ChannelSender): a handle to send notifications to
-// the kernel; copied freely (fuser derives Clone).
-class Notifier {
-public:
-    Notifier() = default;
-    explicit Notifier(fuse_session *se) : se_(se) {}
-
-    // Invalidate the kernel cache for a given inode (metadata and data in the
-    // given range). ENOENT is harmless for an invalidation and reported as
-    // success, as fuser's send_inval does (notify.rs 108-116).
-    std::expected<void, Errno> inval_inode(INodeNo ino, int64_t offset, int64_t len) const;
-    // Invalidate the kernel cache for a given directory entry.
-    std::expected<void, Errno> inval_entry(INodeNo parent, std::string_view name) const;
-
-private:
-    fuse_session *se_ = nullptr;
-};
-
-// ---------------------------------------------------------------------------
-// KernelConfig (fuser: lib.rs 208-392)
-// ---------------------------------------------------------------------------
-
-// Configuration of the fuse kernel module connection, handed to
-// Filesystem::init.
-class KernelConfig {
-public:
-    // fuser: KernelConfig::new
-    KernelConfig(InitFlags capabilities, uint32_t max_readahead, Version kernel_abi);
-
-    // Set the maximum stacking depth of the filesystem (at most 2)
-    std::expected<uint32_t, uint32_t> set_max_stack_depth(uint32_t value);
-    // Set the timestamp granularity
-    std::expected<Duration, Duration> set_time_granularity(Duration value);
-    // Set the maximum write size for a single request
-    std::expected<uint32_t, uint32_t> set_max_write(uint32_t value);
-    // Set the maximum readahead size
-    std::expected<uint32_t, uint32_t> set_max_readahead(uint32_t value);
-    // Query kernel capabilities (FUSE_INIT_EXT masked out, as fuser)
-    InitFlags capabilities() const;
-    // Kernel ABI version
-    Version kernel_abi() const { return kernel_abi_; }
-    // Add a set of capabilities. Err: the bits the kernel does not support.
-    std::expected<void, InitFlags> add_capabilities(InitFlags capabilities_to_add);
-    // Set the maximum number of pending background requests
-    std::expected<uint16_t, uint16_t> set_max_background(uint16_t value);
-    // Set the congestion threshold of background requests
-    std::expected<uint16_t, uint16_t> set_congestion_threshold(uint16_t value);
-
-    InitFlags requested() const { return requested_; }
-    uint32_t max_readahead() const { return max_readahead_; }
-    uint32_t max_write() const { return max_write_; }
-    uint16_t max_background() const { return max_background_; }
-    uint16_t congestion_threshold() const;
-    uint32_t max_stack_depth() const { return max_stack_depth_; }
-    uint16_t max_pages() const;
-    Duration time_gran() const { return time_gran_; }
-
-private:
-    InitFlags capabilities_;
-    InitFlags requested_;
-    uint32_t max_readahead_;
-    uint32_t max_max_readahead_;
-    uint16_t max_background_;
-    std::optional<uint16_t> congestion_threshold_;
-    uint32_t max_write_;
-    Duration time_gran_;
-    uint32_t max_stack_depth_;
-    Version kernel_abi_;
-};
-
-// ---------------------------------------------------------------------------
-// Mount options and session configuration (fuser: mnt/mount_options.rs,
-// session.rs)
-// ---------------------------------------------------------------------------
+namespace ovl::fuse {
 
 // fuser: pub enum MountOption (mount_options.rs 26-73). The parameterless
 // enumerators below and the constructors MountOption::FSName(name) etc.
@@ -1109,7 +130,10 @@ private:
     std::string value_;
 };
 
-// fuser: pub enum SessionACL (session.rs 56-66)
+// fuser: pub enum SessionACL (session.rs 56-66). Declared here because Config
+// (below) holds one and session.hpp includes this header; the two SessionACL
+// users, the ACL filter in request.cpp and mnt's acl_to_mount_option, both see
+// this one definition.
 enum class SessionACL { All, RootAndOwner, Owner };
 
 // fuser: pub struct Config (mount_options.rs 9-21)
@@ -1125,207 +149,6 @@ struct Config {
 // fuser: check_option_conflicts (mount_options.rs 101-118): Err for
 // "Conflicting mount options found: [...]" (Rust Debug of the option set).
 std::expected<void, std::string> check_option_conflicts(const Config &config);
-
-// ---------------------------------------------------------------------------
-// Filesystem (fuser: lib.rs 394-1043)
-// ---------------------------------------------------------------------------
-
-// The filesystem, with fuser's method names, argument order and defaults.
-// fuser's trait gets `&self` for the operations and `&mut self` for init and
-// destroy; the adapter serialises init and destroy (they run outside the
-// dispatch loop), so all methods take no constness.
-// Ranges taken by value in fuser (&[u8]) are (const void*, size_t) here;
-// Option<&T> is a pointer.
-class Filesystem {
-public:
-    virtual ~Filesystem() = default;
-
-    // Initialize filesystem. io::Result<()> is expected<void, int> (errno).
-    virtual std::expected<void, int> init(const Request &req, KernelConfig &config);
-    // Clean up filesystem.
-    virtual void destroy();
-
-    virtual void lookup(const Request &req, INodeNo parent, std::string_view name,
-                        ReplyEntry reply);
-    virtual void forget(const Request &req, INodeNo ino, uint64_t nlookup);
-    virtual void getattr(const Request &req, INodeNo ino, std::optional<FileHandle> fh,
-                         ReplyAttr reply);
-    virtual void setattr(const Request &req, INodeNo ino, std::optional<uint32_t> mode,
-                         std::optional<uint32_t> uid, std::optional<uint32_t> gid,
-                         std::optional<uint64_t> size, std::optional<TimeOrNow> atime,
-                         std::optional<TimeOrNow> mtime,
-                         std::optional<std::chrono::system_clock::time_point> ctime,
-                         std::optional<FileHandle> fh,
-                         std::optional<std::chrono::system_clock::time_point> crtime,
-                         std::optional<std::chrono::system_clock::time_point> chgtime,
-                         std::optional<std::chrono::system_clock::time_point> bkuptime,
-                         std::optional<BsdFileFlags> flags, ReplyAttr reply);
-    virtual void readlink(const Request &req, INodeNo ino, ReplyData reply);
-    virtual void mknod(const Request &req, INodeNo parent, std::string_view name, uint32_t mode,
-                       uint32_t umask, uint32_t rdev, ReplyEntry reply);
-    virtual void mkdir(const Request &req, INodeNo parent, std::string_view name, uint32_t mode,
-                       uint32_t umask, ReplyEntry reply);
-    virtual void unlink(const Request &req, INodeNo parent, std::string_view name,
-                        ReplyEmpty reply);
-    virtual void rmdir(const Request &req, INodeNo parent, std::string_view name, ReplyEmpty reply);
-    virtual void symlink(const Request &req, INodeNo parent, std::string_view link_name,
-                         std::string_view target, ReplyEntry reply);
-    virtual void rename(const Request &req, INodeNo parent, std::string_view name,
-                        INodeNo newparent, std::string_view newname, RenameFlags flags,
-                        ReplyEmpty reply);
-    virtual void link(const Request &req, INodeNo ino, INodeNo newparent, std::string_view newname,
-                      ReplyEntry reply);
-    virtual void open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen reply);
-    virtual void read(const Request &req, INodeNo ino, FileHandle fh, uint64_t offset,
-                      uint32_t size, OpenFlags flags, std::optional<LockOwner> lock_owner,
-                      ReplyData reply);
-    virtual void write(const Request &req, INodeNo ino, FileHandle fh, uint64_t offset,
-                       const void *data, size_t data_len, WriteFlags write_flags, OpenFlags flags,
-                       std::optional<LockOwner> lock_owner, ReplyWrite reply);
-    virtual void flush(const Request &req, INodeNo ino, FileHandle fh, LockOwner lock_owner,
-                       ReplyEmpty reply);
-    virtual void release(const Request &req, INodeNo ino, FileHandle fh, OpenFlags flags,
-                         std::optional<LockOwner> lock_owner, bool flush, ReplyEmpty reply);
-    virtual void fsync(const Request &req, INodeNo ino, FileHandle fh, bool datasync,
-                       ReplyEmpty reply);
-    virtual void opendir(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen reply);
-    virtual void readdir(const Request &req, INodeNo ino, FileHandle fh, uint64_t offset,
-                         ReplyDirectory reply);
-    virtual void readdirplus(const Request &req, INodeNo ino, FileHandle fh, uint64_t offset,
-                             ReplyDirectoryPlus reply);
-    virtual void releasedir(const Request &req, INodeNo ino, FileHandle fh, OpenFlags flags,
-                            ReplyEmpty reply);
-    virtual void fsyncdir(const Request &req, INodeNo ino, FileHandle fh, bool datasync,
-                          ReplyEmpty reply);
-    virtual void statfs(const Request &req, INodeNo ino, ReplyStatfs reply);
-    virtual void setxattr(const Request &req, INodeNo ino, std::string_view name, const void *value,
-                          size_t value_len, int32_t flags, uint32_t position, ReplyEmpty reply);
-    virtual void getxattr(const Request &req, INodeNo ino, std::string_view name, uint32_t size,
-                          ReplyXattr reply);
-    virtual void listxattr(const Request &req, INodeNo ino, uint32_t size, ReplyXattr reply);
-    virtual void removexattr(const Request &req, INodeNo ino, std::string_view name,
-                             ReplyEmpty reply);
-    virtual void access(const Request &req, INodeNo ino, AccessFlags mask, ReplyEmpty reply);
-    virtual void create(const Request &req, INodeNo parent, std::string_view name, uint32_t mode,
-                        uint32_t umask, int32_t flags, ReplyCreate reply);
-    virtual void ioctl(const Request &req, INodeNo ino, FileHandle fh, IoctlFlags flags,
-                       uint32_t cmd, const void *in_data, size_t in_data_len, uint32_t out_size,
-                       ReplyIoctl reply);
-    virtual void fallocate(const Request &req, INodeNo ino, FileHandle fh, uint64_t offset,
-                           uint64_t length, int32_t mode, ReplyEmpty reply);
-    virtual void lseek(const Request &req, INodeNo ino, FileHandle fh, int64_t offset,
-                       int32_t whence, ReplyLseek reply);
-    virtual void copy_file_range(const Request &req, INodeNo ino_in, FileHandle fh_in,
-                                 uint64_t offset_in, INodeNo ino_out, FileHandle fh_out,
-                                 uint64_t offset_out, uint64_t len, CopyFileRangeFlags flags,
-                                 ReplyWrite reply);
-};
-
-// ---------------------------------------------------------------------------
-// Session and BackgroundSession (fuser: session.rs)
-// ---------------------------------------------------------------------------
-
-struct SessionImpl;      // fuse_session.cpp: the mounted session behind Session
-class BackgroundSession; // defined below, returned by Session::spawn()
-// fuse.cpp's per-session adapter state, which fuse_session.cpp builds for the
-// session: its fuse_lowlevel_ops, filesystem and ACL. The returned handle
-// owns the state and the session keeps it for the whole loop.
-std::shared_ptr<void> adapter_state_new(Filesystem *fs, SessionACL acl);
-// fuse.cpp: the KernelConfig of an INIT the session drives itself, and the
-// capability bits libfuse3 understands (fuse_common.h FUSE_CAP_*) translated to
-// and from the kernel's (fuse.hpp InitFlags).
-KernelConfig kernel_config_of(const struct fuse_conn_info *conn);
-// fuse.cpp: the kernel's raw capability word (struct fuse_init_in
-// flags | flags2 << 32), parsed from the FUSE_INIT request by the session's
-// handshake before libfuse3 processes it. init() and the capability log are
-// fuser's, and fuser answers from the kernel's bits (request.rs 982-990), not
-// from libfuse3's FUSE_CAP_* set, which has no name for BIG_WRITES, MAX_PAGES
-// and the extended bits it does not model.
-void set_kernel_init_flags(uint64_t flags);
-void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg);
-uint64_t to_libfuse_caps(uint64_t kernel_bits);
-uint64_t from_libfuse_caps(uint64_t libfuse_bits);
-// The fuse_lowlevel_ops of the state (a struct fuse_lowlevel_ops*).
-const void *adapter_lowlevel_ops(const void *state);
-size_t adapter_lowlevel_ops_size();
-void adapter_session_set(void *state, struct fuse_session *se);
-void adapter_init(void *state, struct fuse_conn_info *conn);
-int adapter_init_error(const void *state);
-bool adapter_init_done(const void *state);
-
-// fuser: pub struct Session<FS>: a mounted filesystem and its event loop.
-// The adapter owns the Filesystem for the whole session (fuser keeps it inside
-// the Session) and is responsible for destroy() after the loop ends.
-class Session {
-public:
-    // fuser: Session::new(filesystem, mountpoint, options): mounts, then sends
-    // the INIT reply. Err: the message main.rs logs after "mount failed: ".
-    static std::expected<Session, std::string> new_(Filesystem &fs, std::string_view mountpoint,
-                                                    const Config &config);
-    // The same under fuser's name (a C++ `new` operator cannot be a function
-    // name; main.rs uses new_).
-    static std::expected<Session, std::string> open(Filesystem &fs, std::string_view mountpoint,
-                                                    const Config &config) {
-        return new_(fs, mountpoint, config);
-    }
-
-    Session(Session &&other) noexcept;
-    Session &operator=(Session &&other) noexcept;
-    Session(const Session &) = delete;
-    Session &operator=(const Session &) = delete;
-    // fuser's UmountOnDrop: a session that was not spawned unmounts on drop.
-    ~Session();
-
-    // fuser: Session::notifier
-    Notifier notifier() const;
-    // fuser: AsFd for Session: the /dev/fuse descriptor.
-    int as_fd() const;
-    // fuser: Session::unmount
-    std::expected<void, std::string> unmount();
-    // fuser: Session::spawn: run the loop in a background thread
-    std::expected<BackgroundSession, std::string> spawn();
-    // fuser: Session::run: run the loop in this thread to its end
-    std::expected<void, std::string> run();
-
-    // fuser's config.n_threads.unwrap_or(1)
-    size_t n_threads() const;
-
-private:
-    friend struct SessionImpl;
-    Session();
-    std::shared_ptr<SessionImpl> impl_;
-    bool spawned_ = false;
-};
-
-// fuser: pub struct BackgroundSession: `pub guard: JoinHandle<...>` plus the
-// mount. main.rs reads `bg.guard` and calls `bg.guard.join()`; here `guard` is
-// a shared value whose join() waits for the loop thread and returns fuser's
-// io::Result<()> as expected<void, std::string>.
-class BackgroundSession {
-public:
-    struct Guard {
-        struct State;
-        std::shared_ptr<State> state;
-        // fuser: JoinHandle::join: Ok(Ok(())) when the loop ended cleanly,
-        // Ok(Err(e)) for a loop error, Err for a panicked thread.
-        std::expected<void, std::string> join();
-    };
-
-    BackgroundSession() = default;
-    // Unmount the filesystem and join the background thread.
-    std::expected<void, std::string> umount_and_join();
-    // Returns an object that can be used to send notifications to the kernel
-    Notifier notifier() const { return notifier_; }
-    // Join the filesystem thread.
-    std::expected<void, std::string> join() { return guard.join(); }
-
-    // fuser's public field `guard`
-    Guard guard;
-
-private:
-    friend class Session;
-    Notifier notifier_;
-};
 
 // The parameterless mount options (fuser: the enumerators of MountOption).
 const inline MountOption MountOption::AutoUnmount{MountOption::Kind::AutoUnmount};
@@ -1343,6 +166,98 @@ const inline MountOption MountOption::NoAtime{MountOption::Kind::NoAtime};
 const inline MountOption MountOption::DirSync{MountOption::Kind::DirSync};
 const inline MountOption MountOption::Sync{MountOption::Kind::Sync};
 const inline MountOption MountOption::Async{MountOption::Kind::Async};
+
+} // namespace ovl::fuse
+
+// The headers below include fuse.hpp back (for Config, MountOption, Filesystem,
+// SessionACL) and pull in leaf's log.hpp/util.hpp, which contain a global-scope
+// std::formatter specialization: they must be included at global scope, never
+// from inside namespace ovl::fuse.
+
+// session.rs, channel.rs, dev_fuse.rs, read_buf.rs, notify.rs, passthrough.rs.
+// They include fuse.hpp themselves; the include guard makes that a no-op, and
+// what they need from here (Config, MountOption, Filesystem) is declared above
+// them in this file.
+#include "fuse/channel.hpp"
+#include "fuse/backing_id.hpp"
+#include "fuse/read_buf.hpp"
+#include "fuse/notify.hpp"
+#include "fuse/session.hpp"
+
+// mnt/mount_options.rs: option_group, option_to_flag, option_to_string,
+// acl_to_mount_option; it takes the MountOption declared below.
+#include "fuse/mnt/mount_options.hpp"
+
+// request.rs: RequestWithSender and the dispatch to Filesystem.
+#include "fuse/request.hpp"
+
+namespace ovl::fuse {
+
+// fuser lib.rs's `pub use` of the ll and mnt items, re-exported so that
+// `ovl::fuse::INodeNo` and `using fuse::INodeNo;` keep compiling at every call
+// site of src/overlay/ and src/main.cpp. filesystem.hpp re-exports the same
+// entities (a repeated using-declaration of one entity is legal).
+using ll::AccessFlags;
+using ll::BsdFileFlags;
+using ll::CopyFileRangeFlags;
+using ll::Errno;
+using ll::FileAttr;
+using ll::FileHandle;
+using ll::FileType;
+using ll::FopenFlags;
+using ll::Generation;
+using ll::InitFlags;
+using ll::INodeNo;
+using ll::IoctlFlags;
+using ll::LockOwner;
+using ll::OpenFlags;
+using ll::PollEvents;
+using ll::PollFlags;
+using ll::RenameFlags;
+using ll::RequestId;
+using ll::TimeOrNow;
+using ll::Version;
+using ll::WriteFlags;
+
+// ---------------------------------------------------------------------------
+// Option<T> for a value that cannot be copied
+// ---------------------------------------------------------------------------
+//
+// A helper of the port, not of fuser: Rust moves the payload out of an Option,
+// std::optional<T> requires T copyable for the same code, so a helper that
+// hands a reply object around uses Has<T>.
+
+// fuser: Option<T> for a T that is not copyable (a reply object handed to a
+// helper). Has<T> stands for a possibly empty optional WITHOUT stating that its
+// payload is copyable, which std::optional<T> would require; Rust moves the
+// value out of the Option, and so does take().
+template <class T> class Has {
+public:
+    Has() = default;
+    Has(T value)
+        : value_(std::make_unique<T>(std::move(value))) {} // NOLINT: implicit, like Some(x)
+    Has(const Has &) = delete;
+    Has &operator=(const Has &) = delete;
+    Has(Has &&) noexcept = default;
+    Has &operator=(Has &&) noexcept = default;
+
+    bool has_value() const { return value_ != nullptr; }
+    // fuser: Option::is_some / is_none
+    bool is_some() const { return has_value(); }
+    bool is_none() const { return !has_value(); }
+    T &operator*() { return *value_; }
+    const T &operator*() const { return *value_; }
+    T *operator->() { return value_.get(); }
+    const T *operator->() const { return value_.get(); }
+    T *get() { return value_.get(); }
+    const T *get() const { return value_.get(); }
+    // fuser: Option::take()
+    Has take() { return Has(std::move(value_)); }
+
+private:
+    Has(std::unique_ptr<T> value) : value_(std::move(value)) {}
+    std::unique_ptr<T> value_;
+};
 
 } // namespace ovl::fuse
 

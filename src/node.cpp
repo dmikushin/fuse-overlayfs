@@ -487,7 +487,7 @@ void InodeTable::inc_lookup(const InodeKey &key) const {
 
 /// Process a FUSE forget: decrement lookup count and free if zero.
 bool InodeTable::forget(uint64_t fuse_ino, uint64_t nlookup) {
-    if (fuse_ino == fuse::INodeNo::ROOT || fuse_ino == 0) {
+    if (fuse_ino == fuse::INodeNo::ROOT.v || fuse_ino == 0) {
         return false;
     }
 

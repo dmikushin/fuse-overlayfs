@@ -65,9 +65,14 @@
 #include "fuse/ll/mod.hpp"        // Errno, TimeOrNow (owner: llreply)
 #include "fuse/ll/open_flags.hpp"   // OpenFlags (owner: abi)
 #include "fuse/ll/poll_events.hpp" // PollEvents (owner: abi)
+#include "fuse/poll_handle.hpp" // ovl::fuse::PollHandle, notify.rs 13-14 (owner: session)
 #include "fuse/time.hpp"        // system_time_from_time (time.rs, owner: abi)
 
 namespace ovl::fuse::ll {
+
+// fuser: ll/request.rs 1378 `-> PollHandle` resolves to crate::notify::PollHandle; that name is
+// fuse/poll_handle.hpp's, included above (it declares ovl::fuse::PollHandle and aliases it into
+// this namespace). Nothing is declared again here.
 
 // fuser: `use crate::ll::fuse_abi as abi;` (ll/request.rs 24): the operation structs and
 // op::parse name the kernel structs and the FUSE_* values through abi. In C++ those structs
@@ -86,14 +91,12 @@ namespace abi = ::ovl::fuse::ll;
 class KernelConfig; // fuser: crate::KernelConfig, handed to Init::reply (owner: dispatch)
 class ResponseData; // fuser: ll::ResponseData, returned by Init::reply (owner: llreply)
 
-// fuser: notify.rs 13-14 `pub struct PollHandle(pub u64)`. fuser has ONE PollHandle: ll/request's
-// poll() accessor returns ll::notify's, which ll/mod.rs re-exports as crate::PollHandle. The
-// fixme F1 keeps notify.rs in ll, so ll::PollHandle is its single home: ll/notify.hpp (owner:
-// llreply) defines it, and fuse.hpp (dispatch) re-exports it for the crate root. The request
-// layer does not define a second one; it names it here and request_b.cpp defines
-// Poll::kernel_handle where the definition is complete.
-struct PollHandle;
-
+// fuser: notify.rs 13-14 `pub struct PollHandle(pub u64)`: ll/request.rs 1378 names it as
+// crate::notify::PollHandle, and it is DECLARED once in C++ -- in src/fuse/poll_handle.hpp
+// (owner: session), included at the top of this header, which also aliases the name into this
+// namespace. Nothing about it is declared again here: a second declaration in either namespace
+// (or a using-declaration that races another header's definition of the same name) is the
+// "conflicts with a previous declaration" that dispatch and build measured twice.
 
 // ---------------------------------------------------------------------------
 // Newtypes and Value types (fuser: ll/request.rs 51-195)
@@ -222,23 +225,26 @@ struct LockOwner {
 // fuser: ll/mod.rs 191-195 /// A newtype for ABI version
 //         pub struct Version(pub u32, pub u32);
 struct Version {
-    // Major version number.
-    uint32_t major = 0;
+    // Major version number. C++ deviation: the members carry a trailing underscore because
+    // glibc's <sys/sysmacros.h> #defines `major` and `minor` as macros (they expand to
+    // gnu_dev_major/gnu_dev_minor), and any TU that includes that header would rewrite these
+    // names; the same convention as Errno::EIO_ in fuse.hpp. Rust's field names are major and
+    // minor (ll/mod.rs 192-194).
+    uint32_t major_ = 0;
     // Minor version number.
-    uint32_t minor = 0;
+    uint32_t minor_ = 0;
 
     constexpr Version() = default;
-    constexpr Version(uint32_t major_,
-                                                                          uint32_t minor_)
-        : major(major_), minor(minor_) {}
+    constexpr Version(uint32_t major_value, uint32_t minor_value)
+        : major_(major_value), minor_(minor_value) {}
 
     friend constexpr bool operator==(const Version &a, const Version &b) {
-        return a.major == b.major && a.minor == b.minor;
+        return a.major_ == b.major_ && a.minor_ == b.minor_;
     }
     friend constexpr bool operator!=(const Version &a, const Version &b) { return !(a == b); }
     // fuser: #[derive(PartialOrd, Ord)] on the tuple: major first, then minor.
     friend constexpr bool operator<(const Version &a, const Version &b) {
-        return a.major != b.major ? a.major < b.major : a.minor < b.minor;
+        return a.major_ != b.major_ ? a.major_ < b.major_ : a.minor_ < b.minor_;
     }
     friend constexpr bool operator<=(const Version &a, const Version &b) { return !(b < a); }
     // fuser: impl Display for Version: write!(f, "{}.{}", self.0, self.1)

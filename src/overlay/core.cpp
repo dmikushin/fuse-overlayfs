@@ -858,7 +858,7 @@ bool OverlayInner::is_chardev_whiteout(const sys::Stat& st) {
 
 /// Look up a node by FUSE inode number. Returns the NodeId.
 std::optional<NodeId> OverlayInner::lookup_node_id(uint64_t ino) const {
-    if (ino == INodeNo::ROOT) {
+    if (ino == INodeNo::ROOT.v) {
         return root_id;
     }
     // Pick the lowest live NodeId (skip removed hardlink nodes).  Using the

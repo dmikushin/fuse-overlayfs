@@ -496,7 +496,7 @@ void OverlayFs::ioctl(const Request /*req*/ &, INodeNo ino, FileHandle fh, Ioctl
     const size_t layer_idx = (*node)->layer_idx;
 
     std::shared_ptr<sys::UniqueFd> opened_fh;
-    if (is_get && !is_dir && fh != 0) {
+    if (is_get && !is_dir && fh.v != 0) {
         opened_fh = this->get_file(fh);
     }
     if (opened_fh) {

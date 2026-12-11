@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Port of fuser 0.17 session.rs: Session, BackgroundSession, SessionACL,
+// SessionUnmounter and the per-thread SessionEventLoop. The INIT handshake of
+// session.rs 332-475 lives in session.cpp.
+//
+// Differences from the libfuse3 adapter this replaces, all because fuser's
+// own protocol stack (ll/, channel, dev_fuse, mnt) now exists here:
+//   - Session::run starts config.n_threads threads, each with its own Channel
+//     (FUSE_DEV_IOC_CLONE when config.clone_fd), exactly session.rs 243-330;
+//   - the INIT reply is fuser's own (ll::Init::reply), so every field of it —
+//     minor 40, SPLICE_WRITE/MOVE/READ, max_write 16 MiB, max_pages 4096,
+//     max_stack_depth — is the kernel's answer to fuser's config;
+//   - destroy() runs on the filesystem when the loop ends (session.rs 321-329).
+//
+// Rust's generic Session<FS> is a non-template Session over Filesystem&: the
+// filesystem is not owned (fuser's move of FS into the session becomes a
+// lifetime rule: the caller keeps the object alive for the session's life;
+// main.cpp declares OverlayFs before the Session and outlives it). The
+// current public surface of Session in fuse.hpp (new_, open, notifier, as_fd,
+// unmount, spawn, run, n_threads, BackgroundSession::guard.join) is kept, so
+// main.cpp does not change.
+
+#ifndef OVL_FUSE_SESSION_HPP
+#define OVL_FUSE_SESSION_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+// fuse.hpp includes this header (fuse.hpp 185) while it is itself being parsed
+// from mnt/mount.hpp, so mnt/mount.hpp's declaration of namespace mnt::Mount is
+// not reachable here yet. Declared before the include so that the include's
+// own copy is the same declaration.
+namespace ovl::fuse::mnt {
+class Mount;
+} // namespace ovl::fuse::mnt
+
+#include "error.hpp"
+#include "fuse/channel.hpp"
+#include "fuse/dev_fuse.hpp"
+#include "fuse/fuse.hpp" // Config, MountOption, SessionACL, Filesystem, INodeNo
+#include "fuse/mnt/mount.hpp"
+#include "fuse/notify.hpp"
+#include "fuse/request_param.hpp" // fuser: crate::Request, passed to Filesystem::init
+#include "log.hpp"
+
+// fuser session.rs's `use crate::...`: the lib.rs types (Config, MountOption,
+// SessionACL, Filesystem, KernelConfig, Request) are declared by fuse.hpp,
+// dispatch's file that pulls the ported headers together. It is included by
+// request.hpp below anyway; this keeps the dependency explicit.
+
+namespace ovl::fuse {
+
+class SessionUnmounter;
+class BackgroundSession;
+// fuser session.rs 511-518: the per-thread loop state.
+struct SessionEventLoop;
+
+// fuser session.rs 56-66: SessionACL, how requests are filtered based on the
+// calling UID. Declared in fuse.hpp (owner: dispatch), next to Config, which
+// holds one and whose default initializer names SessionACL::Owner; this header
+// uses that definition and does not repeat it.
+
+// fuser session.rs 68-79 SessionACL::to_mount_option is declared and defined
+// by mnt (mnt/mount_options.hpp/.cpp, fuser mnt/mount_options.rs); this header
+// does not repeat it.
+
+// fuser session.rs 81-99: FilesystemHolder<FS>, "Calls `destroy` on drop."
+// Rust owns the filesystem inside the session; here the session only borrows
+// it and calls destroy() once when the loop ends.
+struct FilesystemHolder {
+    // fuser: Option<FS>: None after destroy called. The ADDRESS of the
+    // filesystem as a value (dispatch's file of 2026-12-17: `FilesystemHolder{,fs}`
+    // is built by dispatch's own code), so Filesystem must be complete when a
+    // holder is constructed from a Filesystem value.
+    Filesystem *fs = nullptr;
+
+    FilesystemHolder() = default; // the None state: nothing to destroy
+    FilesystemHolder(Filesystem &filesystem) : fs(&filesystem) {} // fuser: Some(FS)
+    explicit FilesystemHolder(Filesystem *filesystem) : fs(filesystem) {}
+    // fuser: FilesystemHolder::destroy()
+    void destroy();
+    ~FilesystemHolder() { destroy(); }
+};
+
+// fuser session.rs 95-121: `struct UmountOnDrop { mount: Arc<Mutex<Option<Mount>>> }`,
+// "Dropping this unmounts."
+//
+// C++ deviation: mnt's Mount is move-only (fuser's Mount is too, but Rust
+// reaches it through an Arc), so the Arc<Mutex<>> becomes a std::shared_ptr:
+// the Session, its SessionUnmounter and the BackgroundSession hold one
+// reference each, and Rust's "take the Option under the lock, then unmount"
+// becomes exchange() below -- the one caller that wins the exchange unmounts.
+struct UmountOnDrop {
+    std::shared_ptr<mnt::Mount> mount;
+
+    // C++ deviation (measured defect): a user-declared destructor suppresses
+    // the implicit move operations, so a copied temporary used to run ~UmountOnDrop
+    // at the end of the full expression and unmount the filesystem that
+    // Session::new_ had just mounted (the INIT handshake then read ENODEV).
+    // Rust's UmountOnDrop is movable and its Drop takes the Option; the value
+    // semantics here are explicit: copies are FORBIDDEN (a copy that dies
+    // unmounts), moves transfer the mount with exchange() and leave the source
+    // empty, and move-assignment unmounts what this value held, as Rust does.
+    UmountOnDrop() = default;
+    explicit UmountOnDrop(std::shared_ptr<mnt::Mount> m) : mount(std::move(m)) {}
+    UmountOnDrop(const UmountOnDrop &) = delete;
+    UmountOnDrop &operator=(const UmountOnDrop &) = delete;
+    UmountOnDrop(UmountOnDrop &&other) noexcept : mount(std::exchange(other.mount, nullptr)) {}
+    UmountOnDrop &operator=(UmountOnDrop &&other) noexcept {
+        if (this != &other) {
+            (void)umount();
+            mount = std::exchange(other.mount, nullptr);
+        }
+        return *this;
+    }
+
+    // fuser UmountOnDrop::umount: `if let Some(mount) = self.mount.lock().take() {
+    // mount.umount()? }`. Returns the umount result plus the mount it took
+    // (empty when there was none, or when another caller had already taken it).
+    std::expected<void, std::string> umount();
+    // fuser: impl Drop for UmountOnDrop: umount, and only a warning on failure
+    // -- "Failed to umount filesystem: {}".
+    ~UmountOnDrop() {
+        if (auto res = umount(); !res.has_value()) {
+            LOG_WARN("Failed to umount filesystem: {}", res.error());
+        }
+    }
+};
+
+// fuser session.rs 123-141: the session data structure.
+class Session {
+public:
+    // fuser: Session::new(filesystem, mountpoint, options) -> io::Result<Session>.
+    // Err: the text main.rs logs after "mount failed: ".
+    static std::expected<Session, std::string> new_(Filesystem &fs, std::string_view mountpoint,
+                                                    const Config &config);
+    // The same under fuser's name (a C++ `new` operator cannot be a function
+    // name; main.rs uses new_).
+    static std::expected<Session, std::string> open(Filesystem &fs, std::string_view mountpoint,
+                                                    const Config &config) {
+        return new_(fs, mountpoint, config);
+    }
+    // fuser: Session::from_fd(filesystem, fd, acl, config): wrap an existing
+    // /dev/fuse descriptor; nothing is mounted.
+    static std::expected<Session, std::string> from_fd(Filesystem &fs, DevFuse device,
+                                                       SessionACL acl, Config config);
+
+    ~Session();
+    Session(Session &&other) noexcept;
+    Session &operator=(Session &&other) noexcept;
+    Session(const Session &) = delete;
+    Session &operator=(const Session &) = delete;
+
+    // fuser: Session::spawn(): the loop in a background thread; dropping the
+    // BackgroundSession handle unmounts.
+    std::expected<BackgroundSession, std::string> spawn();
+    // fuser: Session::run(): the loop in this thread, to its end.
+    std::expected<void, std::string> run();
+    // fuser: Session::unmount()
+    std::expected<void, std::string> unmount();
+    // fuser: Session::unmount_callable()
+    SessionUnmounter unmount_callable();
+    // fuser: Session::notifier()
+    Notifier notifier() const { return Notifier(session_channel_.sender()); }
+    // Rust: AsFd for Session: the channel's descriptor.
+    int as_fd() const { return session_channel_.as_fd(); }
+
+    // Not fuser (the adapter's accessor main.cpp uses nowhere): the configured
+    // thread count, config.n_threads.unwrap_or(1).
+    size_t n_threads() const { return config_.n_threads.value_or(1); }
+
+private:
+    friend class BackgroundSession;
+    friend struct SessionEventLoop;
+    Session() = default;
+
+    std::expected<void, std::string> handshake();
+
+    // fuser session.rs 125-141, same fields.
+    FilesystemHolder filesystem_;
+    Channel session_channel_;
+    UmountOnDrop mount_;
+    SessionACL allowed_ = SessionACL::Owner;
+    uint32_t session_owner_ = 0;
+    std::optional<Version> proto_version_;
+    Config config_;
+};
+
+// fuser session.rs 495-509: a thread-safe handle that can unmount the
+// filesystem.
+class SessionUnmounter {
+public:
+    explicit SessionUnmounter(std::shared_ptr<mnt::Mount> mount) : mount_(std::move(mount)) {}
+
+    // fuser: SessionUnmounter::unmount(mut self)
+    std::expected<void, std::string> unmount();
+
+private:
+    std::shared_ptr<mnt::Mount> mount_;
+};
+
+// fuser session.rs 511-553: one event loop thread's state (session.rs defines
+// it after Session and SessionUnmounter; so does this header).
+struct SessionEventLoop {
+    // Cache thread name for faster `debug!`.
+    std::string thread_name;
+    Channel ch;
+    FilesystemHolder filesystem;
+    SessionACL allowed = SessionACL::Owner;
+    uint32_t session_owner = 0;
+
+    // fuser: SessionEventLoop::event_loop(): requests from the kernel until
+    // the connection ends.
+    std::expected<void, std::string> event_loop();
+
+    // fuser: the loop's `ch` is also the session-level reply channel of
+    // session.rs 374-378 and 533-535 (ReplyRaw::new(unique,
+    // ReplySender::Channel(..))); it is public above, and request.cpp /
+    // session.cpp reach it as se.ch.sender(). No extra member.
+};
+
+// fuser session.rs 555-591: "The background session data structure", returned by
+// Session::spawn(). It owns the loop thread's handle, a sender for Notifiers
+// and the mount (so that dropping it, or umount_and_join, unmounts).
+class BackgroundSession {
+public:
+    // fuser: `pub guard: JoinHandle<io::Result<()>>`. join(): Ok(Ok(())) when
+    // the loop ended cleanly, Ok(Err(e)) for a loop error, Err for a panicked
+    // thread.
+    struct Guard {
+        // C++: the JoinHandle's io::Result lives in a State the Guard shares
+        // with the thread; State is defined in session.cpp.
+        struct State;
+        std::shared_ptr<State> state;
+        std::expected<void, std::string> join();
+    };
+
+    BackgroundSession() = default;
+    BackgroundSession(BackgroundSession &&) noexcept = default;
+    BackgroundSession &operator=(BackgroundSession &&) noexcept = default;
+
+    // fuser: BackgroundSession::umount_and_join(mut self)
+    std::expected<void, std::string> umount_and_join();
+    // fuser: BackgroundSession::notifier()
+    Notifier notifier() const;
+    // fuser: BackgroundSession::join(self)
+    std::expected<void, std::string> join() { return guard.join(); }
+
+    // fuser's public field `guard`
+    Guard guard;
+
+private:
+    friend class Session;
+    // fuser: `sender: ChannelSender` -- "Object for creating Notifiers for
+    // client use"; empty only for a default-constructed value.
+    ChannelSender sender_;
+    // fuser: `mount: Option<Mount>` -- "Ensures the filesystem is unmounted
+    // when the session ends". Rust's take() of the Option is the exchange() in
+    // the destructor: a shared_ptr holding the last reference unmounts when IT
+    // is destroyed (UmountOnDrop's drop, or the last join).
+    std::shared_ptr<mnt::Mount> mount_;
+};
+
+} // namespace ovl::fuse
+
+#endif // OVL_FUSE_SESSION_HPP

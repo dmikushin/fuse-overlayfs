@@ -95,7 +95,9 @@ std::string debug_system_time(std::chrono::system_clock::time_point t) {
 // ll/mod.rs 191-195: impl Display for Version
 // ---------------------------------------------------------------------------
 
-std::string Version::format() const { return std::to_string(major) + "." + std::to_string(minor); }
+std::string Version::format() const {
+    return std::to_string(major_) + "." + std::to_string(minor_);
+}
 
 // ---------------------------------------------------------------------------
 // impl Display for INodeNo / FileHandle / LockOwner (ll/request.rs 94-160): the decimal value
@@ -407,12 +409,6 @@ GetXAttrSizeEnum GetXAttr::size() const {
     }
     return GetXAttrSizeEnum::GetSize(GetXAttrSize{});
 }
-
-// ---------------------------------------------------------------------------
-// Access (ll/request.rs 1210-1224)
-// ---------------------------------------------------------------------------
-
-AccessFlags Access::mask() const { return AccessFlags::from_bits_retain(arg.mask); }
 
 // ---------------------------------------------------------------------------
 // ListXAttr (ll/request.rs 911-927): accessor inline.

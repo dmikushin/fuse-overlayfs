@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translation of fuser 0.17 request.rs: a request read from the kernel, its
+// sender, and the dispatch of that request to the Filesystem methods.
+//
+// fuser's `RequestWithSender<'a>` is generic over `FS: Filesystem` only because
+// Rust's trait is generic; in C++ the one base class Filesystem (filesystem.hpp)
+// is the receiver, so the type is not a template. `AnyRequest<'a>` borrows the
+// buffer the request was read into, so a RequestWithSender lives no longer than
+// that buffer: session.rs reads into one FuseReadBuf and dispatches before the
+// next read.
+
+#ifndef OVL_FUSE_REQUEST_HPP
+#define OVL_FUSE_REQUEST_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <string_view>
+#include <variant>
+
+#include "fuse/channel.hpp"
+#include "fuse/filesystem.hpp"
+#include "fuse/ll/mod.hpp"
+#include "fuse/ll/request.hpp"
+#include "fuse/reply.hpp"
+#include "fuse/request_param.hpp"
+
+namespace ovl::fuse {
+
+// fuser: pub(crate) struct SessionEventLoop<FS> (session.rs 511-518), owned by
+// session.hpp. Only references to it appear below, so a forward declaration is
+// enough, and it must be one: session.hpp is reached from fuse.hpp and reaches
+// request_param.hpp/notify.hpp, so including session.hpp here would close the
+// cycle and leave this header parsed before SessionEventLoop exists.
+// request.cpp includes session.hpp for the members the dispatch reads.
+class SessionEventLoop;
+
+// fuser: pub(crate) struct RequestWithSender<'a> (request.rs 32-563)
+class RequestWithSender {
+public:
+    // fuser: RequestWithSender::new, "Create a new request from the given data";
+    // None after logging the parse error.
+    static std::optional<RequestWithSender> from_bytes(ChannelSender ch, std::string_view data);
+
+    // fuser: RequestWithSender::dispatch, "Dispatch request to the given
+    // filesystem. This calls the appropriate filesystem operation method for the
+    // request and sends back the returned reply to the kernel"
+    void dispatch(const SessionEventLoop &se) const;
+
+    // fuser: pub(crate) request: ll::AnyRequest<'a>
+    ll::AnyRequest request;
+
+private:
+    // Declaration order: `request` is the public member and comes first, so it
+    // is initialized first (-Wreorder).
+    RequestWithSender(ChannelSender ch, ll::AnyRequest request)
+        : request(request), ch_(std::move(ch)) {}
+
+    // fuser: RequestWithSender::dispatch_req
+    std::expected<std::optional<ll::ResponseData>, ll::Errno>
+    dispatch_req(const SessionEventLoop &se) const;
+
+    // fuser: RequestWithSender::reply, "Create a reply object for this request
+    // that can be passed to the filesystem implementation and makes sure that a
+    // request is replied exactly once"
+    template <class T> T reply() const { return T::new_(request.unique().v, ch_); }
+
+    // fuser: RequestWithSender::request_header
+    Request request_header() const { return Request::from_header(request.header_()); }
+
+    ChannelSender ch_;
+};
+
+} // namespace ovl::fuse
+
+#endif // OVL_FUSE_REQUEST_HPP

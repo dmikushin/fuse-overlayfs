@@ -13,6 +13,7 @@
 
 namespace {
 
+using ovl::fuse::ll::system_time_from_time;
 using ovl::fuse::ll::time_from_system_time;
 using namespace std::chrono;
 
@@ -68,6 +69,43 @@ TEST(fuse_time, test_time_from_system_time_i64_min_boundary) {
     got = time_from_system_time(UNIX_EPOCH + nanoseconds{INT64_MIN + 1});
     EXPECT_EQ(-9223372037, got.first);
     EXPECT_EQ(145'224'193u, got.second);
+}
+
+// fuser's time.rs compiled verbatim (a copy of the file with its two functions renamed and a main
+// added, rustc 1.100.1) produced the expected values below for system_time_from_time(secs, nsecs)
+// followed by time_from_system_time. Cases whose instant does not fit C++'s int64-nanosecond
+// clock are not listed (they saturate here; see src/fuse/time.hpp).
+TEST(fuse_time, test_round_trip_against_fuser) {
+    struct Case {
+        int64_t secs;
+        uint32_t nsecs;
+        int64_t want_secs;
+        uint32_t want_nanos;
+    };
+    const Case cases[] = {
+        {-1, 1'500'000'000, -3, 500'000'000}, // Duration::new carries nsecs >= 1e9
+        {-1, 2'000'000'000, -3, 0},
+        {-2, 500'000'000, -3, 500'000'000},
+        {0, 1'500'000'000, 1, 500'000'000},
+        {-1, 0, -1, 0},
+        {-5, 0, -5, 0},
+        {0, 0, 0, 0},
+        {0, 1, 0, 1},
+        {5, 0, 5, 0},
+        {-3, 0, -3, 0},
+        {-4, 999'999'999, -5, 1},
+        {-1'000'000'000, 0, -1'000'000'000, 0},
+        {1'000'000'000, 0, 1'000'000'000, 0},
+        {-9223372036LL, 709'551'616, -9223372037, 290'448'384},
+        {9223372036LL, 854'775'807, 9223372036, 854'775'807},   // INT64_MAX ns
+        {-9223372036LL, 854'775'808, -9223372037, 145'224'192}, // INT64_MIN ns
+    };
+    for (const Case &c : cases) {
+        const std::pair<int64_t, uint32_t> got =
+            time_from_system_time(system_time_from_time(c.secs, c.nsecs));
+        EXPECT_EQ(c.want_secs, got.first);
+        EXPECT_EQ(c.want_nanos, got.second);
+    }
 }
 
 // The extremes of the range: i64::MAX and i64::MIN nanoseconds.

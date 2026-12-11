@@ -3,19 +3,17 @@
 # Layout produced by this file:
 #   ovl                 static library with every src/**/*.cpp except src/main.cpp and
 #                       the fuser-protocol stack under src/fuse/
-#   fuseproto           static library with the fuser-protocol stack: every
-#                       src/fuse/**/*.cpp except the libfuse3 adapter files
-#                       (src/fuse/fuse.cpp, src/fuse/fuse_session.cpp), which P3 deletes
+#   fuseproto           static library with the fuse stack: every src/fuse/**/*.cpp
 #   fuse-overlayfs      the daemon: src/main.cpp + ovl + fuseproto
 #   unit_tests          GoogleTest binary from tests/unit/*.cpp (see tests/unit/CMakeLists.txt)
-#   all_headers         gate P1: one TU that includes every src/**/*.hpp (not in `all`)
+#   all_headers         gate P1: TUs that include every src/**/*.hpp (not in `all`)
 #
-# Two libraries and not one, because the fuse stack is replacing libfuse3 in
-# place: while the libfuse3 adapter still exists, both it and the new stack
-# define ovl::fuse::Session and friends, so they cannot be linked together, and
-# a member of the new stack that does not compile yet must not break the daemon.
-# fuseproto therefore never links PkgConfig::FUSE3 — that is the mechanical
-# guarantee that no file of the new stack reaches for a <fuse3/...> header.
+# Two libraries and not one: src/fuse is the fuser 0.17 protocol implementation
+# that replaced libfuse3, and keeping it separate states the dependency direction
+# (ovl is the overlay, fuseproto is the wire) and lets a test link just what it
+# needs. fuseproto links no fuse3 and no pkg-config at all: the port speaks the
+# protocol itself, and the absence of that library is the mechanical guarantee
+# that nothing under src/fuse reaches for a <fuse3/...> header.
 #
 # Sources are globbed with CONFIGURE_DEPENDS, so a contributor adds a file by
 # creating it and re-running the build; this file never needs to be edited for
@@ -67,9 +65,6 @@ if(OVL_SANITIZE)
 endif()
 
 find_package(Threads REQUIRED)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(FUSE3 REQUIRED IMPORTED_TARGET fuse3)
-message(STATUS "fuse-overlayfs: libfuse3 ${FUSE3_VERSION}")
 
 # ---------------------------------------------------------------------------
 # ovl: the ported library
@@ -79,26 +74,11 @@ file(GLOB_RECURSE OVL_ALL_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}
 list(FILTER OVL_ALL_SOURCES EXCLUDE REGEX "/src/main\\.cpp$")
 list(SORT OVL_ALL_SOURCES)
 
-# The two libfuse3 adapter TUs. They are the ones P3 removes, together with the
-# pkg-config fuse3 lookup above; after that the whole of src/fuse/ is fuseproto.
-set(OVL_ADAPTER_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/fuse/fuse.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/fuse/fuse_session.cpp")
-
 set(OVL_FUSER_SOURCES ${OVL_ALL_SOURCES})
 list(FILTER OVL_FUSER_SOURCES INCLUDE REGEX "/src/fuse/")
-list(REMOVE_ITEM OVL_FUSER_SOURCES ${OVL_ADAPTER_SOURCES})
 
 set(OVL_SOURCES ${OVL_ALL_SOURCES})
 list(FILTER OVL_SOURCES EXCLUDE REGEX "/src/fuse/")
-# ... and back in go the two adapter TUs, which are still what the daemon's
-# src/main.cpp talks to. The EXISTS test makes this block a no-op once P3 has
-# deleted the files, so nothing has to be remembered then.
-foreach(_adapter IN LISTS OVL_ADAPTER_SOURCES)
-    if(EXISTS "${_adapter}")
-        list(APPEND OVL_SOURCES "${_adapter}")
-    endif()
-endforeach()
 
 set(OVL_LIB_SOURCES ${OVL_SOURCES})
 if(NOT OVL_LIB_SOURCES)
@@ -111,12 +91,11 @@ endif()
 
 add_library(ovl STATIC ${OVL_LIB_SOURCES})
 target_include_directories(ovl PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(ovl PUBLIC PkgConfig::FUSE3 Threads::Threads)
+target_link_libraries(ovl PUBLIC Threads::Threads)
 
-# fuseproto: the fuser-protocol stack. Grows one file at a time from P1; no
-# PkgConfig::FUSE3 on purpose (see the header comment). Empty until the first
-# ported source lands, and an INTERFACE library then, so that everything that
-# links it needs no conditionals.
+# fuseproto: the fuser-protocol stack, no fuse3 (see the header comment). An
+# INTERFACE library while the glob is empty, so that everything that links it
+# needs no conditionals.
 if(OVL_FUSER_SOURCES)
     add_library(fuseproto STATIC ${OVL_FUSER_SOURCES})
     target_include_directories(fuseproto PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -134,13 +113,10 @@ endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
     add_executable(fuse-overlayfs "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
-    # ovl only: the daemon still mounts through the libfuse3 adapter, and a
-    # fuseproto TU that does not compile yet must not be able to stop the
-    # daemon from linking, because parity and the end-to-end gate run it. P3
-    # adds fuseproto here in the same commit that deletes the adapter files —
-    # measured: with a deliberately broken src/fuse TU, `--target fuse-overlayfs`
-    # stays green and only the unit-test binaries lose their link.
-    target_link_libraries(fuse-overlayfs PRIVATE ovl)
+    # ovl + fuseproto, rescanned: the two static libraries reference each other
+    # (the overlay calls the fuse replies, the fuse stack calls the overlay's
+    # sys wrappers), and a plain link line only walks archives once.
+    target_link_libraries(fuse-overlayfs PRIVATE "$<LINK_GROUP:RESCAN,ovl,fuseproto>")
     set_target_properties(fuse-overlayfs PROPERTIES
                           RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     install(TARGETS fuse-overlayfs RUNTIME DESTINATION bin)
@@ -152,39 +128,16 @@ endif()
 # all_headers: gate P1
 # ---------------------------------------------------------------------------
 
-# Two TUs, because until P3 the tree has two halves that cannot share one
-# translation unit: the libfuse3 adapter's src/fuse/fuse.hpp declares
-# ovl::fuse::Request, ReplyEntry and the rest, and the fuser-protocol stack
-# declares its own ovl::fuse::Request in src/fuse/request_param.hpp. Both are
-# correct; they are the same names on purpose (PLAN2 section 3), and they
-# cannot be seen together until the adapter is deleted. So:
+# One TU that includes every header of src/. Built on request only
+# (`ninja all_headers`), because during P1 the headers appear one by one and an
+# `all` build would fail on the first one still missing.
 #
-#   all_headers           every header except src/fuse/**, with PkgConfig::FUSE3
-#   all_headers_fuseproto src/fuse/** except the adapter trio, without fuse3
-#
-# Both are built by the custom target `all_headers`, on request only, because
-# during P1 the headers appear one by one and an `all` build would fail on the
-# first one still missing. After P3 the split is still right: the new fuse.hpp
-# belongs to the stack TU, and nothing else in src/ declares ovl::fuse names.
-#
-# The stack TU is created only when the adapter is gone (fuse.cpp absent),
-# because today every src/fuse/mnt header includes the adapter's fuse.hpp for
-# Ser/Config/MountOption, so the union of src/fuse headers is not compilable
-# yet: measured, all_headers_fuseproto fails with "redefinition of class
-# ovl::fuse::Request" (adapter's fuse.hpp:572 against request_param.hpp:41).
-# Until P3 each stack header is covered by check_headers_standalone.sh instead.
+# While the libfuse3 adapter existed this had to be two TUs: the adapter's
+# fuse.hpp and the stack's request_param.hpp both declare ovl::fuse::Request,
+# which is the same name on purpose (PLAN2 section 3). P3 deleted the adapter,
+# so the union compiles again as one TU, which is the stronger check.
 file(GLOB_RECURSE OVL_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp")
 list(SORT OVL_HEADERS)
-
-set(OVL_HEADERS_MAIN ${OVL_HEADERS})
-list(FILTER OVL_HEADERS_MAIN EXCLUDE REGEX "/src/fuse/")
-
-set(OVL_HEADERS_STACK ${OVL_HEADERS})
-list(FILTER OVL_HEADERS_STACK INCLUDE REGEX "/src/fuse/")
-list(REMOVE_ITEM OVL_HEADERS_STACK
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/fuse/fuse.hpp"
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/fuse/fuse.cpp"
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/fuse/fuse_session.cpp")
 
 function(ovl_all_headers_tu name headers)
     set(tu "${CMAKE_BINARY_DIR}/${name}.cpp")
@@ -199,15 +152,7 @@ function(ovl_all_headers_tu name headers)
     set_target_properties(${name} PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endfunction()
 
-# One TU per half; `all_headers` is the name both the gate and the docs use.
-ovl_all_headers_tu(all_headers "${OVL_HEADERS_MAIN}")
-target_link_libraries(all_headers PRIVATE PkgConfig::FUSE3)
-
-if(OVL_HEADERS_STACK AND NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/fuse/fuse.cpp")
-    ovl_all_headers_tu(all_headers_fuseproto "${OVL_HEADERS_STACK}")
-    add_custom_target(fuseproto_headers DEPENDS all_headers_fuseproto)
-    add_dependencies(all_headers fuseproto_headers)
-endif()
+ovl_all_headers_tu(all_headers "${OVL_HEADERS}")
 
 # The TUs above are regenerated when this file or the header glob changes; the
 # CONFIGURE_DEPENDS glob in the parent directory covers new headers.

@@ -30,8 +30,7 @@ namespace ovl::sys {
 // nix::mount::mount, Linux: mount(source, target, fstype, flags, data).
 // `flags` are the MS_* bits of <sys/mount.h>. The error is the errno.
 std::expected<void, int> mount(std::string_view source, std::string_view target,
-                               std::string_view fstype, unsigned long flags,
-                               std::string_view data);
+                               std::string_view fstype, unsigned long flags, std::string_view data);
 
 // nix::mount::umount, Linux: umount(2) on the path.
 std::expected<void, int> umount(std::string_view target);
@@ -98,6 +97,12 @@ struct PollResult {
 // poll(2) on one descriptor with a zero timeout (fuser is_mounted).
 std::expected<PollResult, int> poll_zero(int fd, short events);
 
+// std's read2, the reader behind Command::wait_with_output: both descriptors
+// are read to EOF, multiplexed over poll(2) so that a helper filling one pipe
+// while the other is drained cannot deadlock. The two strings are the bytes
+// read from `first` and `second`.
+std::expected<std::pair<std::string, std::string>, int> read_both_to_end(int first, int second);
+
 // ---------------------------------------------------------------------------
 // ids
 // ---------------------------------------------------------------------------
@@ -130,9 +135,9 @@ struct MountHelper {
 // A failed fork, pipe or exec is the errno Command::spawn would return; the
 // child never outlives a failed exec (it reports the errno over a
 // close-on-exec pipe and exits, as sys::spawn_piped does).
-std::expected<MountHelper, int> spawn_mount_helper(
-    std::string_view program, const std::vector<std::string> &args,
-    const std::vector<std::pair<std::string, std::string>> &env_add, bool null_stdin,
-    int keep_open_fd = -1);
+std::expected<MountHelper, int>
+spawn_mount_helper(std::string_view program, const std::vector<std::string> &args,
+                   const std::vector<std::pair<std::string, std::string>> &env_add, bool null_stdin,
+                   int keep_open_fd = -1);
 
 } // namespace ovl::sys

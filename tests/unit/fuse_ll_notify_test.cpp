@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// fuser 0.17 ll/notify.rs `mod test` (ll/notify.rs 137-215): the wire bytes of
+// the notifications, ported test for test with the same names and the same
+// expected vectors. A notification carries the code in the out header's error
+// field and has unique id 0; the kernel reads it as an async message.
+
+#include <cstdint>
+#include <string_view>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "fuse/ll/notify.hpp"
+#include "fuse/notify.hpp" // fuser notify.rs 14: PollHandle (owner: session)
+#include "fuse_ll_test_util.hpp"
+
+namespace {
+
+using Bytes = std::vector<uint8_t>;
+using namespace ovl::fuse::ll;
+// A namespace alias is not reachable through a using-directive, so the test
+// repeats ll's own `abi` alias (fuser: `use crate::ll::fuse_abi as abi;`).
+namespace abi = ::ovl::fuse::ll;
+
+// fuser: n.with_iovec(code, ioslice_to_vec)
+template <class N> Bytes wire(const N &n, abi::FuseNotifyCode code) {
+    const auto result = n.with_iovec(code, test::ioslice_to_vec);
+    return result.has_value() ? *result : Bytes{};
+}
+
+TEST(FuseLlNotify, inval_entry) {
+    const auto n = Notification::new_inval_entry(INodeNo(0x42), "abc");
+    ASSERT_TRUE(n.has_value());
+    const Bytes expected = {
+        0x24, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x61, 0x62, 0x63, 0x00,
+    };
+    EXPECT_EQ(wire(*n, abi::FuseNotifyCode::FUSE_NOTIFY_INVAL_ENTRY), expected);
+}
+
+TEST(FuseLlNotify, inval_inode) {
+    const Notification n = Notification::new_inval_inode(INodeNo(0x42), 100, 200);
+    const Bytes expected = {
+        0x28, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    EXPECT_EQ(wire(n, abi::FuseNotifyCode::FUSE_NOTIFY_INVAL_INODE), expected);
+}
+
+TEST(FuseLlNotify, store) {
+    const std::string_view data("\xde\xad\xbe\xef", 4);
+    const auto n = Notification::new_store(INodeNo(0x42), 50, data);
+    ASSERT_TRUE(n.has_value());
+    const Bytes expected = {
+        0x2c, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef,
+    };
+    EXPECT_EQ(wire(*n, abi::FuseNotifyCode::FUSE_NOTIFY_STORE), expected);
+}
+
+TEST(FuseLlNotify, delete) {
+    // fuser's own test builds an inval_entry and sends it with the DELETE code;
+    // the expected bytes below are fuser's, the message is not.
+    const auto n = Notification::new_inval_entry(INodeNo(0x42), "abc");
+    ASSERT_TRUE(n.has_value());
+    const Bytes expected = {
+        0x24, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x61, 0x62, 0x63, 0x00,
+    };
+    EXPECT_EQ(wire(*n, abi::FuseNotifyCode::FUSE_NOTIFY_DELETE), expected);
+}
+
+TEST(FuseLlNotify, poll) {
+    const Notification n = Notification::new_poll(::ovl::fuse::PollHandle(0x4321));
+    const Bytes expected = {
+        0x18, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    EXPECT_EQ(wire(n, abi::FuseNotifyCode::FUSE_POLL), expected);
+}
+
+} // namespace

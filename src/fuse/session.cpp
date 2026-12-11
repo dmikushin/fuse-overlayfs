@@ -1,0 +1,643 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Port of fuser 0.17 session.rs: mount, INIT handshake, the per-thread
+// read/dispatch loop, unmount. Function by function in the Rust order
+// (FilesystemHolder, UmountOnDrop, Session::new/from_fd/spawn/run/handshake/
+// unmount/notifier, SessionUnmounter, SessionEventLoop::event_loop,
+// BackgroundSession).
+//
+// The protocol stack below the session is fuser's own and is called, not
+// re-implemented: ll::Request (parse), Channel (read), the dispatch of
+// request.hpp, mnt::Mount.
+//
+// C++ deviation: the header-only replies of the handshake (the INIT payload
+// wrapped in fuse_out_header, the errno of a non-INIT request before INIT, of
+// an ABI before 7.6 and of a failed init, and the empty DESTROY reply) are
+// built here with response_header() instead of ll::ReplyRaw::send_ll, which
+// llreply owns for the regular replies. session.rs builds them through the
+// same two pieces (`ResponseData::new_data`/`ResponseErrno` handed to
+// `ReplyRaw::send_ll`); ll/reply.rs 36-61 fixes the bytes: len, the NEGATED
+// errno (0 for data), unique. The INIT payload itself is ll::Init::reply.
+
+#include "fuse/session.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <exception>
+#include <optional>
+#include <string>
+#include <mutex>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <pthread.h>
+#include <unistd.h>
+
+#include "fuse/fuse.hpp" // Request, KernelConfig
+#include "fuse/ll/fuse_abi.hpp"
+#include "fuse/ll/reply.hpp" // ll::ResponseData (owner: llreply)
+#include "fuse/notify.hpp"
+#include "fuse/read_buf.hpp"
+#include "fuse/request.hpp" // RequestWithSender (owner: dispatch)
+#include "log.hpp"
+
+namespace ovl::fuse {
+
+// fuser session.rs 555-591: BackgroundSession's thread handle (Rust's
+// JoinHandle<io::Result<()>> plus the outcome the C++ side reads back).
+struct BackgroundSession::Guard::State {
+    // The thread that runs Session::run(). Rust's JoinHandle owns it.
+    std::thread thread;
+    // The guard's own shared_ptr to this state; the thread cannot capture the
+    // shared_ptr that owns it (the lambda would keep the object it runs on
+    // alive), so the Guard copies its pointer here after spawning.
+    std::shared_ptr<State> self;
+    std::mutex lock;
+    bool finished = false;
+    // The loop's Err, as Rust's JoinHandle<io::Result<()>> returns it.
+    std::string error;
+};
+
+namespace {
+std::string message(const std::string &text) { return text; }
+
+// Send BYTES on the channel, as ll::ReplyRaw::send_ll does through the reply
+// sender: one writev of the whole response. A failure is logged, not
+// returned -- session.rs 374-378 and 470-471 have no error path for it either.
+void send_bytes(const ChannelSender &sender, const std::string &bytes) {
+    const struct iovec slice{const_cast<char *>(bytes.data()), bytes.size()};
+    const std::span<const struct iovec> slices(&slice, 1);
+    if (auto sent = sender.send(slices); !sent.has_value()) {
+        // reply.rs 124-126: error!("Failed to send FUSE reply: {err}")
+        LOG_ERROR("Failed to send FUSE reply: {}", sent.error());
+    }
+}
+
+// ll/reply.rs 36-61: fuse_out_header { len: 16 + payload, error, unique } in
+// front of the payload; `error` is 0 or the NEGATED errno.
+std::string response_header(uint64_t unique, int32_t error, const char *payload,
+                            size_t payload_len) {
+    abi::fuse_out_header header{};
+    header.unique = unique;
+    header.error = error;
+    header.len = static_cast<uint32_t>(sizeof(header) + payload_len);
+    std::string bytes(reinterpret_cast<const char *>(&header), sizeof(header));
+    if (payload_len > 0) {
+        bytes.append(payload, payload_len);
+    }
+    return bytes;
+}
+
+// A data reply: ll::with_iovec (ll/reply.rs 37-49) builds the fuse_out_header
+// AND the payload slices; this sends them in ONE writev, as fuser's
+// ReplyRaw::send_ll does with the same with_iovec output.
+void send_response(const ChannelSender &sender, uint64_t unique, const ll::Response &response) {
+    ll::with_iovec(response, ll::RequestId(unique),
+                   [&sender](std::span<const struct iovec> slices) {
+                       if (auto sent = sender.send(slices); !sent.has_value()) {
+                           // reply.rs 124-126: error!("Failed to send FUSE reply: {err}")
+                           LOG_ERROR("Failed to send FUSE reply: {}", sent.error());
+                       }
+                   });
+}
+
+// ll/reply.rs ResponseErrno: header only, error = -errno.
+std::string response_errno(uint64_t unique, int errno_positive) {
+    return response_header(unique, -errno_positive, nullptr, 0);
+}
+
+// session.rs 431-446: the capability-log name of a bit, as bitflags'
+// `iter_names().last()` prints it -- the name of the flag with the highest set
+// bit, or None (the caller then writes "(1 << {bit})"). The table is fuser's
+// ll/flags/init_flags.rs: a bit InitFlags has no name for prints as a number.
+std::string init_flag_name(unsigned bit) {
+    static const std::array<const char *, 48> names = {
+        "FUSE_ASYNC_READ",
+        "FUSE_POSIX_LOCKS",
+        "FUSE_FILE_OPS",
+        "FUSE_ATOMIC_O_TRUNC",
+        "FUSE_EXPORT_SUPPORT",
+        "FUSE_BIG_WRITES",
+        "FUSE_DONT_MASK",
+        "FUSE_SPLICE_WRITE",
+        "FUSE_SPLICE_MOVE",
+        "FUSE_SPLICE_READ",
+        "FUSE_FLOCK_LOCKS",
+        "FUSE_HAS_IOCTL_DIR",
+        "FUSE_AUTO_INVAL_DATA",
+        "FUSE_DO_READDIRPLUS",
+        "FUSE_READDIRPLUS_AUTO",
+        "FUSE_ASYNC_DIO",
+        "FUSE_WRITEBACK_CACHE",
+        "FUSE_NO_OPEN_SUPPORT",
+        "FUSE_PARALLEL_DIROPS",
+        "FUSE_HANDLE_KILLPRIV",
+        "FUSE_POSIX_ACL",
+        "FUSE_ABORT_ERROR",
+        "FUSE_MAX_PAGES",
+        "FUSE_CACHE_SYMLINKS",
+        "FUSE_NO_OPENDIR_SUPPORT",
+        "FUSE_EXPLICIT_INVAL_DATA",
+        "FUSE_MAP_ALIGNMENT",
+        "FUSE_SUBMOUNTS",
+        "FUSE_HANDLE_KILLPRIV_V2",
+        "FUSE_SETXATTR_EXT",
+        "FUSE_INIT_EXT", // skipped by the loop before this is called
+        "FUSE_INIT_RESERVED",
+        "FUSE_SECURITY_CTX",
+        "FUSE_HAS_INODE_DAX",
+        "FUSE_CREATE_SUPP_GROUP",
+        "FUSE_HAS_EXPIRE_ONLY",
+        "FUSE_DIRECT_IO_ALLOW_MMAP",
+        nullptr, // 37: no FUSE_* name in InitFlags
+        "FUSE_PASSTHROUGH",
+        "FUSE_NO_EXPORT_SUPPORT",
+        "FUSE_HAS_RESEND",
+        nullptr, // 41
+        nullptr, // 42
+        nullptr, // 43
+        "FUSE_ALLOW_IDMAP",
+        nullptr, // 45
+        "FUSE_OVER_IO_URING",
+        "FUSE_REQUEST_TIMEOUT",
+    };
+    if (bit < names.size() && names[bit] != nullptr) {
+        return names[bit];
+    }
+    return "(1 << " + std::to_string(bit) + ")";
+}
+
+} // namespace
+
+// fuser session.rs 81-99: FilesystemHolder::destroy.
+void FilesystemHolder::destroy() {
+    if (Filesystem *current = fs) {
+        fs = nullptr;
+        current->destroy();
+    }
+}
+
+// fuser session.rs 95-121: UmountOnDrop.
+std::expected<void, std::string> UmountOnDrop::umount() {
+    // `if let Some(mount) = self.mount.lock().take() { mount.umount()? }`: the
+    // shared_ptr exchange is the take under Rust's Mutex; the second caller
+    // finds it empty and does nothing.
+    std::shared_ptr<mnt::Mount> taken = std::exchange(mount, nullptr);
+    if (taken) {
+        return taken->umount();
+    }
+    return {};
+}
+
+// fuser session.rs 149-191: Session::new.
+std::expected<Session, std::string> Session::new_(Filesystem &fs, std::string_view mountpoint,
+                                                  const Config &config) {
+    LOG_INFO("Mounting {}", mountpoint);
+    // If AutoUnmount is requested, but not AllowRoot or AllowOther, return an
+    // error because fusermount needs allow_root or allow_other to handle the
+    // auto_unmount option.
+    const bool auto_unmount =
+        std::ranges::any_of(config.mount_options, [](const MountOption &option) {
+            return option.kind() == MountOption::Kind::AutoUnmount;
+        });
+    if (auto_unmount && config.acl == SessionACL::Owner) {
+        // Rust: format!("auto_unmount requires acl != Owner, got: {:?}") -- the
+        // derived Debug of the enum.
+        const char *acl_debug = config.acl == SessionACL::All            ? "All"
+                                : config.acl == SessionACL::RootAndOwner ? "RootAndOwner"
+                                                                         : "Owner";
+        return std::unexpected(std::string("auto_unmount requires acl != Owner, got: ") +
+                               acl_debug);
+    }
+    // fuser: Mount::new(mountpoint, &options.mount_options, options.acl)?: it
+    // canonicalizes the mountpoint and mounts; a path that does not resolve
+    // fails there, before anything else.
+    auto mounted = mnt::Mount::new_(mountpoint, config.mount_options, config.acl);
+    if (!mounted.has_value()) {
+        return std::unexpected(mounted.error());
+    }
+    auto [device, mount] = std::move(*mounted);
+
+    Session session;
+    session.filesystem_ = FilesystemHolder(&fs);
+    session.session_channel_ = Channel(std::move(device));
+    session.mount_ = UmountOnDrop(std::make_shared<mnt::Mount>(std::move(mount)));
+    session.allowed_ = config.acl;
+    // fuser: session_owner: geteuid()
+    session.session_owner_ = static_cast<uint32_t>(::geteuid());
+    session.proto_version_ = std::nullopt;
+    session.config_ = config;
+
+    if (auto handshaken = session.handshake(); !handshaken.has_value()) {
+        // Rust: `session.handshake()?` -- the Session value is dropped here,
+        // which unmounts (UmountOnDrop's Drop). session goes out of scope on
+        // return, so the same happens.
+        return std::unexpected(handshaken.error());
+    }
+    return session;
+}
+
+// fuser session.rs 193-219: Session::from_fd -- "Wrap an existing /dev/fuse
+// file descriptor. This doesn't mount the filesystem anywhere; that must be
+// done separately."
+std::expected<Session, std::string> Session::from_fd(Filesystem &fs, DevFuse device, SessionACL acl,
+                                                     Config config) {
+    Session session;
+    session.filesystem_ = FilesystemHolder(&fs);
+    session.session_channel_ = Channel(std::make_shared<const DevFuse>(std::move(device)));
+    // Rust: UmountOnDrop { mount: Arc::new(Mutex::new(None)) }.
+    session.mount_ = UmountOnDrop();
+    session.allowed_ = acl;
+    session.session_owner_ = static_cast<uint32_t>(::geteuid());
+    session.proto_version_ = std::nullopt;
+    session.config_ = std::move(config);
+
+    if (auto handshaken = session.handshake(); !handshaken.has_value()) {
+        return std::unexpected(handshaken.error());
+    }
+    return session;
+}
+
+// fuser session.rs 221-235: Session::spawn.
+std::expected<BackgroundSession, std::string> Session::spawn() {
+    ChannelSender sender = session_channel_.sender();
+    // Take the fuse_session, so that we can unmount it. Rust:
+    // std::mem::take(&mut *self.mount.mount.lock()); the Option empties and the
+    // BackgroundSession keeps the mount.
+    std::shared_ptr<mnt::Mount> mount = std::exchange(mount_.mount, nullptr);
+
+    // Rust: thread::Builder::new().name("fuser-bg").spawn(move || self.run())?
+    // The Session value moves into the thread; its UmountOnDrop unmounts when
+    // run() returns, exactly as fuser's moved-in `self` does.
+    auto state = std::make_shared<BackgroundSession::Guard::State>();
+    try {
+        state->thread = std::thread([session = std::move(*this), state]() mutable {
+            const std::expected<void, std::string> res = session.run();
+            std::lock_guard<std::mutex> lock(state->lock);
+            state->finished = true;
+            if (!res.has_value()) {
+                state->error = res.error();
+            }
+        });
+    } catch (const std::exception &) {
+        // Rust: the spawn's io::Error surfaces from `?` as the io::Result error.
+        return std::unexpected(std::string("filesystem background thread panicked"));
+    }
+    // The thread cannot own the shared_ptr to its own State (see State::self);
+    // the Guard's join() reaches the thread through it.
+    state->self = state;
+
+    BackgroundSession bg;
+    bg.guard.state = std::move(state);
+    bg.sender_ = std::move(sender);
+    bg.mount_ = std::move(mount);
+    return bg;
+}
+
+// fuser session.rs 237-330: Session::run.
+std::expected<void, std::string> Session::run() {
+    // `let Session { filesystem, ch, mount: _do_not_umount_yet, allowed,
+    // session_owner, proto_version: _, config } = self;` -- the fields stay in
+    // *this; mount_ is `_do_not_umount_yet` and unmounts when the whole value
+    // is dropped at the end of run() (fuser: at the end of the moved-in self).
+    auto &filesystem = filesystem_.fs;
+    auto &ch = session_channel_;
+    auto &allowed = allowed_;
+    auto &session_owner = session_owner_;
+    auto &config = config_;
+
+    const size_t n_threads = config.n_threads.value_or(1);
+
+    // if !cfg!(target_os = "linux") && n_threads != 1 { ... } -- this port is
+    // Linux.
+    const std::optional<size_t> n_threads_minus_one =
+        n_threads == 0 ? std::nullopt : std::optional<size_t>(n_threads - 1);
+    if (!n_threads_minus_one.has_value()) {
+        return std::unexpected(message("n_threads"));
+    }
+
+    std::vector<Channel> channels;
+    channels.reserve(n_threads);
+    for (size_t i = 0; i < *n_threads_minus_one; ++i) {
+        if (config.clone_fd) {
+            // #[cfg(target_os = "linux")] channels.push(ch.clone_fd()?);
+            auto cloned = ch.clone_fd();
+            if (!cloned.has_value()) {
+                return std::unexpected(ovl::io_error_display(cloned.error().err));
+            }
+            channels.push_back(std::move(*cloned));
+            continue;
+        }
+        // channels.push(ch.clone());
+        channels.push_back(ch);
+    }
+    channels.push_back(ch);
+
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads);
+    std::vector<std::expected<void, std::string>> loop_results(channels.size());
+    std::optional<std::string> spawn_error;
+    for (size_t i = 0; i < channels.size(); ++i) {
+        const std::string thread_name = "fuser-" + std::to_string(i);
+        // Rust: SessionEventLoop { thread_name, filesystem: filesystem.clone(),
+        // ch, allowed, session_owner } -- filesystem.clone() is the Arc of the
+        // FilesystemHolder; here every loop shares the same holder.
+        SessionEventLoop event_loop{thread_name, channels[i], FilesystemHolder(filesystem), allowed,
+                                    session_owner};
+        try {
+            threads.emplace_back([event_loop = std::move(event_loop), thread_name,
+                                  &result = loop_results[i]]() mutable {
+                // fuser: .name(thread_name) -- the name /proc/<pid>/task shows;
+                // tests/test-fix-F8-threads.sh counts those tasks.
+                (void)::pthread_setname_np(::pthread_self(), thread_name.c_str());
+                result = event_loop.event_loop();
+            });
+        } catch (const std::exception &) {
+            spawn_error = message("event loop thread panicked");
+            break;
+        }
+    }
+    if (spawn_error.has_value()) {
+        // Rust's `?` here drops the JoinHandles of the threads already
+        // spawned, which DETACHES them; they end with the connection. A
+        // std::thread must be joined or detached explicitly, so they are
+        // joined: each loop ends as soon as the kernel closes the connection
+        // (or after its current request).
+        for (std::thread &thread : threads) {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+        return std::unexpected(*spawn_error);
+    }
+
+    // The first loop error wins (`if reply.is_ok() { reply = Err(e) }`). Rust
+    // also turns a PANICKED thread into "event loop thread panicked"; this
+    // port's event_loop never panics (std::expected throughout, no assert), so
+    // a finished thread always has its result.
+    std::expected<void, std::string> reply;
+    for (size_t i = 0; i < threads.size(); ++i) {
+        threads[i].join();
+        const std::expected<void, std::string> &res = loop_results[i];
+        if (!res.has_value() && reply.has_value()) {
+            reply = std::unexpected(res.error());
+        }
+        // Rust's Err(_) of thread.join() ("event loop thread panicked") has no
+        // C++ counterpart: event_loop returns std::expected and every call it
+        // makes does too (AGENTS.md: no throwing code path).
+    }
+
+    // let Some(filesystem) = Arc::get_mut(&mut filesystem) else { Err("BUG: must
+    // have one refcount for filesystem") }; filesystem.destroy(); reply
+    //
+    // In this port the filesystem is borrowed, not Arc-counted, and destroy()
+    // must run exactly once per session whichever way the loop ended; the
+    // holder's contract is what Rust asserts with get_mut.
+    if (Filesystem *current = filesystem_.fs) {
+        filesystem_.fs = nullptr;
+        current->destroy();
+    }
+
+    return reply;
+}
+
+// fuser session.rs 332-475: Session::handshake.
+//
+// Reads the INIT request, parses it with the ll stack, calls the filesystem's
+// init() with fuser's KernelConfig, logs the capability verdicts, and sends
+// fuser's INIT reply. Every branch and every message below is session.rs's.
+std::expected<void, std::string> Session::handshake() {
+    FuseReadBuf buffer_holder;
+    std::span<uint8_t> buffer = buffer_holder.as_mut();
+
+    for (;;) {
+        // Read the init request from the kernel
+        auto received = session_channel_.receive_retrying(buffer.data(), buffer.size());
+        if (!received.has_value()) {
+            // Err(nix::errno::Errno::ENODEV) => Err(NotConnected,
+            // "FUSE device disconnected during handshake")
+            if (received.error().err == ENODEV) {
+                return std::unexpected(message("FUSE device disconnected during handshake"));
+            }
+            // Err(err) => return Err(err.into())
+            return std::unexpected(ovl::io_error_display(received.error().err));
+        }
+        const size_t size = *received;
+
+        // Parse the request: ll::AnyRequest::try_from(&buf[..size]) --
+        // ll::any_request_from keeps the RequestError, whose Display is
+        // what session.rs 352-356 logs with error!("{err}").
+        auto request = ll::any_request_from(
+            std::string_view(reinterpret_cast<const char *>(buffer.data()), size));
+        if (!request.has_value()) {
+            const std::string err = request.error().format();
+            // error!("{err}")
+            LOG_ERROR("{}", err);
+            // Err(InvalidData, err.to_string())
+            return std::unexpected(err);
+        }
+
+        // Extract the init operation: request.operation()
+        auto op = request->operation();
+        if (!op.has_value()) {
+            // Err(_) => Err(InvalidData, "Failed to parse FUSE operation")
+            return std::unexpected(message("Failed to parse FUSE operation"));
+        }
+
+        // if let Operation::Init(init) = op { .. } else { ... }
+        const ll::op::Init *init_op = std::get_if<ll::op::Init>(&op->payload);
+        if (init_op == nullptr) {
+            // "Send error response and return error - non-init during
+            // handshake is invalid"
+            const std::string text = ll::format(*request);
+            // error!("Received non-init FUSE operation before init: {}", request)
+            LOG_ERROR("Received non-init FUSE operation before init: {}", text);
+            send_bytes(session_channel_.sender(), response_errno(request->unique().v, EIO));
+            return std::unexpected(message("Received non-init FUSE operation during handshake"));
+        }
+        const ll::op::Init &init = *init_op;
+
+        const Version v = init.version();
+        if (v.major_ > abi::FUSE_KERNEL_VERSION) {
+            // Kernel has a newer major version than we support. Send our
+            // version and wait for a second INIT request with a compatible
+            // version.
+            LOG_DEBUG("INIT: Kernel version {} > our version {}, sending our version and "
+                      "waiting for next init",
+                      v.major_, abi::FUSE_KERNEL_VERSION);
+            send_response(session_channel_.sender(), request->unique().v,
+                          init.reply_version_only());
+            continue;
+        }
+
+        // We don't support ABI versions before 7.6
+        if (v < Version{7, 6}) {
+            LOG_ERROR("Unsupported FUSE ABI version {}.{}", v.major_, v.minor_);
+            send_bytes(session_channel_.sender(), response_errno(request->unique().v, EPROTO));
+            // Err(Unsupported, format!("Unsupported FUSE ABI version {v}")) --
+            // Rust's `{}` on Version is the derived Display, "7.6".
+            return std::unexpected("Unsupported FUSE ABI version " + std::to_string(v.major_) + "." +
+                                   std::to_string(v.minor_));
+        }
+
+        auto config = std::make_unique<KernelConfig>(init.capabilities(), init.max_readahead(), v);
+
+        // Call filesystem init method and give it a chance to return an error
+        if (!filesystem_.fs) {
+            // "Bug: filesystem must be initialized during handshake"
+            return std::unexpected(message("Bug: filesystem must be initialized during handshake"));
+        }
+        // fuser: filesystem.init(Request::ref_cast(request.header()), &mut
+        // config) -- the high-level Request built from the kernel header.
+        std::expected<void, int> res =
+            filesystem_.fs->init(ovl::fuse::Request::from_header(request->header_()), *config);
+        if (!res.has_value()) {
+            // let errno = Errno::from_i32(error.raw_os_error().unwrap_or(0))
+            // (from_i32: a non-positive value becomes EIO, as Errno's
+            // constructor does here)
+            send_bytes(session_channel_.sender(),
+                       response_errno(request->unique().v, Errno(res.error()).code()));
+            // return Err(error): io::Error Display of the errno.
+            return std::unexpected(ovl::io_error_display(res.error()));
+        }
+
+        // Remember the ABI version supported by kernel and mark the session
+        // initialized.
+        proto_version_ = v;
+
+        // Log capability status for debugging
+        for (unsigned bit = 0; bit < 64; ++bit) {
+            const InitFlags bitflags = InitFlags::from_bits_retain(uint64_t{1} << bit);
+            if (bitflags == InitFlags::FUSE_INIT_EXT_) {
+                continue;
+            }
+            const bool bitflag_is_known =
+                // fuser: InitFlags::all() -- bitflags' all-bits set.
+                InitFlags::from_bits_retain(~uint64_t{0}).contains(bitflags);
+            const bool kernel_supports = init.capabilities().contains(bitflags);
+            const bool we_requested = config->requested().contains(bitflags);
+            // let name = bitflags.iter_names().last() or format!("(1 << {bit})");
+            // the InitFlags Debug text prints the value as bitflags does.
+            const std::string name = init_flag_name(bit);
+            if (we_requested && kernel_supports) {
+                LOG_DEBUG("capability {} enabled", name);
+            } else if (we_requested) {
+                LOG_DEBUG("capability {} not supported by kernel", name);
+            } else if (kernel_supports) {
+                LOG_DEBUG("capability {} not requested by client", name);
+            } else if (bitflag_is_known) {
+                LOG_DEBUG("capability {} not supported nor requested", name);
+            }
+        }
+
+        // Reply with our desired version and settings.
+        LOG_DEBUG("INIT response: ABI {}.{}, flags {:#x}, max readahead {}, max write {}",
+                  abi::FUSE_KERNEL_VERSION, abi::FUSE_KERNEL_MINOR_VERSION,
+                  (init.capabilities() & config->requested()).bits(), config->max_readahead(),
+                  config->max_write());
+
+        send_response(session_channel_.sender(), request->unique().v, init.reply(*config));
+
+        return {};
+    }
+}
+
+// fuser session.rs 477-480: Session::unmount. (&mut self in Rust; the C++
+// signature has no const and no mut.)
+std::expected<void, std::string> Session::unmount() { return mount_.umount(); }
+
+// fuser session.rs 482-487: Session::unmount_callable.
+SessionUnmounter Session::unmount_callable() { return SessionUnmounter(mount_.mount); }
+
+// fuser session.rs 490-492: Session::notifier. (Defined inline in the header
+// because it constructs a Notifier from the channel's sender.)
+
+// fuser session.rs 501-509: SessionUnmounter::unmount(self).
+std::expected<void, std::string> SessionUnmounter::unmount() {
+    std::shared_ptr<mnt::Mount> taken = std::exchange(mount_, nullptr);
+    if (taken) {
+        return taken->umount();
+    }
+    return {};
+}
+
+// fuser session.rs 520-552: SessionEventLoop::event_loop.
+std::expected<void, std::string> SessionEventLoop::event_loop() {
+    // Buffer for receiving requests from the kernel. Only one is allocated and
+    // it is reused immediately after dispatching to conserve memory and
+    // allocations.
+    FuseReadBuf buffer_holder;
+    std::span<uint8_t> buffer = buffer_holder.as_mut();
+    for (;;) {
+        // Read the next request from the given channel to kernel driver.
+        // The kernel driver makes sure that we get exactly one request per read.
+        auto received = ch.receive_retrying(buffer.data(), buffer.size());
+        if (!received.has_value()) {
+            // Err(nix::errno::Errno::ENODEV) => return Ok(())
+            if (received.error().err == ENODEV) {
+                return {};
+            }
+            // Err(err) => return Err(err.into())
+            return std::unexpected(ovl::io_error_display(received.error().err));
+        }
+        const size_t size = *received;
+
+        auto req = RequestWithSender::from_bytes(
+            ch.sender(), std::string_view(reinterpret_cast<const char *>(buffer.data()), size));
+        if (!req.has_value()) {
+            // Quit loop on illegal request: Err(InvalidData, "Invalid request")
+            return std::unexpected(message("Invalid request"));
+        }
+        // if let Ok(Operation::Destroy(_)) = req.request.operation() {
+        //     req.reply::<ReplyEmpty>().ok(); return Ok(()); }
+        if (const std::expected<ll::Operation, ll::RequestError> op = req->request.operation();
+            op.has_value() && std::holds_alternative<ll::op::Destroy>(op->payload)) {
+            // req.reply::<ReplyEmpty>().ok(): a success reply, no payload,
+            // on the channel the request was read from.
+            send_bytes(ch.sender(), response_header(req->request.unique().v, 0, nullptr, 0));
+            return {};
+        }
+        req->dispatch(*this);
+    }
+}
+
+// fuser session.rs 566-572: BackgroundSession::umount_and_join(mut self).
+std::expected<void, std::string> BackgroundSession::umount_and_join() {
+    if (std::shared_ptr<mnt::Mount> mount = std::exchange(mount_, nullptr)) {
+        auto unmounted = mount->umount();
+        if (!unmounted.has_value()) {
+            return std::unexpected(unmounted.error());
+        }
+    }
+    return join();
+}
+
+// fuser session.rs 574-578: BackgroundSession::notifier(): Notifier::new(
+// self.sender.clone()).
+Notifier BackgroundSession::notifier() const { return Notifier(sender_); }
+
+// fuser session.rs 580-590: BackgroundSession::join(self).
+std::expected<void, std::string> BackgroundSession::Guard::join() {
+    std::shared_ptr<State> &state = this->state;
+    if (!state) {
+        // Rust joins a JoinHandle that always exists; an empty Guard is a
+        // Session that was never spawned.
+        return std::unexpected(message("BUG: no filesystem thread"));
+    }
+    if (state->thread.joinable()) {
+        state->thread.join();
+    }
+    std::lock_guard<std::mutex> lock(state->lock);
+    if (!state->error.empty()) {
+        return std::unexpected(state->error);
+    }
+    return {};
+}
+
+// fuser session.rs 123-141 Debug / Drop: the Session's value semantics.
+Session::Session(Session &&other) noexcept = default;
+Session &Session::operator=(Session &&other) noexcept = default;
+Session::~Session() = default;
+
+} // namespace ovl::fuse

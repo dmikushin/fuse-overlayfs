@@ -173,14 +173,15 @@ private:
 };
 OVL_FUSE_FLAGS_OPERATORS(RenameFlags, uint32_t)
 
-// fuser: AccessFlags (access_flags.rs, i32 bitflags). F_OK_ is the empty set (<unistd.h>
-// defines F_OK and friends as macros, hence the trailing underscore).
+// fuser: AccessFlags (access_flags.rs, `bitflags! { pub struct AccessFlags: i32 }`): i32 storage,
+// from_bits_retain(i32), bits() -> i32, and Display prints the signed value. F_OK_ is the empty set
+// (<unistd.h> defines F_OK and friends as macros, hence the trailing underscore).
 class AccessFlags {
 public:
     constexpr AccessFlags() = default;
-    constexpr explicit AccessFlags(uint32_t bits) : bits_(bits) {}
-    static constexpr AccessFlags from_bits_retain(uint32_t bits) { return AccessFlags(bits); }
-    constexpr uint32_t bits() const { return bits_; }
+    constexpr explicit AccessFlags(int32_t bits) : bits_(bits) {}
+    static constexpr AccessFlags from_bits_retain(int32_t bits) { return AccessFlags(bits); }
+    constexpr int32_t bits() const { return bits_; }
     constexpr bool is_empty() const { return bits_ == 0; }
     constexpr bool contains(AccessFlags other) const {
         return (bits_ & other.bits_) == other.bits_;
@@ -197,9 +198,9 @@ public:
     static const AccessFlags F_OK_, X_OK_, W_OK_, R_OK_;
 
 private:
-    uint32_t bits_ = 0;
+    int32_t bits_ = 0;
 };
-OVL_FUSE_FLAGS_OPERATORS(AccessFlags, uint32_t)
+OVL_FUSE_FLAGS_OPERATORS(AccessFlags, int32_t)
 
 // fuser: InitFlags (ll/flags/init_flags.rs), u64. Every constant carries the trailing underscore
 // (<linux/fuse.h> defines every FUSE_* capability as a macro). macOS-only names (FUSE_ALLOCATE

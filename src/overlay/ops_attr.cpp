@@ -335,7 +335,7 @@ void OverlayFs::getattr(const Request & /*req*/, INodeNo ino, std::optional<File
     const uint64_t ino_val = ino_u64(ino);
     LOG_DEBUG("getattr(ino={})", ino_val);
 
-    if (ino_val == INodeNo::ROOT) {
+    if (ino_val == INodeNo::ROOT.v) {
         // Need write lock for ensure_root_loaded, upgrade
         // C++: the Rust code took the read lock before this test and dropped it
         // here ("upgrade"); the branch is decided from INO alone, so the read

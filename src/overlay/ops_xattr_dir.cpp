@@ -240,7 +240,7 @@ void OverlayFs::getxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
         auto s = layer.ds->getxattr(path, *encoded, std::span<uint8_t>(buf));
         if (s) {
             buf.resize(*s);
-            reply.data(buf);
+            reply.data(buf.data(), buf.size());
         } else {
             reply.error(fuse::Errno::from_i32(s.error().err));
         }
@@ -352,7 +352,7 @@ void OverlayFs::opendir(const fuse::Request & /*_req*/, fuse::INodeNo ino,
     BusyHold busy = this->busy.hold();
     auto inner = this->inner.write();
 
-    if (ino_u64 == fuse::INodeNo::ROOT) {
+    if (ino_u64 == fuse::INodeNo::ROOT.v) {
         inner->ensure_root_loaded(this->config);
     }
 
