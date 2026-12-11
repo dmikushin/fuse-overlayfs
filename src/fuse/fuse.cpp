@@ -1000,13 +1000,17 @@ void dispatch(fuse_req_t req, Fn fn, const RequestScope *scope = nullptr, bool a
 // ---------------------------------------------------------------------------
 
 // C++ deviation: libfuse3 names a capability in a different bit than the
-// kernel does (fuse_common.h FUSE_CAP_* against linux/fuse.h FUSE_*): READDIRPLUS
-// 13 vs 13, HANDLE_KILLPRIV 20 vs 19, POSIX_ACL 19 vs 20, HANDLE_KILLPRIV_V2 21
-// vs 28, and the extended block entirely (PASSTHROUGH 29 vs 37, NO_EXPORT_SUPPORT
-// 30 vs 38). The InitFlags bits are the kernel's (the ABI), so each one is
-// translated here for conn->capable_ext and conn->want_ext; measured on 7.2:
-// capable_ext = 7fbfffdb has PASSTHROUGH at 1<<29, not at 1<<37, which is why
-// every check of an extended capability said "not supported by kernel".
+// kernel does (fuse_common.h FUSE_CAP_* against linux/fuse.h FUSE_*):
+// HANDLE_KILLPRIV 20 vs 19, POSIX_ACL 19 vs 20, HANDLE_KILLPRIV_V2 21 vs 28,
+// and PASSTHROUGH 29 vs 37 (the extended block). The InitFlags bits are the
+// kernel's (the ABI), so each capability is translated here for
+// conn->capable_ext and conn->want_ext. Measured on 7.2: capable_ext =
+// 7fbfffdb has PASSTHROUGH at 1 << 29, not at 1 << 37, which is why every
+// check of an extended capability said "not supported by kernel". Capabilities
+// libfuse3 does not hand out at all cannot be mapped: FUSE_NO_EXPORT_SUPPORT
+// (the kernel's 1 << 38, libfuse3's 1 << 30) never appeared in capable_ext, so
+// add_capabilities(FUSE_NO_EXPORT_SUPPORT) is refused here, as if the kernel
+// lacked it. Not measured whether the kernel then declines nfs filehandles.
 uint64_t to_libfuse_caps(uint64_t kernel_bits) {
     struct {
         uint64_t kernel;
@@ -1037,7 +1041,6 @@ uint64_t to_libfuse_caps(uint64_t kernel_bits) {
         {InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP_.bits(), FUSE_CAP_DIRECT_IO_ALLOW_MMAP},
         {InitFlags::FUSE_HANDLE_KILLPRIV_V2_.bits(), FUSE_CAP_HANDLE_KILLPRIV_V2},
         {InitFlags::FUSE_PASSTHROUGH_.bits(), FUSE_CAP_PASSTHROUGH},
-        {InitFlags::FUSE_NO_EXPORT_SUPPORT_.bits(), FUSE_CAP_NO_EXPORT_SUPPORT},
     };
     uint64_t out = 0;
     for (const auto &pair : map) {
@@ -1079,7 +1082,6 @@ uint64_t from_libfuse_caps(uint64_t libfuse_bits) {
         {InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP_.bits(), FUSE_CAP_DIRECT_IO_ALLOW_MMAP},
         {InitFlags::FUSE_HANDLE_KILLPRIV_V2_.bits(), FUSE_CAP_HANDLE_KILLPRIV_V2},
         {InitFlags::FUSE_PASSTHROUGH_.bits(), FUSE_CAP_PASSTHROUGH},
-        {InitFlags::FUSE_NO_EXPORT_SUPPORT_.bits(), FUSE_CAP_NO_EXPORT_SUPPORT},
     };
     uint64_t out = 0;
     for (const auto &pair : map) {
@@ -2219,4 +2221,13 @@ const InitFlags InitFlags::FUSE_REQUEST_TIMEOUT_{4398046511104ULL};
 
 const TimeOrNow TimeOrNow::Now{};
 const TimeOrNow::NowTag TimeOrNow::SpecificTime{};
+// Test hooks (fuse_adapter_test.cpp): the capability translation between the
+// kernel's and libfuse3's bit numbers. They only forward; the adapter uses the
+// same two functions.
+KernelConfig kernel_config_for_test(struct fuse_conn_info *conn) { return kernel_config_of(conn); }
+
+void apply_kernel_config_for_test(struct fuse_conn_info *conn, const KernelConfig &cfg) {
+    apply_kernel_config(conn, cfg);
+}
+
 } // namespace ovl::fuse

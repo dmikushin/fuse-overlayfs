@@ -17,8 +17,19 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#include <cstring>
+
+#define FUSE_USE_VERSION 318
+#include <fuse3/fuse_lowlevel.h>
 
 using namespace ovl::fuse;
+
+// fuse.cpp's internal conversions, through the test hooks below. The functions
+// live outside the ovl::fuse namespace so that they are not part of the API.
+namespace ovl::fuse {
+KernelConfig kernel_config_for_test(struct fuse_conn_info *conn);
+void apply_kernel_config_for_test(struct fuse_conn_info *conn, const KernelConfig &cfg);
+} // namespace ovl::fuse
 
 // fuser ll/flags/*.rs: the bit values, unchanged by the adapter.
 TEST(FuseAdapter, flag_values_match_fuser) {
@@ -190,6 +201,39 @@ TEST(FuseAdapter, reply_objects_move_through_has) {
     Has<ReplyEmpty> taken = maybe.take();
     EXPECT_TRUE(maybe.is_none());
     EXPECT_TRUE(taken.is_some());
+}
+
+// libfuse3 names a capability in a different bit than the kernel: the adapter
+// translates both ways for the capabilities libfuse3 knows (measured through a
+// probe mount: FUSE_CAP_PASSTHROUGH is 1 << 29 in capable_ext, the kernel's
+// FUSE_PASSTHROUGH is 1 << 37).
+TEST(FuseAdapter, kernel_and_libfuse_capability_bits_differ) {
+    struct fuse_conn_info conn;
+    std::memset(&conn, 0, sizeof(conn));
+    conn.proto_major = 7;
+    conn.proto_minor = 38;
+    // NO_EXPORT bit 30 is left out: libfuse3 3.18 does not offer it to the
+    // filesystem (measured, capable_ext = 7fbfffdb on 7.2), so the adapter
+    // cannot map it; the other capability of the extended block is PASSTHROUGH.
+    conn.capable_ext =
+        FUSE_CAP_PASSTHROUGH | FUSE_CAP_POSIX_ACL | FUSE_CAP_HANDLE_KILLPRIV | FUSE_CAP_DONT_MASK;
+    conn.max_readahead = 131072;
+    KernelConfig cfg = ovl::fuse::kernel_config_for_test(&conn);
+    const InitFlags caps = cfg.capabilities();
+    EXPECT_TRUE(caps.contains(InitFlags::FUSE_PASSTHROUGH_));
+    EXPECT_TRUE(caps.contains(InitFlags::FUSE_POSIX_ACL_));
+    EXPECT_TRUE(caps.contains(InitFlags::FUSE_HANDLE_KILLPRIV_));
+    EXPECT_TRUE(caps.contains(InitFlags::FUSE_DONT_MASK_));
+    // FUSE_BIG_WRITES is fuser's default request but has no libfuse3 name.
+    EXPECT_TRUE(cfg.requested().contains(InitFlags::FUSE_BIG_WRITES_));
+    EXPECT_TRUE(cfg.add_capabilities(InitFlags::FUSE_PASSTHROUGH_).has_value());
+    struct fuse_conn_info out;
+    std::memset(&out, 0, sizeof(out));
+    ovl::fuse::apply_kernel_config_for_test(&out, cfg);
+    EXPECT_EQ(out.want_ext & FUSE_CAP_PASSTHROUGH, FUSE_CAP_PASSTHROUGH);
+    // The kernel's bit numbers must not leak into libfuse3's words.
+    EXPECT_EQ(out.want_ext & (1ULL << 37), 0ULL);
+    EXPECT_EQ(out.want_ext & (1ULL << 5), 0ULL);
 }
 
 // INodeNo::ROOT is fuser's u64::from(INodeNo::ROOT) constant, 1.
