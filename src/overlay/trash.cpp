@@ -35,139 +35,186 @@
 #include <vector>
 
 #include "error.hpp"
+#include "fuse/fuse.hpp"
+#include "layer.hpp"
 #include "log.hpp"
-#include "util.hpp"
+#include "node.hpp"
+#include "sync.hpp"
+#include "sys/dir.hpp"
 #include "sys/fs.hpp"
 #include "sys/io.hpp"
-#include "sys/openat2.hpp"
-#include "sys/stdfs.hpp"
-#include "sys/xattr.hpp"
+#include "util.hpp"
 
 namespace ovl {
 
-// ---------------------------------------------------------------------------------------------
-// KeepKind .. TrashHolding (Rust 5665-5853), in Rust order.
-// ---------------------------------------------------------------------------------------------
+// C++: the std::fs calls with no sys wrapper (sysb owns the syscalls, not these conveniences;
+// message of 2026-12-11). They are Rust std::fs operations: create_dir_all, remove_dir_all,
+// read (a whole file), append (OpenOptions create+append), sync_all on a directory, read_dir of
+// names, symlink, exists.
 
-/// How a trash entry is made (trash_plan).
-enum class KeepKind {
-    // A hard link to the upper file (one link, or no data: FIFO, socket,
-    // device).
-    Link,
-    // A new symlink with the same target (a symlink with more links).
-    Symlink,
-    // A copy of a regular file's data (more links, or before truncation).
-    Copy,
-};
+/// Errno of a wrapper's FsError.
+static int errno_of(const FsError &e) { return e.err; }
 
-/// Rust (u64, u64, u64, i64, i64).
-using TrashIdent = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::int64_t,
-                              std::int64_t>;
-
-/// What keeping one upper file takes: its upper path, its overlay path
-/// (bytes, never re-encoded), and its identity when planned
-/// (dev, ino, size, mtime, mtime_nsec).
-struct KeepPlan {
-    std::string src;
-    std::string rel;
-    KeepKind kind;
-    std::uint64_t size;
-    TrashIdent ident;
-};
-
-/// A trash entry made (and counted) whose operation may still fail: then
-/// removed again (trash_discard). STAMP None: nothing was kept.
-struct Staged {
-    KeepPlan plan;
-    std::optional<std::string> stamp;
-};
-
-/// A trash entry's class (trash_classifier).
-enum class TrashClass {
-    // Its content is a blob in the worktree's git repository: evictable,
-    // oldest first.
-    InGit,
-    // Its content is not in git (a changed tracked file, an untracked or
-    // ignored file, a symlink, a special file): never evicted.
-    Precious,
-};
-
-/// One trash entry (a <ns>-<seq> directory holding one file at REL).
-struct TrashEntry {
-    std::uint64_t bytes;
-    // The overlay path, as bytes (names need not be UTF-8).
-    std::string rel;
-    // None: not classified yet, or git failed or timed out (retried on the
-    // next round): precious until then.
-    std::optional<TrashClass> class_;
-};
-
-/// The trash's entries by stamp: the mount's own accounting.
-using TrashEntries = std::map<std::string, TrashEntry>;
-
-/// What the trash holds, as (count, bytes) per class of entry.
-struct TrashHolding {
-    std::pair<std::uint64_t, std::uint64_t> precious;
-    std::pair<std::uint64_t, std::uint64_t> unclassified;
-    std::pair<std::uint64_t, std::uint64_t> in_git;
-
-    static TrashHolding of(const TrashEntries& entries) {
-        TrashHolding h{.precious = {0, 0}, .unclassified = {0, 0}, .in_git = {0, 0}};
-        for (const auto& [stamp, e] : entries) {
-            (void)stamp;
-            std::pair<std::uint64_t, std::uint64_t>* slot = &h.unclassified;
-            if (e.class_ == TrashClass::InGit) {
-                slot = &h.in_git;
-            } else if (e.class_ == TrashClass::Precious) {
-                slot = &h.precious;
+/// Rust std::fs::create_dir_all: every missing component (mkdirat, EEXIST tolerated), stopping at
+/// the first other failure.
+static std::expected<void, int> create_dir_all(std::string_view path) {
+    std::string seen;
+    std::size_t i = 0;
+    while (i <= path.size()) {
+        const std::size_t slash = path.find('/', i);
+        const std::size_t end = slash == std::string_view::npos ? path.size() : slash;
+        seen.assign(path.substr(0, end));
+        if (!seen.empty()) {
+            (void)sys::mkdirat(AT_FDCWD, seen, 0777);
+            const int e = errno;
+            if (e != 0 && e != EEXIST) {
+                auto st = sys::fstatat(AT_FDCWD, seen, AT_SYMLINK_NOFOLLOW);
+                if (!st || !S_ISDIR(st->st_mode)) {
+                    return std::unexpected(e);
+                }
             }
-            slot->first += 1;
-            slot->second += e.bytes;
         }
-        return h;
+        if (slash == std::string_view::npos) {
+            break;
+        }
+        i = slash + 1;
     }
+    return {};
+}
 
-    /// Entries never evicted (precious, unclassified).
-    std::uint64_t fixed_count() const { return precious.first + unclassified.first; }
-
-    std::uint64_t fixed_bytes() const { return precious.second + unclassified.second; }
-
-    /// How many bytes an entry of BYTES lacks under MAX once every
-    /// evictable entry is gone.
-    std::uint64_t short_by(std::uint64_t bytes, std::uint64_t max) const {
-        const std::uint64_t total = fixed_bytes() + bytes;
-        return total > max ? total - max : 0;
+/// Rust std::fs::remove_dir_all: children first, then the directory (as remove_tree).
+static std::expected<void, int> remove_tree(std::string_view path) {
+    auto st = sys::fstatat(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW);
+    if (!st) {
+        return std::unexpected(errno_of(st.error()));
     }
-};
+    if (!S_ISDIR(st->st_mode)) {
+        auto r = sys::unlinkat(AT_FDCWD, path, 0);
+        return r ? std::expected<void, int>{} : std::unexpected(errno_of(r.error()));
+    }
+    auto d = sys::DirStream::from_raw_fd(sys::open_trusted(path, O_RDONLY | O_DIRECTORY, 0)
+                                             .transform([](sys::UniqueFd fd) { return fd.into_raw(); })
+                                             .value_or(-1));
+    if (!d) {
+        return std::unexpected(errno_of(d.error()));
+    }
+    const std::string base(path);
+    while (const auto e = d->next_entry()) {
+        if (e->name == "." || e->name == "..") {
+            continue;
+        }
+        if (auto r = remove_tree(base + "/" + e->name); !r) {
+            return r;
+        }
+    }
+    auto r = sys::unlinkat(AT_FDCWD, path, AT_REMOVEDIR);
+    return r ? std::expected<void, int>{} : std::unexpected(errno_of(r.error()));
+}
 
-// ---------------------------------------------------------------------------------------------
-// Free functions of trashgit's classifier half that this file calls (src/overlay/trash_git.cpp).
-// ---------------------------------------------------------------------------------------------
+/// Rust std::fs::read (the whole file, bytes).
+static std::expected<std::string, int> read_file(std::string_view path) {
+    auto fd = sys::open_trusted(path, O_RDONLY, 0);
+    if (!fd) {
+        return std::unexpected(errno_of(fd.error()));
+    }
+    std::string out;
+    char buf[4096];
+    for (;;) {
+        auto n = sys::read(fd->as_raw_fd(), reinterpret_cast<uint8_t *>(buf), sizeof buf);
+        if (!n) {
+            return std::unexpected(errno_of(n.error()));
+        }
+        if (*n == 0) {
+            break;
+        }
+        out.append(buf, *n);
+    }
+    return out;
+}
 
-std::optional<std::uint64_t> stamp_seq(std::string_view stamp);
+/// std::fs::OpenOptions::new().create(true).append(true).open(PATH), then write BYTES in full.
+static std::expected<void, int> append_file(std::string_view path, std::string_view bytes) {
+    auto fd = sys::open_trusted(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (!fd) {
+        return std::unexpected(errno_of(fd.error()));
+    }
+    std::size_t done = 0;
+    while (done < bytes.size()) {
+        auto w = sys::write(fd->as_raw_fd(), reinterpret_cast<const uint8_t *>(bytes.data() + done),
+                            bytes.size() - done);
+        if (!w) {
+            return std::unexpected(errno_of(w.error()));
+        }
+        done += *w;
+    }
+    return {};
+}
+
+/// std::fs::File::open(DIR)?.sync_all(): open the directory, fsync it, close it.
+static std::expected<void, int> sync_dir(std::string_view dir) {
+    auto fd = sys::open_trusted(dir, O_RDONLY | O_DIRECTORY, 0);
+    if (!fd) {
+        return std::unexpected(errno_of(fd.error()));
+    }
+    auto r = sys::fsync(fd->as_raw_fd());
+    return r ? std::expected<void, int>{} : std::unexpected(errno_of(r.error()));
+}
+
+/// std::fs::read_dir(PATH)?.flatten() over file names (std::fs::DirEntry::file_name is the raw
+/// bytes; the type byte is fs::DirEntry::file_type().is_dir()).
+static std::expected<std::vector<std::pair<std::string, bool>>, int> read_dir_names(
+    std::string_view path) {
+    auto fd = sys::open_trusted(path, O_RDONLY | O_DIRECTORY, 0);
+    if (!fd) {
+        return std::unexpected(errno_of(fd.error()));
+    }
+    auto d = sys::DirStream::from_fd(std::move(*fd));
+    if (!d) {
+        return std::unexpected(errno_of(d.error()));
+    }
+    std::vector<std::pair<std::string, bool>> out;
+    while (const auto e = d->next_entry()) {
+        out.emplace_back(e->name, e->dtype == DT_DIR);
+    }
+    return out;
+}
+
+/// std::fs::symlink: symlinkat(target, AT_FDCWD, linkpath).
+static std::expected<void, int> symlink_file(std::string_view target, std::string_view linkpath) {
+    auto r = sys::symlinkat(target, AT_FDCWD, linkpath);
+    return r ? std::expected<void, int>{} : std::unexpected(errno_of(r.error()));
+}
+
+/// std::path::Path::exists(): a stat that succeeds (symlink_metadata: no link followed).
+static bool path_exists(std::string_view path) {
+    return static_cast<bool>(sys::fstatat(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW));
+}
+
+// C++: KeepKind, KeepPlan, Staged, TrashClass, TrashEntry, TrashEntries, TrashHolding and
+// ProtectState are declared by overlay.hpp (ovcore), in Rust order; the functions below are mine.
+
+/// The classifier half's functions this file calls (src/overlay/trash_git.cpp).
+std::optional<uint64_t> stamp_seq(std::string_view stamp);
 TrashEntries trash_load(std::string_view trash);
-
-// ---------------------------------------------------------------------------------------------
-// Free functions.
-// ---------------------------------------------------------------------------------------------
 
 /// Copy the regular file SRC to the new file DST (same mode), checking that
 /// SRC is still the file planned (IDENT: dev, ino) and regular. Opened with
 /// O_NONBLOCK and O_NOFOLLOW: nothing here can wait for another process.
 /// SYNC: the copy's data reaches the disk before this returns.
-Result<std::uint64_t> trash_copy_regular(const std::string& src, const std::string& dst,
-                                         const TrashIdent& ident, bool sync) {
+std::expected<uint64_t, FsError> trash_copy_regular(
+    std::string_view src, std::string_view dst,
+    const std::tuple<uint64_t, uint64_t, uint64_t, int64_t, int64_t> &ident, bool sync) {
     // C++: Rust std::fs::OpenOptions::open has an absolute path and a custom flag (no
     // O_DIRECTORY); openat2's resolve_clamp_permission (kernel 6.x) refuses OPENAT2_RESOLVE_IN_ROOT
     // for such an open, so this is plain open(2) with the same flags, which also keeps the FIFO
     // unopened (O_NONBLOCK: open succeeds or fails, it never waits for a writer).
-    sys::UniqueFd from(::open(src.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
+    sys::UniqueFd from(::open(std::string(src).c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
     if (!from) {
-        return std::unexpected(errno);
+        return std::unexpected(FsError::from_errno(errno));
     }
     auto m = sys::fstat(from.as_raw_fd());
     if (!m) {
-        return std::unexpected(m.error().err);
+        return std::unexpected(m.error());
     }
     const bool regular = S_ISREG(m->st_mode);
     if (!regular ||
@@ -177,12 +224,12 @@ Result<std::uint64_t> trash_copy_regular(const std::string& src, const std::stri
         // C++: dev/ino are always Some (raw_os_error() is None only for the ErrorKind variants
         // Rust creates itself, which never reach here): the caller cannot tell the two cases
         // apart, and nothing observable differs, both give Err(EAGAIN).
-        return std::unexpected(EAGAIN);
+        return std::unexpected(FsError::from_errno(EAGAIN));
     }
     auto to = sys::open_trusted(dst, O_WRONLY | O_CREAT | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
-                                static_cast<mode_t>(m->st_mode & 0o7777));
+                                static_cast<mode_t>(m->st_mode & 07777));
     if (!to) {
-        return std::unexpected(to.error().err);
+        return std::unexpected(to.error());
     }
     // std::io::copy: the read, then the write, per 8 KiB chunk.
     std::uint64_t n = 0;
@@ -190,7 +237,7 @@ Result<std::uint64_t> trash_copy_regular(const std::string& src, const std::stri
     for (;;) {
         auto r = sys::read(from.as_raw_fd(), buf.data(), buf.size());
         if (!r) {
-            return std::unexpected(r.error().err);
+            return std::unexpected(r.error());
         }
         if (*r == 0) {
             break;
@@ -199,7 +246,7 @@ Result<std::uint64_t> trash_copy_regular(const std::string& src, const std::stri
         while (done < *r) {
             auto w = sys::write(to->as_raw_fd(), buf.data() + done, *r - done);
             if (!w) {
-                return std::unexpected(w.error().err);
+                return std::unexpected(w.error());
             }
             done += *w;
         }
@@ -207,10 +254,27 @@ Result<std::uint64_t> trash_copy_regular(const std::string& src, const std::stri
     }
     if (sync) {
         if (auto s = sys::fsync(to->as_raw_fd()); !s) {
-            return std::unexpected(s.error().err);
+            return std::unexpected(s.error());
         }
     }
     return n;
+}
+
+/// Rust `{:?}` of `std::time::Duration::from_secs_f64(S)`: "0ns", "500ms", "3s", "10s", "1ns"
+/// (measured with rustc 2026-12-11, logs/dur.rs; config.rs admits 0.0..=3600.0, and a finite f64
+/// that from_secs_f64 accepts rounds to whole nanoseconds).
+static std::string rust_duration_debug(double secs) {
+    const auto ns = static_cast<uint64_t>(secs * 1e9);
+    if (ns % 1'000'000'000 == 0) {
+        return std::format("{}s", ns / 1'000'000'000);
+    }
+    if (ns % 1'000'000 == 0) {
+        return std::format("{}ms", ns / 1'000'000);
+    }
+    if (ns % 1'000 == 0) {
+        return std::format("{}µs", ns / 1'000);
+    }
+    return std::format("{}ns", ns);
 }
 
 /// std::path::Path::parent for the absolute paths here (<trash>/<stamp>/<rel>): nullopt for "/".
@@ -228,12 +292,12 @@ static std::optional<std::string> path_parent(const std::string& p) {
 /// fsync the directories from DST's parent up to TRASH (the entry's new
 /// names), so an unclean reset after the original's removal finds the kept
 /// file.
-Result<void> trash_sync_dirs(const std::string& trash, const std::string& dst) {
-    std::optional<std::string> d = path_parent(dst);
+std::expected<void, FsError> trash_sync_dirs(std::string_view trash, std::string_view dst) {
+    std::optional<std::string> d = path_parent(std::string(dst));
     while (d.has_value()) {
-        auto r = sys::stdfs::sync_all(*d);
+        auto r = sync_dir(*d);
         if (!r) {
-            return std::unexpected(r.error());
+            return std::unexpected(FsError::from_errno(r.error()));
         }
         if (*d == trash) {
             break;
@@ -244,9 +308,9 @@ Result<void> trash_sync_dirs(const std::string& trash, const std::string& dst) {
 }
 
 /// Record an eviction (an entry removed to make room) in <trash>.log.
-void trash_log_eviction(const std::string& trash, const std::string& stamp, std::uint64_t bytes) {
-    (void)sys::stdfs::append(
-        trash + ".log",
+void trash_log_eviction(std::string_view trash, std::string_view stamp, uint64_t bytes) {
+    (void)append_file(
+        std::string(trash) + ".log",
         std::format("{{\"evicted\": \"{}\", \"bytes\": {}, \"class\": \"in-git\"}}\n", stamp,
                     bytes));
     LOG_WARN("trash: evicted {} ({} bytes, its content is in git) to stay within trash_max", stamp,
@@ -254,10 +318,10 @@ void trash_log_eviction(const std::string& trash, const std::string& stamp, std:
 }
 
 /// Record a removal refused because its file does not fit in the trash.
-void trash_log_refused(const std::string& trash, const std::string& rel, std::uint64_t bytes,
-                       std::uint64_t max, const TrashHolding& kept) {
-    (void)sys::stdfs::append(
-        trash + ".log",
+void trash_log_refused(std::string_view trash, std::string_view rel, uint64_t bytes, uint64_t max,
+                       const TrashHolding& kept) {
+    (void)append_file(
+        std::string(trash) + ".log",
         std::format(
             "{{\"refused\": {}, \"bytes\": {}, \"trash_max\": {}, \"short_by\": {}, "
             "\"precious\": [{}, {}], \"unclassified\": [{}, {}], \"in_git\": [{}, {}]}}\n",
@@ -271,7 +335,7 @@ void trash_log_refused(const std::string& trash, const std::string& rel, std::ui
 /// unclassified entries are never evicted, so they count as fixed. The
 /// oversize exception (one entry larger than MAX kept into an otherwise empty
 /// trash) is the caller's: it holds only when nothing else would remain.
-bool trash_fits_after_eviction(const TrashEntries& entries, std::uint64_t need, std::uint64_t max) {
+bool trash_fits_after_eviction(const TrashEntries& entries, uint64_t need, uint64_t max) {
     std::uint64_t fixed = 0;
     std::uint64_t fixed_count = 0;
     for (const auto& [stamp, e] : entries) {
@@ -284,7 +348,7 @@ bool trash_fits_after_eviction(const TrashEntries& entries, std::uint64_t need, 
     return fixed + need <= max || fixed_count == 0;
 }
 
-std::uint64_t trash_bytes(const TrashEntries& entries) {
+uint64_t trash_bytes(const TrashEntries& entries) {
     std::uint64_t sum = 0;
     for (const auto& [stamp, e] : entries) {
         (void)stamp;
@@ -294,23 +358,12 @@ std::uint64_t trash_bytes(const TrashEntries& entries) {
 }
 
 /// Stamps by sequence (the version order), then by name.
-int stamp_order(const std::string& a, const std::string& b) {
-    const std::optional<std::uint64_t> sa = stamp_seq(a);
-    const std::optional<std::uint64_t> sb = stamp_seq(b);
-    // C++: Rust Option<u64>::cmp: None sorts before every Some; std::optional has the same order.
-    if (sa < sb) {
-        return -1;
+std::strong_ordering stamp_order(std::string_view a, std::string_view b) {
+    // C++: Rust Option<u64>::cmp, then str::cmp; std::optional and string_view have that order.
+    if (const std::strong_ordering o = stamp_seq(a) <=> stamp_seq(b); o != 0) {
+        return o;
     }
-    if (sb < sa) {
-        return 1;
-    }
-    if (a < b) {
-        return -1;
-    }
-    if (b < a) {
-        return 1;
-    }
-    return 0;
+    return a <=> b;
 }
 
 /// Evict in-git entries, oldest first, until NEED more bytes fit in MAX or
@@ -318,12 +371,12 @@ int stamp_order(const std::string& a, const std::string& b) {
 /// must have checked trash_fits_after_eviction first: evicting when the
 /// removal is going to be refused anyway would lose recoverable deleted files
 /// for nothing.
-void trash_make_room(const std::string& trash, TrashEntries& entries, std::uint64_t need,
-                     std::uint64_t max) {
+void trash_make_room(std::string_view trash, TrashEntries& entries, uint64_t need, uint64_t max) {
     while (trash_bytes(entries) + need > max) {
         std::optional<std::string> oldest;
         for (const auto& [k, e] : entries) {
-            if (e.class_ == TrashClass::InGit && (!oldest.has_value() || stamp_order(k, *oldest) < 0)) {
+            if (e.class_ == TrashClass::InGit &&
+                (!oldest.has_value() || stamp_order(k, *oldest) == std::strong_ordering::less)) {
                 oldest = k;
             }
         }
@@ -336,7 +389,7 @@ void trash_make_room(const std::string& trash, TrashEntries& entries, std::uint6
         }
         const TrashEntry e = std::move(it->second);
         entries.erase(it);
-        auto r = sys::stdfs::remove_dir_all(trash + "/" + *oldest);
+        auto r = remove_tree(std::string(trash) + "/" + *oldest);
         if (r) {
             trash_log_eviction(trash, *oldest, e.bytes);
         } else if (r.error() == ENOENT) {
@@ -428,24 +481,26 @@ static std::optional<std::uint64_t> parse_u64_trimmed(std::string_view s) {
 /// A file is removed after it is read. The reported bytes leave the
 /// accounting; an entry whose bytes are all reported (or whose directory
 /// is gone) leaves it entirely.
-void trash_consume_expired(const std::string& trash, TrashEntries& entries) {
-    const std::string dir = trash + ".expired.d";
-    auto rd = sys::stdfs::read_dir_names(dir);
+void trash_consume_expired(std::string_view trash, TrashEntries& entries) {
+    const std::string dir = std::string(trash) + ".expired.d";
+    auto rd = read_dir_names(dir);
     if (!rd) {
         return;
     }
-    for (const auto& [name, dtype] : *rd) {
-        (void)dtype;
+    for (const auto& [name, is_dir] : *rd) {
+        (void)is_dir;
         // Rust: f.file_name().to_string_lossy().starts_with('.').
         if (!name.empty() && name[0] == '.') {
             continue;
         }
         const std::string path = dir + "/" + name;
         std::string text;
-        if (auto t = sys::stdfs::read_to_string(path); t) {
+        // C++: Rust read_to_string: an invalid UTF-8 file gives Err(InvalidData), which
+        // unwrap_or_default turns into "" (same as no text). Expiry reports are ASCII.
+        if (auto t = read_file(path); t) {
             text = std::move(*t);
         }
-        (void)sys::stdfs::remove_file(path);
+        (void)sys::unlinkat(AT_FDCWD, path, 0);
         for (const std::string& line : rust_lines(text)) {
             const std::optional<std::string_view> stamp = expiry_field(line, "expired");
             const std::optional<std::string_view> bytes_text = expiry_field(line, "bytes");
@@ -457,7 +512,7 @@ void trash_consume_expired(const std::string& trash, TrashEntries& entries) {
                 LOG_WARN("trash: ignoring a malformed expiry report {}: {}", path, line);
                 continue;
             }
-            const bool gone = !sys::stdfs::exists(trash + "/" + std::string(*stamp));
+            const bool gone = !path_exists(std::string(trash) + "/" + std::string(*stamp));
             auto it = entries.find(std::string(*stamp));
             if (it != entries.end()) {
                 it->second.bytes = it->second.bytes > *bytes ? it->second.bytes - *bytes : 0;
@@ -468,17 +523,6 @@ void trash_consume_expired(const std::string& trash, TrashEntries& entries) {
         }
     }
 }
-
-/// Where a path stands to the protect= patterns.
-enum class ProtectState {
-    // Neither protected nor a place a protected path could be below.
-    Free,
-    // A directory here could hold a protected path (`modules/x` for
-    // `modules/**/config`).
-    OnWay,
-    // The path or one of its ancestors matches a pattern.
-    Protected,
-};
 
 /// Rust split(|b| *b == b'/').filter(|c| !c.is_empty()).
 static std::vector<std::string_view> slash_components(std::string_view p) {
@@ -504,7 +548,7 @@ ProtectState protect_match(const std::vector<std::string>& patterns, std::string
     ProtectState best = ProtectState::Free;
     for (const std::string& p : patterns) {
         const std::vector<std::string_view> pat = slash_components(p);
-        switch (protect_walk(pat, comps, 0, 0)) {
+        switch (protect_walk(pat, comps)) {
         case ProtectState::Protected:
             return ProtectState::Protected;
         case ProtectState::OnWay:
@@ -517,29 +561,31 @@ ProtectState protect_match(const std::vector<std::string>& patterns, std::string
     return best;
 }
 
-// protect_walk over PAT[PI..] and PATH[XI..] (Rust slices); index pairs instead of copies.
 ProtectState protect_walk(const std::vector<std::string_view>& pat,
-                          const std::vector<std::string_view>& path, std::size_t pi,
-                          std::size_t xi) {
-    if (pi == pat.size()) {
+                          const std::vector<std::string_view>& path) {
+    if (pat.empty()) {
         return ProtectState::Protected; // the pattern matched a prefix of PATH
     }
-    if (xi == path.size()) {
+    if (path.empty()) {
         return ProtectState::OnWay;
     }
-    if (pat[pi] == "**") {
-        const ProtectState a = protect_walk(pat, path, pi + 1, xi + 1);
+    if (pat[0] == "**") {
+        const ProtectState a =
+            protect_walk(std::vector<std::string_view>(pat.begin() + 1, pat.end()),
+                         std::vector<std::string_view>(path.begin() + 1, path.end()));
         if (a == ProtectState::Protected) {
             return a;
         }
-        const ProtectState b = protect_walk(pat, path, pi, xi + 1);
+        const ProtectState b =
+            protect_walk(pat, std::vector<std::string_view>(path.begin() + 1, path.end()));
         if (b == ProtectState::Protected || a == ProtectState::OnWay) {
             return b == ProtectState::Protected ? b : ProtectState::OnWay;
         }
         return b;
     }
-    if (pat[pi] == "*" || pat[pi] == path[xi]) {
-        return protect_walk(pat, path, pi + 1, xi + 1);
+    if (pat[0] == "*" || pat[0] == path[0]) {
+        return protect_walk(std::vector<std::string_view>(pat.begin() + 1, pat.end()),
+                            std::vector<std::string_view>(path.begin() + 1, path.end()));
     }
     return ProtectState::Free;
 }
@@ -547,44 +593,15 @@ ProtectState protect_walk(const std::vector<std::string_view>& pat,
 // ---------------------------------------------------------------------------------------------
 // OverlayFs methods (overlay.rs 519-1027). C++: in namespace ovl until ovcore's overlay.hpp lands;
 // they then move into the OverlayFs class without other changes (the pre-stage, below).
+// trash_wake, upper_file and upper_size are ovcore's (src/overlay/core.cpp) and not defined here.
 // ---------------------------------------------------------------------------------------------
-
-void OverlayFs::trash_wake(bool recheck) {
-    // The classifier thread is ovcore's (Rust 297-313: classifier_started, the "trash-classify"
-    // thread, trash_shared->notify).
-    if (trash_shared) {
-        if (recheck) {
-            // standalone shim: no classifier runs
-        }
-    }
-}
-
-/// Rust OverlayFs::upper_file (506-513), whose Rust lines sit between two functions of this file.
-bool OverlayFs::upper_file(OverlayInner &inner, NodeId node_id) {
-    const OvlNode *n = inner.nodes.get(node_id);
-    return config.trash.has_value() && inner.upper_layer() != nullptr && n != nullptr &&
-           n->layer_idx == 0 && !n->is_dir();
-}
-
-/// The size of the upper-layer file behind NODE_ID (0 when it has none). Rust 494-504, upper_file's
-/// neighbour: the same reason as above.
-std::uint64_t OverlayFs::upper_size(OverlayInner &inner, NodeId node_id) {
-    if (!config.upperdir.has_value()) {
-        return 0;
-    }
-    const std::string path = inner.node_path(node_id);
-    const std::string_view rel = trim_rel(path);
-    auto m = sys::fstatat(AT_FDCWD, *config.upperdir + "/" + std::string(rel),
-                          AT_SYMLINK_NOFOLLOW);
-    return m ? static_cast<std::uint64_t>(m->st_size) : 0;
-}
 
 /// What keeping the upper-layer file behind NODE_ID takes (an lstat;
 /// no data is read): Ok(None) when there is nothing to keep. COPY: the
 /// file is about to be truncated in place, so its content is copied.
 /// The caller holds the inode lock and decided with upper_file.
-Result<std::optional<KeepPlan>> OverlayFs::trash_plan(OverlayInner &inner, NodeId node_id,
-                                                     bool copy) {
+std::expected<std::optional<KeepPlan>, int>
+OverlayFs::trash_plan(const OverlayInner &inner, NodeId node_id, bool copy) const {
     if (!config.trash.has_value() || !config.upperdir.has_value()) {
         return std::optional<KeepPlan>{};
     }
@@ -637,11 +654,12 @@ Result<std::optional<KeepPlan>> OverlayFs::trash_plan(OverlayInner &inner, NodeI
         .rel = rel,
         .kind = kind,
         .size = static_cast<std::uint64_t>(meta->st_size),
-        .ident = TrashIdent{static_cast<std::uint64_t>(meta->st_dev),
-                            static_cast<std::uint64_t>(meta->st_ino),
-                            static_cast<std::uint64_t>(meta->st_size),
-                            static_cast<std::int64_t>(meta->st_mtim.tv_sec),
-                            static_cast<std::int64_t>(meta->st_mtim.tv_nsec)},
+        .ident = std::tuple<uint64_t, uint64_t, uint64_t, int64_t, int64_t>{
+            static_cast<std::uint64_t>(meta->st_dev),
+            static_cast<std::uint64_t>(meta->st_ino),
+            static_cast<std::uint64_t>(meta->st_size),
+            static_cast<std::int64_t>(meta->st_mtim.tv_sec),
+            static_cast<std::int64_t>(meta->st_mtim.tv_nsec)},
     }};
 }
 
@@ -661,7 +679,7 @@ Result<std::optional<KeepPlan>> OverlayFs::trash_plan(OverlayInner &inner, NodeI
 /// for the caller to refuse its operation with. With fsync (the
 /// default) the kept file and the directories leading to it are synced
 /// before the caller removes or truncates the original.
-Result<Staged> OverlayFs::trash_stage(KeepPlan plan, bool may_wait) {
+std::expected<Staged, int> OverlayFs::trash_stage(KeepPlan plan, bool may_wait) {
     if (may_wait) {
         this->trash_wait_fit(plan.size);
     }
@@ -700,7 +718,7 @@ Result<Staged> OverlayFs::trash_stage(KeepPlan plan, bool may_wait) {
                         std::format("; {} trash entries pending classification after waiting up "
                                     "to {} (classify_wait); retry",
                                     kept.unclassified.first,
-                                    format_duration_debug(may_wait ? config.classify_wait : 0.0));
+                                    rust_duration_debug(may_wait ? config.classify_wait : 0.0));
                 }
                 LOG_WARN(
                     "trash: full: keeping {} ({} bytes) needs {} bytes more than trash_max={} "
@@ -730,36 +748,36 @@ Result<Staged> OverlayFs::trash_stage(KeepPlan plan, bool may_wait) {
     // Rust: let made = (|| -> std::io::Result<()> { ... })(): the first failure.
     std::optional<int> made_err;
     {
-        const auto made = [&]() -> Result<void> {
+        const auto made = [&]() -> std::expected<void, int> {
             // Rust: if let Some(parent) = dst.parent(): always Some here (<trash>/<stamp>/<rel>).
-            if (auto r = sys::stdfs::create_dir_all(*path_parent(dst)); !r) {
+            if (auto r = create_dir_all(*path_parent(dst)); !r) {
                 return std::unexpected(r.error());
             }
             switch (plan.kind) {
             case KeepKind::Link:
-                if (auto r = sys::stdfs::hard_link(plan.src, dst); !r) {
-                    return std::unexpected(r.error());
+                if (auto r = sys::linkat(AT_FDCWD, plan.src, AT_FDCWD, dst, 0); !r) {
+                    return std::unexpected(errno_of(r.error()));
                 }
                 break;
             case KeepKind::Symlink: {
-                auto target = sys::stdfs::read_link(plan.src);
+                auto target = sys::readlinkat(AT_FDCWD, plan.src);
                 if (!target) {
-                    return std::unexpected(target.error());
+                    return std::unexpected(errno_of(target.error()));
                 }
-                if (auto r = sys::stdfs::symlink(*target, dst); !r) {
+                if (auto r = symlink_file(*target, dst); !r) {
                     return std::unexpected(r.error());
                 }
                 break;
             }
             case KeepKind::Copy:
                 if (auto r = trash_copy_regular(plan.src, dst, plan.ident, sync); !r) {
-                    return std::unexpected(r.error());
+                    return std::unexpected(errno_of(r.error()));
                 }
                 break;
             }
             if (sync) {
                 if (auto r = trash_sync_dirs(trash, dst); !r) {
-                    return std::unexpected(r.error());
+                    return std::unexpected(errno_of(r.error()));
                 }
             }
             return {};
@@ -776,7 +794,7 @@ Result<Staged> OverlayFs::trash_stage(KeepPlan plan, bool may_wait) {
     }
     // Err(e)
     const int e = *made_err;
-    (void)sys::stdfs::remove_dir_all(dir);
+    (void)remove_tree(dir);
     {
         auto &shared = *trash_shared;
         std::unique_lock lock(shared.entries_mutex);
@@ -798,7 +816,7 @@ Result<Staged> OverlayFs::trash_stage(KeepPlan plan, bool may_wait) {
 /// s once). Only a removal that would otherwise be refused waits. The
 /// classifier never goes through the mount (it reads the layers), so the
 /// directory lock the kernel holds for this request cannot stall it.
-void OverlayFs::trash_wait_fit(std::uint64_t size) {
+void OverlayFs::trash_wait_fit(uint64_t size) {
     if (!config.trash.has_value() || config.trash_max == 0) {
         return;
     }
@@ -851,7 +869,7 @@ void OverlayFs::trash_wait_fit(std::uint64_t size) {
 void OverlayFs::trash_discard(Staged staged) {
     if (config.trash.has_value() && staged.stamp.has_value()) {
         const std::string &trash = *config.trash;
-        (void)sys::stdfs::remove_dir_all(trash + "/" + *staged.stamp);
+        (void)remove_tree(trash + "/" + *staged.stamp);
         auto &shared = *trash_shared;
         std::unique_lock lock(shared.entries_mutex);
         if (shared.entries.has_value()) {
@@ -864,7 +882,7 @@ void OverlayFs::trash_discard(Staged staged) {
 /// (undelete --version): it continues after the highest one kept, so a
 /// wall clock stepping backwards (the ns part) cannot reorder them,
 /// across remounts too.
-std::string OverlayFs::trash_new_stamp(const std::string &trash) {
+std::string OverlayFs::trash_new_stamp(std::string_view trash) {
     {
         auto &shared = *trash_shared;
         std::unique_lock lock(shared.entries_mutex);
@@ -886,22 +904,22 @@ std::string OverlayFs::trash_new_stamp(const std::string &trash) {
 /// copied is copied (its identity recorded); (2) trash_keep_locked, under
 /// the write lock of the operation, checks the identity and keeps
 /// anything else (a link) itself. Ok(None): nothing to copy.
-Result<std::optional<Staged>> OverlayFs::trash_prestage(unsigned long parent,
-                                                       std::string_view name) {
+std::expected<std::optional<Staged>, int> OverlayFs::trash_prestage(uint64_t parent,
+                                                                   std::string_view name) {
     if (!config.trash.has_value()) {
         return std::optional<Staged>{};
     }
     std::optional<KeepPlan> plan;
     {
-        std::unique_lock lock(inner_mutex);
-        const std::optional<NodeId> node_id = inner.do_lookup_file(parent, &name, config);
+        auto inner = this->inner.write();
+        const std::optional<NodeId> node_id = inner->do_lookup_file(parent, std::string_view(name), config);
         if (!node_id.has_value()) {
             return std::optional<Staged>{};
         }
-        if (inner.is_whiteout_or_missing(*node_id) || !this->upper_file(inner, *node_id)) {
+        if (inner->is_whiteout_or_missing(*node_id) || !this->upper_file(*inner, *node_id)) {
             return std::optional<Staged>{};
         }
-        auto p = this->trash_plan(inner, *node_id, false);
+        auto p = this->trash_plan(*inner, *node_id, false);
         if (!p) {
             return std::unexpected(p.error());
         }
@@ -928,7 +946,8 @@ Result<std::optional<Staged>> OverlayFs::trash_prestage(unsigned long parent,
 /// Err(None): the file changed since PRE was copied (or now needs a
 /// copy): the caller drops the lock and starts again.
 std::expected<std::optional<Staged>, std::optional<int>>
-OverlayFs::trash_keep_locked(OverlayInner &inner, NodeId node_id, std::optional<Staged> pre) {
+OverlayFs::trash_keep_locked(const OverlayInner &inner, NodeId node_id,
+                             std::optional<Staged> pre) {
     auto plan = this->trash_plan(inner, node_id, false);
     if (!plan) {
         if (pre.has_value()) {
@@ -966,27 +985,27 @@ OverlayFs::trash_keep_locked(OverlayInner &inner, NodeId node_id, std::optional<
 /// NEW_SIZE (None: O_TRUNC): keep a copy of its content. The plan is
 /// taken under the read lock; the copy is made after it is dropped.
 /// The caller discards the returned entry when its truncation fails.
-Result<std::optional<Staged>> OverlayFs::trash_before_truncate(
+std::expected<std::optional<Staged>, int> OverlayFs::trash_before_truncate(
     unsigned long ino, std::optional<std::uint64_t> new_size) {
     if (!config.trash.has_value()) {
         return std::optional<Staged>{};
     }
     std::optional<KeepPlan> plan;
     {
-        // Rust: let inner = self.inner.read() for the whole block.
-        std::shared_lock lock(inner_mutex);
-        const std::optional<NodeId> nid = inner.lookup_node_id(ino);
+        // Rust: let inner = self.inner->read() for the whole block.
+        auto inner = this->inner.read();
+        const std::optional<NodeId> nid = inner->lookup_node_id(ino);
         if (!nid.has_value()) {
             return std::optional<Staged>{};
         }
-        if (!this->upper_file(inner, *nid)) {
+        if (!this->upper_file(*inner, *nid)) {
             return std::optional<Staged>{};
         }
-        const std::uint64_t size = this->upper_size(inner, *nid);
+        const std::uint64_t size = this->upper_size(*inner, *nid);
         if (size == 0 || (new_size.has_value() && *new_size >= size)) {
             return std::optional<Staged>{};
         }
-        auto p = this->trash_plan(inner, *nid, true);
+        auto p = this->trash_plan(*inner, *nid, true);
         if (!p) {
             return std::unexpected(p.error());
         }
@@ -1004,7 +1023,10 @@ Result<std::optional<Staged>> OverlayFs::trash_before_truncate(
 
 /// How the path NAME in directory PARENT (a FUSE inode) stands to the
 /// protect= patterns.
-ProtectState OverlayFs::protect_state(unsigned long parent, std::string_view name) {
+// C++: Rust's `self.inner.read()` is a `&RwLock`, which needs no `self` binding; C++'s `read()` is
+// a non-const member. ovcore holds `inner` in the (mutable) daemon object; `const_cast` here stands
+// for the shared borrow argument Rust passes implicitly, and the call never writes.
+ProtectState OverlayFs::protect_state(uint64_t parent, std::string_view name) const {
     if (config.protect.empty()) {
         return ProtectState::Free;
     }
@@ -1013,13 +1035,13 @@ ProtectState OverlayFs::protect_state(unsigned long parent, std::string_view nam
         path.clear();
     } else {
         // Rust: let inner = self.inner.read() until the path is built.
-        std::shared_lock lock(inner_mutex);
-        const std::optional<NodeId> id = inner.lookup_node_id(parent);
+        auto inner = const_cast<OverlayFs *>(this)->inner.read();
+        const std::optional<NodeId> id = inner->lookup_node_id(parent);
         if (!id.has_value()) {
             // An unknown parent: treat as protected rather than guess.
             return ProtectState::Protected;
         }
-        path = inner.node_path(*id);
+        path = inner->node_path(*id);
     }
     if (!path.empty() && path != ".") {
         path.push_back('/');
@@ -1032,14 +1054,14 @@ ProtectState OverlayFs::protect_state(unsigned long parent, std::string_view nam
 
 /// A protected entry: the path NAME in PARENT is protected (it or one of
 /// its ancestors matches a protect= pattern).
-bool OverlayFs::protected_entry(unsigned long parent, std::string_view name) {
+bool OverlayFs::protected_entry(uint64_t parent, std::string_view name) const {
     return this->protect_state(parent, name) == ProtectState::Protected;
 }
 
 /// Whether a new entry NAME in PARENT is refused: a protected path, or
 /// (for a symlink, or a directory or symlink renamed there) a path on
 /// the way to a protected one.
-bool OverlayFs::protected_new(unsigned long parent, std::string_view name, bool dir_or_link) {
+bool OverlayFs::protected_new(uint64_t parent, std::string_view name, bool dir_or_link) const {
     switch (this->protect_state(parent, name)) {
     case ProtectState::Protected:
         return true;
@@ -1054,12 +1076,12 @@ bool OverlayFs::protected_new(unsigned long parent, std::string_view name, bool 
 /// Whether the entry NAME in PARENT is a directory or a symlink (an
 /// entry that cannot be found counts as one: refuse rather than guess).
 bool OverlayFs::dir_or_link_entry(unsigned long parent, std::string_view name) {
-    std::unique_lock lock(inner_mutex);
-    const std::optional<NodeId> id = inner.do_lookup_file(parent, &name, config);
+    auto inner = this->inner.write();
+    const std::optional<NodeId> id = inner->do_lookup_file(parent, std::string_view(name), config);
     if (!id.has_value()) {
         return true;
     }
-    const OvlNode *n = inner.nodes.get(*id);
+    const OvlNode *n = inner->nodes.get(*id);
     if (n == nullptr) {
         return true;
     }
@@ -1070,17 +1092,17 @@ bool OverlayFs::dir_or_link_entry(unsigned long parent, std::string_view name) {
     case S_IFLNK:
         return true;
     case 0: {
-        const auto m = this->upper_meta(inner, *id);
+        const auto m = this->upper_meta(*inner, *id);
         if (m.has_value()) {
             return S_ISLNK(m->st_mode) || S_ISDIR(m->st_mode);
         }
         const std::size_t layer = n->layer_idx;
-        const std::string path = inner.node_path(*id);
-        const OvlLayer *l = layer < inner.layers.size() ? &inner.layers[layer] : nullptr;
+        const std::string path = inner->node_path(*id);
+        const OvlLayer *l = layer < inner->layers.size() ? &inner->layers[layer] : nullptr;
         if (l == nullptr) {
             return true;
         }
-        auto st = l->ds.statat(trim_rel(path), AT_SYMLINK_NOFOLLOW, STATX_TYPE);
+        auto st = l->ds->statat(trim_rel(path), AT_SYMLINK_NOFOLLOW, STATX_TYPE);
         if (!st.has_value()) {
             return true;
         }
@@ -1099,17 +1121,17 @@ bool OverlayFs::protected_inode(unsigned long ino) {
     if (config.protect.empty()) {
         return false;
     }
-    std::unique_lock lock(inner_mutex);
-    const std::optional<NodeId> node_id = inner.lookup_node_id(ino);
+    auto inner = this->inner.write();
+    const std::optional<NodeId> node_id = inner->lookup_node_id(ino);
     if (!node_id.has_value()) {
         return false;
     }
     // By path: the node or one of its ancestors matches a pattern.
-    const std::string path = inner.node_path(*node_id);
+    const std::string path = inner->node_path(*node_id);
     if (path != "." && protect_match(config.protect, path) == ProtectState::Protected) {
         return true;
     }
-    const OvlNode *n = inner.nodes.get(*node_id);
+    const OvlNode *n = inner->nodes.get(*node_id);
     if (n == nullptr) {
         return false;
     }
@@ -1122,11 +1144,11 @@ bool OverlayFs::protected_inode(unsigned long ino) {
         if (name.find('/') != std::string::npos || name == "*" || name == "**") {
             continue;
         }
-        const std::optional<NodeId> pid = inner.do_lookup_file(1, &name, config);
+        const std::optional<NodeId> pid = inner->do_lookup_file(1, std::string_view(name), config);
         if (!pid.has_value()) {
             continue;
         }
-        const OvlNode *p = inner.nodes.get(*pid);
+        const OvlNode *p = inner->nodes.get(*pid);
         if (p != nullptr && !p->hidden &&
             std::tuple<std::uint64_t, std::uint64_t, std::size_t>{
                 p->tmp_ino, p->tmp_dev, p->layer_idx} == target) {
