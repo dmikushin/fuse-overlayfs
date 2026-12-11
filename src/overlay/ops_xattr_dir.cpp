@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -42,9 +43,6 @@ namespace {
 // The bytes of a `Vec<u8>` as a string view (paths and names are raw bytes end
 // to end, PLAN.md section 2).
 std::string_view bytes(const std::vector<char> &v) { return std::string_view(v.data(), v.size()); }
-std::string_view bytes(const std::vector<uint8_t> &v) {
-    return std::string_view(reinterpret_cast<const char *>(v.data()), v.size());
-}
 
 // One element of the `Vec<_>` that readdirplus collects while it still holds
 // the directory lock: Rust's `(i, name, ino, mode, attr, node_id)` tuple.
@@ -111,47 +109,6 @@ std::optional<std::string_view> os_str_to_str(std::string_view name) {
     return name;
 }
 
-// `Duration::from_secs_f64`, which readdirplus uses for the entry TTL: the
-// exact binary value of the double, rounded to the nearest nanosecond. Rust
-// std does the same in core::time; verified against Rust 1.96 on 14 values,
-// including 1e-9 -> 1 and 0.0012345678901234 -> 1234568
-// (~/scratch/fuse-overlayfs/cpp-port/probe/oracle.out).
-std::chrono::nanoseconds duration_from_secs_f64(double secs) {
-    if (!(secs > 0.0)) {
-        return std::chrono::nanoseconds(0);
-    }
-    // Decompose the double exactly: value == mant * 2^exp with mant integral.
-    uint64_t bits = 0;
-    std::memcpy(&bits, &secs, sizeof(bits));
-    const int raw_exp = static_cast<int>((bits >> 52) & 0x7FF);
-    uint64_t mant = bits & ((uint64_t{1} << 52) - 1);
-    int exp = 0;
-    if (raw_exp == 0) {
-        exp = -1074;
-    } else {
-        mant |= uint64_t{1} << 52;
-        exp = raw_exp - 1075;
-    }
-    // nanos == mant * 10^9 * 2^exp. A timeout whose nanosecond count does not
-    // fit 64 bits is far outside the range a FUSE TTL can take; it saturates
-    // instead of wrapping (Rust would panic, and the daemon must not).
-    const __int128 num = static_cast<__int128>(mant) * 1000000000;
-    __int128 nanos = 0;
-    if (exp >= 0) {
-        if (exp > 64) {
-            return std::chrono::nanoseconds::max();
-        }
-        nanos = num << exp;
-    } else {
-        const __int128 den = static_cast<__int128>(1) << (-exp);
-        nanos = (num + den / 2) / den; // round to nearest
-    }
-    if (nanos > static_cast<__int128>(std::chrono::nanoseconds::max().count())) {
-        return std::chrono::nanoseconds::max();
-    }
-    return std::chrono::nanoseconds(static_cast<std::chrono::nanoseconds::rep>(nanos));
-}
-
 } // namespace
 
 void OverlayFs::statfs(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*/,
@@ -159,7 +116,7 @@ void OverlayFs::statfs(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*/,
     LOG_DEBUG("statfs");
     auto inner = this->inner.read();
     if (inner->layers.empty()) {
-        reply.error(fuse::Errno::ENOSYS);
+        reply.error(fuse::Errno::ENOSYS_);
         return;
     }
     const int fd = inner->layers[0].root_fd();
@@ -176,16 +133,16 @@ void OverlayFs::statfs(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*/,
 }
 
 void OverlayFs::setxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std::string_view name,
-                         std::span<const uint8_t> value, int flags, uint32_t /*_position*/,
+                         const void *value, size_t value_len, int32_t flags, uint32_t /*_position*/,
                          fuse::ReplyEmpty reply) {
     // max_upper_bytes (quota.rs): the inode/xattr this adds, reserved first.
-    auto _held = quota::hold(static_cast<uint64_t>(name.size()) + value.size());
+    auto _held = quota::hold(static_cast<uint64_t>(name.size()) + value_len);
     if (!_held) {
         reply.error(fuse::Errno::from_i32(_held.error()));
         return;
     }
     if (this->protected_inode(static_cast<uint64_t>(ino))) {
-        reply.error(fuse::Errno::EPERM);
+        reply.error(fuse::Errno::EPERM_);
         return;
     }
     // C++: `let ino = u64::from(ino);` shadows the parameter; a local needs
@@ -193,12 +150,12 @@ void OverlayFs::setxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
     const uint64_t ino_u64 = static_cast<uint64_t>(ino);
     const auto name_str = os_str_to_str(name);
     if (!name_str) {
-        reply.error(fuse::Errno::EINVAL);
+        reply.error(fuse::Errno::EINVAL_);
         return;
     }
     LOG_DEBUG("setxattr(ino={}, name={})", ino_u64, *name_str);
     if (this->config.disable_xattrs) {
-        reply.error(fuse::Errno::ENOSYS);
+        reply.error(fuse::Errno::ENOSYS_);
         return;
     }
 
@@ -222,11 +179,13 @@ void OverlayFs::setxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
     const OvlLayer &layer = *node_layer->second;
     auto encoded = xattr::encode_xattr_name(*name_str, layer.stat_override_mode());
     if (!encoded) {
-        reply.error(fuse::Errno::EPERM);
+        reply.error(fuse::Errno::EPERM_);
         return;
     }
     const std::string full_path = sys::proc_fd_path(inner->layers[0].ds->root_fd(), path);
-    auto r = sys::lsetxattr(full_path, *encoded, value, flags);
+    auto r = sys::lsetxattr(
+        full_path, *encoded,
+        std::span<const uint8_t>(static_cast<const uint8_t *>(value), value_len), flags);
     if (r) {
         reply.ok();
     } else {
@@ -240,11 +199,11 @@ void OverlayFs::getxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
     LOG_DEBUG("getxattr(ino={}, name={}, size={})", ino_u64, dbg(name), size);
     const auto name_str = os_str_to_str(name);
     if (!name_str) {
-        reply.error(fuse::Errno::EINVAL);
+        reply.error(fuse::Errno::EINVAL_);
         return;
     }
     if (this->config.disable_xattrs) {
-        reply.error(fuse::Errno::ENOTSUP);
+        reply.error(fuse::Errno::ENOTSUP_);
         return;
     }
 
@@ -265,7 +224,7 @@ void OverlayFs::getxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
     if (!encoded) {
         // Rust: #[cfg(not(target_os = "android"))] reply.error(Errno::ENODATA);
         // The android arm answers ENOENT; this build is Linux only.
-        reply.error(fuse::Errno::ENODATA);
+        reply.error(fuse::Errno::ENODATA_);
         return;
     }
 
@@ -295,7 +254,7 @@ void OverlayFs::listxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, uin
     const uint64_t ino_u64 = static_cast<uint64_t>(ino);
     LOG_DEBUG("listxattr(ino={}, size={})", ino_u64, size);
     if (this->config.disable_xattrs) {
-        reply.error(fuse::Errno::ENOTSUP);
+        reply.error(fuse::Errno::ENOTSUP_);
         return;
     }
 
@@ -317,36 +276,36 @@ void OverlayFs::listxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, uin
     auto s = layer.ds->listxattr(path, std::span<char>(buf));
     if (s) {
         buf.resize(*s);
-        const std::vector<uint8_t> filtered =
+        const std::string filtered =
             xattr::filter_xattr_list(bytes(buf), layer.stat_override_mode());
         if (size == 0) {
             reply.size(static_cast<uint32_t>(filtered.size()));
         } else if (filtered.size() > static_cast<size_t>(size)) {
-            reply.error(fuse::Errno::ERANGE);
+            reply.error(fuse::Errno::ERANGE_);
         } else {
-            reply.data(bytes(filtered));
+            reply.data(filtered);
         }
     } else {
         reply.error(fuse::Errno::from_i32(s.error().err));
     }
 }
 
-void OverlayFs::removexattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std::string_view name,
-                            fuse::ReplyEmpty reply) {
+void OverlayFs::removexattr(const fuse::Request & /*_req*/, fuse::INodeNo ino,
+                            std::string_view name, fuse::ReplyEmpty reply) {
     quota::freed();
     if (this->protected_inode(static_cast<uint64_t>(ino))) {
-        reply.error(fuse::Errno::EPERM);
+        reply.error(fuse::Errno::EPERM_);
         return;
     }
     const uint64_t ino_u64 = static_cast<uint64_t>(ino);
     const auto name_str = os_str_to_str(name);
     if (!name_str) {
-        reply.error(fuse::Errno::EINVAL);
+        reply.error(fuse::Errno::EINVAL_);
         return;
     }
     LOG_DEBUG("removexattr(ino={}, name={})", ino_u64, *name_str);
     if (this->config.disable_xattrs) {
-        reply.error(fuse::Errno::ENOSYS);
+        reply.error(fuse::Errno::ENOSYS_);
         return;
     }
 
@@ -370,7 +329,7 @@ void OverlayFs::removexattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, s
     const OvlLayer &layer = *node_layer->second;
     auto encoded = xattr::encode_xattr_name(*name_str, layer.stat_override_mode());
     if (!encoded) {
-        reply.error(fuse::Errno::EPERM);
+        reply.error(fuse::Errno::EPERM_);
         return;
     }
     const std::string full_path = sys::proc_fd_path(inner->layers[0].ds->root_fd(), path);
@@ -392,34 +351,34 @@ void OverlayFs::opendir(const fuse::Request & /*_req*/, fuse::INodeNo ino,
     const uint64_t ino_u64 = static_cast<uint64_t>(ino);
     LOG_DEBUG("opendir(ino={})", ino_u64);
     // Counted before the inode lock (BusyLock::hold never waits or fails).
-    auto busy = this->busy.hold();
+    BusyHold busy = this->busy.hold();
     auto inner = this->inner.write();
 
-    if (ino_u64 == static_cast<uint64_t>(fuse::INodeNo::ROOT)) {
-        inner->ensure_root_loaded(&this->config);
+    if (ino_u64 == fuse::INodeNo::ROOT) {
+        inner->ensure_root_loaded(this->config);
     }
 
     auto node_id = inner->lookup_node_id(ino_u64);
     if (!node_id) {
-        reply.error(fuse::Errno::ENOENT);
+        reply.error(fuse::Errno::ENOENT_);
         return;
     }
 
     // Rust: `!inner.nodes.get(&node_id).map(|n| n.is_dir()).unwrap_or(false)`
     const OvlNode *node = inner->nodes.get(*node_id);
     if (!(node != nullptr && node->is_dir())) {
-        reply.error(fuse::Errno::ENOTDIR);
+        reply.error(fuse::Errno::ENOTDIR_);
         return;
     }
 
     // Rust: `!inner.nodes.get(&node_id).map(|n| n.is_loaded()).unwrap_or(true)`
     if (!(node == nullptr || node->is_loaded())) {
-        inner->reload_dir(*node_id, &this->config);
+        inner->reload_dir(*node_id, this->config);
     }
 
-    auto entries = inner->build_dir_entries(*node_id, &this->config);
-    const uint64_t dh = this->alloc_dh(DirHandle{.entries = std::move(entries)}, std::move(busy));
-    auto fuse_flags = fuse::FopenFlags::empty();
+    auto entries = inner->build_dir_entries(*node_id, this->config);
+    const uint64_t dh = this->alloc_dh(DirHandle{.entries = std::move(entries)}, busy);
+    auto fuse_flags = fuse::FopenFlags{};
     if (this->config.timeout > 0.0) {
         fuse_flags |= fuse::FopenFlags::FOPEN_KEEP_CACHE;
     }
@@ -430,11 +389,11 @@ void OverlayFs::readdir(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*/, 
                         uint64_t offset, fuse::ReplyDirectory reply) {
     const uint64_t fh_u64 = static_cast<uint64_t>(fh);
     LOG_DEBUG("readdir(fh={}, offset={})", fh_u64, offset);
-    auto dirs = this->open_dirs.read();
+    std::lock_guard<std::mutex> dirs(this->open_dirs_mutex);
     // C++: `dirs.get(&fh)` -- the map is unordered_map<uint64_t, shared_ptr<DirHandle>>.
-    auto it = dirs->find(fh_u64);
-    if (it == dirs->end()) {
-        reply.error(fuse::Errno::EBADF);
+    auto it = this->open_dirs.find(fh_u64);
+    if (it == this->open_dirs.end()) {
+        reply.error(fuse::Errno::EBADF_);
         return;
     }
     const DirHandle &dh = *it->second;
@@ -442,8 +401,7 @@ void OverlayFs::readdir(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*/, 
     for (size_t i = offset_v; i < dh.entries.size(); ++i) {
         const DirEntry &entry = dh.entries[i];
         const fuse::FileType kind = mode_to_filetype(entry.mode);
-        if (reply.add(fuse::INodeNo(entry.ino), static_cast<uint64_t>(i + 1), kind,
-                      entry.name)) {
+        if (reply.add(fuse::INodeNo(entry.ino), static_cast<uint64_t>(i + 1), kind, entry.name)) {
             break;
         }
     }
@@ -455,16 +413,16 @@ void OverlayFs::readdirplus(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino
     const uint64_t fh_u64 = static_cast<uint64_t>(fh);
     LOG_DEBUG("readdirplus(fh={}, offset={})", fh_u64, offset);
     const size_t offset_v = static_cast<size_t>(offset);
-    const std::chrono::nanoseconds ttl = duration_from_secs_f64(this->config.timeout);
+    const fuse::Duration ttl = fuse::secs_f64(this->config.timeout);
 
     // Collect entries we need to emit (clone to release dirs lock before taking inner lock)
     std::vector<ReaddirplusEntry> entries;
     {
         // C++: the guard is a scope; Rust releases the same lock with drop(dirs).
-        auto dirs = this->open_dirs.read();
-        auto it = dirs->find(fh_u64);
-        if (it == dirs->end()) {
-            reply.error(fuse::Errno::EBADF);
+        std::lock_guard<std::mutex> dirs(this->open_dirs_mutex);
+        auto it = this->open_dirs.find(fh_u64);
+        if (it == this->open_dirs.end()) {
+            reply.error(fuse::Errno::EBADF_);
             return;
         }
         const DirHandle &dh = *it->second;
@@ -492,8 +450,8 @@ void OverlayFs::readdirplus(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino
                                           : false;
                 // C++: `register` is a reserved word in C++; node declares
                 // InodeTable::register_ with the Rust signature.
-                auto reg = inner->inodes.register_node(inner->nodes, *e.node_id, tmp_ino, tmp_dev, nmode,
-                                                   is_lower);
+                auto reg = inner->inodes.register_node(inner->nodes, *e.node_id, tmp_ino, tmp_dev,
+                                                       nmode, is_lower);
                 if (reg) {
                     fuse_ino = reg->first;
                     inner->inodes.inc_lookup(reg->second);
@@ -508,10 +466,10 @@ void OverlayFs::readdirplus(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino
             a.ino = fuse::INodeNo(fuse_ino);
             a.size = 0;
             a.blocks = 0;
-            a.atime = std::chrono::system_clock::time_point{};
-            a.mtime = std::chrono::system_clock::time_point{};
-            a.ctime = std::chrono::system_clock::time_point{};
-            a.crtime = std::chrono::system_clock::time_point{};
+            a.atime = fuse::UNIX_EPOCH;
+            a.mtime = fuse::UNIX_EPOCH;
+            a.ctime = fuse::UNIX_EPOCH;
+            a.crtime = fuse::UNIX_EPOCH;
             a.kind = mode_to_filetype(e.mode);
             a.perm = 0755;
             a.nlink = 1;
@@ -522,8 +480,8 @@ void OverlayFs::readdirplus(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino
             a.flags = 0;
         }
         a.ino = fuse::INodeNo(fuse_ino);
-        const std::chrono::nanoseconds entry_ttl =
-            inner->inodes.is_underlying_hardlink(fuse_ino) ? std::chrono::nanoseconds(0) : ttl;
+        const fuse::Duration entry_ttl =
+            inner->inodes.is_underlying_hardlink(fuse_ino) ? fuse::ZERO_DURATION : ttl;
         if (reply.add(fuse::INodeNo(fuse_ino), static_cast<uint64_t>(e.i + 1), e.name, entry_ttl, a,
                       fuse::Generation(0))) {
             break;
@@ -533,23 +491,25 @@ void OverlayFs::readdirplus(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino
 }
 
 void OverlayFs::releasedir(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*/,
-                           fuse::FileHandle fh, fuse::OpenFlags /*_flags*/, fuse::ReplyEmpty reply) {
+                           fuse::FileHandle fh, fuse::OpenFlags /*_flags*/,
+                           fuse::ReplyEmpty reply) {
     const uint64_t fh_u64 = static_cast<uint64_t>(fh);
     LOG_DEBUG("releasedir(fh={})", fh_u64);
     // C++: `self.open_dirs.write().remove(&fh).is_some()` -- erase() returns
     // how many entries it removed.
-    if (this->open_dirs.write()->erase(fh_u64) > 0) {
+    std::lock_guard<std::mutex> dirs(this->open_dirs_mutex);
+    if (this->open_dirs.erase(fh_u64) > 0) {
         this->busy.closed();
     }
     reply.ok();
 }
 
-void OverlayFs::fsyncdir(const fuse::Request & /*_req*/, fuse::INodeNo ino, fuse::FileHandle /*_fh*/,
-                         bool datasync, fuse::ReplyEmpty reply) {
+void OverlayFs::fsyncdir(const fuse::Request & /*_req*/, fuse::INodeNo ino,
+                         fuse::FileHandle /*_fh*/, bool datasync, fuse::ReplyEmpty reply) {
     const uint64_t ino_u64 = static_cast<uint64_t>(ino);
     LOG_DEBUG("fsyncdir(ino={}, datasync={})", ino_u64, datasync);
     if (!this->config.fsync) {
-        reply.error(fuse::Errno::ENOSYS);
+        reply.error(fuse::Errno::ENOSYS_);
         return;
     }
 
@@ -565,8 +525,7 @@ void OverlayFs::fsyncdir(const fuse::Request & /*_req*/, fuse::INodeNo ino, fuse
         return;
     }
 
-    if ((*node)->layer_idx != 0 ||
-        (inner->layers.empty() ? true : inner->layers.front().low)) {
+    if ((*node)->layer_idx != 0 || (inner->layers.empty() ? true : inner->layers.front().low)) {
         reply.ok();
         return;
     }
