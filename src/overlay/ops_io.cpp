@@ -33,10 +33,10 @@
 #include "sys/io.hpp"
 
 namespace ovl {
-namespace {
 
-using ovl::sys::Fd;
-using ovl::sys::Stat;
+namespace {
+// C++: the Rust helpers of this file are private to overlay.rs, i.e. to
+// namespace ovl; an unnamed namespace nested in ovl has the same reach.
 
 // Rust: fn trunc_charge(layer: &OvlLayer, path: &[u8], flags: i32) -> Option<u64>
 // max_upper_bytes: the data charge of the file at PATH before an open
@@ -57,7 +57,7 @@ void trunc_release(std::optional<uint64_t> before, int fd) {
     if (before) {
         auto st = sys::fstat(fd);
         if (st.has_value()) {
-            quota::release(saturating_sub(*before, quota::allocated(*st)));
+            quota::release((*before > quota::allocated(*st) ? *before - quota::allocated(*st) : 0));
         } else {
             quota::freed();
         }
@@ -71,8 +71,10 @@ std::pair<uint64_t, uint64_t> write_growth(int fd, uint64_t offset, uint64_t len
     auto st = sys::fstat(fd);
     if (st.has_value()) {
         const uint64_t before = quota::allocated(*st);
-        const bool inside = saturating_add(offset, len) <= static_cast<uint64_t>(st->st_size) &&
-                            before >= static_cast<uint64_t>(st->st_size);
+        // C++: Rust offset.saturating_add(len) -> checked add saturated at UINT64_MAX.
+        const uint64_t end = offset > UINT64_MAX - len ? UINT64_MAX : offset + len;
+        const bool inside =
+            end <= static_cast<uint64_t>(st->st_size) && before >= static_cast<uint64_t>(st->st_size);
         return {before, inside ? 0 : len};
     }
     return {0, len};
@@ -99,7 +101,7 @@ std::expected<std::invoke_result_t<F>, int> metered(int fd, uint64_t offset, uin
     if (after < before) {
         quota::release(before - after);
     }
-    quota::settle(std::move(*ticket), saturating_sub(after, before));
+    quota::settle(std::move(*ticket), after > before ? after - before : 0);
     return std::expected<std::invoke_result_t<F>, int>(std::move(r));
 }
 
@@ -548,7 +550,7 @@ void OverlayFs::ioctl(const Request &_req, INodeNo ino, FileHandle fh, IoctlFlag
     const bool is_dir = (*node)->is_dir();
     const size_t layer_idx = (*node)->layer_idx;
 
-    auto fd_opt = std::optional<ovl::sys::SharedFd>();
+    std::shared_ptr<sys::UniqueFd> fd_opt;
     if (is_get && !is_dir && fh_v != 0) {
         fd_opt = this->get_file(fh_v);
     }
