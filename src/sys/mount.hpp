@@ -38,6 +38,13 @@ std::expected<void, int> umount(std::string_view target);
 // nix::mount::umount2 with MNT_DETACH / MNT_FORCE (<sys/mount.h>).
 std::expected<void, int> umount2(std::string_view target, int flags);
 
+// The text nix's `Errno` Display prints, "<VARIANT>: <desc>". fuser's mount(2)
+// failure message is built from a nix::errno::Errno (fuse_pure.rs 489-494),
+// not from an io::Error, so that one site needs this spelling, while every
+// other error of this layer is an io::Error and uses ovl::io_error_display
+// ("<strerror> (os error N)").
+std::string nix_errno_display(int errno_value);
+
 // ---------------------------------------------------------------------------
 // The socketpair fusermount3 hands the /dev/fuse descriptor over on
 // ---------------------------------------------------------------------------

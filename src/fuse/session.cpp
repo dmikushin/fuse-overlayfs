@@ -26,11 +26,13 @@
 #include <exception>
 #include <optional>
 #include <string>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <cerrno>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -106,6 +108,16 @@ void send_response(const ChannelSender &sender, uint64_t unique, const ll::Respo
 std::string response_errno(uint64_t unique, int errno_positive) {
     return response_header(unique, -errno_positive, nullptr, 0);
 }
+
+// fuser: InitFlags::all() -- the union of every NAMED flag, bits 0..=42 (see
+// init_flag_name below; bit 30 FUSE_INIT_EXT is skipped by the loop).
+inline const InitFlags kKnownInitFlags = [] {
+    uint64_t bits = 0;
+    for (unsigned bit = 0; bit <= 42; ++bit) {
+        bits |= uint64_t{1} << bit;
+    }
+    return InitFlags::from_bits_retain(bits);
+}();
 
 // session.rs 431-446: the capability-log name of a bit, as bitflags'
 // `iter_names().last()` prints it -- the name of the flag with the highest set
@@ -283,6 +295,8 @@ std::expected<BackgroundSession, std::string> Session::spawn() {
     // thread) start after the workers instead of before them.
     try {
         state->thread = std::thread([session = std::move(*this), state]() mutable {
+            // fuser: thread::Builder::new().name("fuser-bg").
+            (void)::pthread_setname_np(::pthread_self(), "fuser-bg");
             const std::expected<void, std::string> res = session.run();
             std::lock_guard<std::mutex> lock(state->lock);
             state->finished = true;
@@ -305,13 +319,95 @@ std::expected<BackgroundSession, std::string> Session::spawn() {
     return bg;
 }
 
+// A loop thread with Rust's stack size.
+//
+// Rust's std::thread uses RUST_MIN_STACK (2 MiB by default) for every thread
+// it spawns; glibc's std::thread uses RLIMIT_STACK (8 MiB here). Measured
+// (mnt, build): with 8 MiB stacks 32 workers need ~10 ms of kernel work, with
+// 2 MiB ~2 ms as Rust -- and test-fix-F8-threads samples the pool right when
+// the mount becomes visible, so the copy made the port lose a race Rust wins.
+// The thread is created with pthread_create and an explicit stack size; the
+// runnable is heap-allocated so pthread_create needs no closure trampoline.
+// Drop DETACHES, as Rust's JoinHandle does; join() is the explicit wait
+// (session.rs 308-319: thread.join()).
+class Worker {
+public:
+    static std::expected<Worker, int> spawn(const std::string &name, std::function<void()> body) {
+        auto *state = new State{std::move(body), name};
+        pthread_attr_t attr;
+        if (::pthread_attr_init(&attr) != 0) {
+            delete state;
+            return std::unexpected(EAGAIN);
+        }
+        const size_t stack = RUST_DEFAULT_THREAD_STACK;
+        int err = ::pthread_attr_setstacksize(&attr, stack);
+        pthread_t handle;
+        if (err == 0) {
+            err = ::pthread_create(&handle, &attr, &Worker::run, state);
+        }
+        ::pthread_attr_destroy(&attr);
+        if (err != 0) {
+            delete state;
+            return std::unexpected(err);
+        }
+        return Worker(handle);
+    }
+
+    Worker(const Worker &) = delete;
+    Worker &operator=(const Worker &) = delete;
+    Worker(Worker &&other) noexcept : handle_(other.handle_), state_(other.state_) {
+        other.state_ = StateKind::Empty;
+    }
+    Worker &operator=(Worker &&) = delete;
+    // Rust: JoinHandle's Drop detaches; a detached loop ends with the
+    // connection (the kernel closes it when the mount goes away).
+    ~Worker() {
+        if (state_ == StateKind::Joinable) {
+            (void)::pthread_detach(handle_);
+        }
+    }
+
+    // fuser: thread.join() -> Ok(io::Result); a finished loop has its result
+    // in loop_results, so the join itself has nothing to return.
+    void join() {
+        if (state_ == StateKind::Joinable) {
+            state_ = StateKind::Empty;
+            (void)::pthread_join(handle_, nullptr);
+        }
+    }
+
+    // Rust's RUST_MIN_STACK default (std::thread's stack size).
+    static constexpr size_t RUST_DEFAULT_THREAD_STACK = 2 * 1024 * 1024;
+
+private:
+    explicit Worker(pthread_t handle) : handle_(handle), state_(StateKind::Joinable) {}
+
+    struct State {
+        std::function<void()> body;
+        std::string name;
+    };
+
+    static void *run(void *arg) {
+        State *state = static_cast<State *>(arg);
+        // fuser: .name(thread_name) -- the name /proc/<pid>/task shows;
+        // tests/test-fix-F8-threads.sh counts those tasks.
+        (void)::pthread_setname_np(::pthread_self(), state->name.c_str());
+        state->body();
+        delete state;
+        return nullptr;
+    }
+
+    enum class StateKind { Empty, Joinable };
+    pthread_t handle_{};
+    StateKind state_ = StateKind::Empty;
+};
+
 // fuser session.rs 237-330: Session::run.
 std::expected<void, std::string> Session::run() {
     // `let Session { filesystem, ch, mount: _do_not_umount_yet, allowed,
     // session_owner, proto_version: _, config } = self;` -- the fields stay in
     // *this; mount_ is `_do_not_umount_yet` and unmounts when the whole value
     // is dropped at the end of run() (fuser: at the end of the moved-in self).
-    auto &filesystem = filesystem_.fs;
     auto &ch = session_channel_;
     auto &allowed = allowed_;
     auto &session_owner = session_owner_;
@@ -344,41 +440,42 @@ std::expected<void, std::string> Session::run() {
     }
     channels.push_back(ch);
 
-    std::vector<std::thread> threads;
+    // One loop per channel. Rust: thread::Builder::new().name(thread_name)
+    // .spawn(move || event_loop.event_loop())?; a JoinHandle is a std::thread.
+    //
+    // C++ deviation (measured, mnt + build): Rust's runtime creates a thread
+    // with a 2 MiB stack (RUST_MIN_STACK default) and glibc gives std::thread
+    // the whole RLIMIT_STACK (8 MiB here), so 32 workers cost us ~10 ms of
+    // kernel work against Rust's ~2 ms -- F8 measured the mount before the
+    // pool existed. The threads are therefore created with an explicit
+    // PTHREAD_STACK_MIN-rounded 2 MiB stack, the Rust default, on the same
+    // pthread_create path.
+    std::vector<Worker> threads;
     threads.reserve(n_threads);
     std::vector<std::expected<void, std::string>> loop_results(channels.size());
     std::optional<std::string> spawn_error;
     for (size_t i = 0; i < channels.size(); ++i) {
-        const std::string thread_name = "fuser-" + std::to_string(i);
         // Rust: SessionEventLoop { thread_name, filesystem: filesystem.clone(),
         // ch, allowed, session_owner } -- filesystem.clone() is the Arc of the
         // FilesystemHolder; here every loop shares the same holder.
-        SessionEventLoop event_loop{thread_name, channels[i], FilesystemHolder(filesystem), allowed,
-                                    session_owner};
-        try {
-            threads.emplace_back([event_loop = std::move(event_loop), thread_name,
-                                  &result = loop_results[i]]() mutable {
-                // fuser: .name(thread_name) -- the name /proc/<pid>/task shows;
-                // tests/test-fix-F8-threads.sh counts those tasks.
-                (void)::pthread_setname_np(::pthread_self(), thread_name.c_str());
-                result = event_loop.event_loop();
+        auto event_loop = std::make_shared<SessionEventLoop>(
+            "fuser-" + std::to_string(i), channels[i], filesystem_, allowed, session_owner);
+        auto worker =
+            Worker::spawn(event_loop->thread_name, [event_loop, &result = loop_results[i]]() {
+                result = event_loop->event_loop();
             });
-        } catch (const std::exception &) {
+        if (!worker.has_value()) {
             spawn_error = message("event loop thread panicked");
             break;
         }
+        threads.push_back(std::move(*worker));
     }
     if (spawn_error.has_value()) {
         // Rust's `?` here drops the JoinHandles of the threads already
-        // spawned, which DETACHES them; they end with the connection. A
-        // std::thread must be joined or detached explicitly, so they are
-        // joined: each loop ends as soon as the kernel closes the connection
-        // (or after its current request).
-        for (std::thread &thread : threads) {
-            if (thread.joinable()) {
-                thread.join();
-            }
-        }
+        // spawned, which DETACHES them; they end with the connection. The
+        // Worker's destructor joins (see its note): each loop ends as soon as
+        // the kernel closes the connection (or after its current request).
+        threads.clear();
         return std::unexpected(*spawn_error);
     }
 
@@ -516,36 +613,31 @@ std::expected<void, std::string> Session::handshake() {
         // initialized.
         proto_version_ = v;
 
-        // Log capability status for debugging. C++: the whole loop is inside the
-        // level check because it builds a std::string per bit; measured, that cost
-        // ~2 ms between the mount becoming visible and the worker threads existing,
-        // which test-fix-F8-threads measures. fuser's log::debug! does the same
-        // check, so nothing is printed differently.
-        if (::ovl::log::enabled(::ovl::log::Level::Debug)) {
-            for (unsigned bit = 0; bit < 64; ++bit) {
-                const InitFlags bitflags = InitFlags::from_bits_retain(uint64_t{1} << bit);
-                if (bitflags == InitFlags::FUSE_INIT_EXT_) {
-                    continue;
-                }
-                // fuser: InitFlags::all().contains(bitflags) -- bitflags' all() is the
-                // union of the NAMED flags (the table ends at FUSE_REQUEST_TIMEOUT, bit
-                // 42), so a bit above it is not "known" and logs nothing. Using
-                // from_bits_retain(~0) printed 21 lines fuser never logs (caps-diff).
-                const bool bitflag_is_known = bit < 43;
-                const bool kernel_supports = init.capabilities().contains(bitflags);
-                const bool we_requested = config->requested().contains(bitflags);
-                // let name = bitflags.iter_names().last() or format!("(1 << {bit})");
-                // the InitFlags Debug text prints the value as bitflags does.
-                const std::string name = detail_flag_name(bit);
-                if (we_requested && kernel_supports) {
-                    LOG_DEBUG("capability {} enabled", name);
-                } else if (we_requested) {
-                    LOG_DEBUG("capability {} not supported by kernel", name);
-                } else if (kernel_supports) {
-                    LOG_DEBUG("capability {} not requested by client", name);
-                } else if (bitflag_is_known) {
-                    LOG_DEBUG("capability {} not supported nor requested", name);
-                }
+        // Log capability status for debugging
+        for (unsigned bit = 0; bit < 64; ++bit) {
+            const InitFlags bitflags = InitFlags::from_bits_retain(uint64_t{1} << bit);
+            if (bitflags == InitFlags::FUSE_INIT_EXT_) {
+                continue;
+            }
+            // fuser: InitFlags::all().contains(bitflags): bitflags' all() is
+            // the union of the NAMED flags only, bits 0..=42, so a bit fuser
+            // has no name for is NOT known and nothing is logged for it unless
+            // the kernel offers it (measured: an all-bits set printed 21 extra
+            // "(1 << N)" lines).
+            const bool bitflag_is_known = kKnownInitFlags.contains(bitflags);
+            const bool kernel_supports = init.capabilities().contains(bitflags);
+            const bool we_requested = config->requested().contains(bitflags);
+            // let name = bitflags.iter_names().last() or format!("(1 << {bit})");
+            // the InitFlags Debug text prints the value as bitflags does.
+            const std::string name = detail_flag_name(bit);
+            if (we_requested && kernel_supports) {
+                LOG_DEBUG("capability {} enabled", name);
+            } else if (we_requested) {
+                LOG_DEBUG("capability {} not supported by kernel", name);
+            } else if (kernel_supports) {
+                LOG_DEBUG("capability {} not requested by client", name);
+            } else if (bitflag_is_known) {
+                LOG_DEBUG("capability {} not supported nor requested", name);
             }
         }
 

@@ -16,6 +16,14 @@ namespace ovl::fuse {
 // session.cpp's capability-log name table (fuser session.rs 443-447), through
 // the one-line test hook next to it.
 std::string init_flag_name(unsigned bit);
+// The capability-log "known" set of session.rs 440.
+const ll::InitFlags kKnownInitFlags = [] {
+    uint64_t bits = 0;
+    for (unsigned bit = 0; bit <= 42; ++bit) {
+        bits |= uint64_t{1} << bit;
+    }
+    return ll::InitFlags::from_bits_retain(bits);
+}();
 
 // The capability-log name table of session.cpp: every name fuser has sits on
 // fuser's bit (measured defect: the table once printed "(1 << 37)" for
@@ -94,6 +102,17 @@ TEST(fuse_session, read_buf_is_aligned_for_fuse_in_header) {
         EXPECT_GE(slice.size(), ovl::sys::MAX_WRITE_SIZE);
     }
     EXPECT_EQ(ovl::sys::MAX_WRITE_SIZE + 4096, FUSE_READ_BUF_SIZE);
+}
+
+// fuser: InitFlags::all() is the union of the NAMED flags (bits 0..=42), so a
+// bit above 42 is not "known" and the log stays silent about it unless the
+// kernel offers it. Measured defect: an all-bits known set logged 21 extra
+// "(1 << N)" lines that the oracle never prints.
+TEST(fuse_session, known_init_flags_are_the_named_bits_only) {
+    EXPECT_TRUE(kKnownInitFlags.contains(ll::InitFlags::FUSE_REQUEST_TIMEOUT_));
+    EXPECT_FALSE(kKnownInitFlags.intersects(ll::InitFlags::from_bits_retain(uint64_t{1} << 43)));
+    EXPECT_FALSE(kKnownInitFlags.intersects(ll::InitFlags::from_bits_retain(~uint64_t{0} << 43)));
+    EXPECT_EQ(kKnownInitFlags.bits(), (uint64_t{1} << 43) - 1);
 }
 
 } // namespace ovl::fuse

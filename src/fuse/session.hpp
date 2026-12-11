@@ -231,10 +231,21 @@ private:
 // fuser session.rs 511-553: one event loop thread's state (session.rs defines
 // it after Session and SessionUnmounter; so does this header).
 struct SessionEventLoop {
+    SessionEventLoop(std::string name, Channel channel, FilesystemHolder &holder, SessionACL acl,
+                     uint32_t owner)
+        : thread_name(std::move(name)), ch(std::move(channel)), filesystem(holder), allowed(acl),
+          session_owner(owner) {}
+
     // Cache thread name for faster `debug!`.
     std::string thread_name;
     Channel ch;
-    FilesystemHolder filesystem;
+    // fuser: `filesystem: Arc<FilesystemHolder<FS>>` -- a SHARED reference,
+    // not an owner. C++ deviation (measured defect): a FilesystemHolder here
+    // meant one holder per worker, and each worker's destructor called
+    // destroy() (9 calls at unmount against the oracle's 1). The loop borrows
+    // the session's holder; only Session::run() (fuser: the Arc's last Drop and
+    // session.rs 321-327) destroys the filesystem, exactly once.
+    FilesystemHolder &filesystem;
     SessionACL allowed = SessionACL::Owner;
     uint32_t session_owner = 0;
 
@@ -246,6 +257,22 @@ struct SessionEventLoop {
     // session.rs 374-378 and 533-535 (ReplyRaw::new(unique,
     // ReplySender::Channel(..))); it is public above, and request.cpp /
     // session.cpp reach it as se.ch.sender(). No extra member.
+
+    // C++: a default state for the test fixtures that fill the fields one by
+    // one (tests/unit/fuse_request_test.cpp); `filesystem` then refers to a
+    // holder that is empty and never destroyed -- no Header assert in
+    // production code (AGENTS.md), the fixture always assigns the reference's
+    // referent first.
+    struct NoHolder {};
+    SessionEventLoop()
+        : SessionEventLoop(std::string(), Channel(), SessionEventLoop::empty_holder(),
+                           SessionACL::Owner, 0) {}
+
+private:
+    static FilesystemHolder &empty_holder() {
+        static FilesystemHolder holder;
+        return holder;
+    }
 };
 
 // fuser session.rs 555-591: "The background session data structure", returned by

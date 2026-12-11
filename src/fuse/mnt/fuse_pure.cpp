@@ -561,9 +561,12 @@ fuse_mount_sys(std::string_view mountpoint, const std::vector<MountOption> &opti
         // Retry with fusermount
         return std::optional<DevFuse>(std::nullopt);
     }
+    // fuser: `{e}` here is nix::errno::Errno, whose Display is
+    // "<VARIANT>: <desc>", not io::Error's "<strerror> (os error N)": the
+    // message is the only place in this layer where the producer is nix.
     return std::unexpected(std::format("Error calling mount() at {} with {} and flags={}: {}",
                                        rust_debug_os_str(mountpoint), rust_debug(joined),
-                                       flags_debug(flags), io_error_display(result.error())));
+                                       flags_debug(flags), sys::nix_errno_display(result.error())));
 }
 
 } // namespace

@@ -10,6 +10,7 @@
 // option_group, the MS_* bits of option_to_flag, the ACL mount option, and the
 // text of check_option_conflicts.
 
+#include <cerrno>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/mount.h>
@@ -25,6 +26,7 @@
 #include "fuse/dev_fuse.hpp"
 #include "fuse/mnt/mount.hpp"
 #include "fuse/mnt/mount_options.hpp"
+#include "sys/mount.hpp"
 #include "util.hpp"
 
 namespace {
@@ -282,6 +284,25 @@ TEST(mnt, option_to_flag_bits) {
     auto bad = option_to_flag(MountOption::CUSTOM("nonsense"));
     ASSERT_FALSE(bad.has_value());
     EXPECT_EQ(bad.error(), "Invalid mount option for flag conversion: CUSTOM(\"nonsense\")");
+}
+
+// fuser builds its mount(2) failure message from nix::errno::Errno
+// (fuse_pure.rs 489-494), whose Display is "<VARIANT>: <desc>" and whose desc
+// table is nix's own, not this host's strerror. Every expected string below was
+// measured from nix 0.30.1; the whole table matches it for the codes 0..=1100.
+TEST(mnt, nix_errno_display) {
+    EXPECT_EQ(ovl::sys::nix_errno_display(EPERM), "EPERM: Operation not permitted");
+    EXPECT_EQ(ovl::sys::nix_errno_display(EACCES), "EACCES: Permission denied");
+    EXPECT_EQ(ovl::sys::nix_errno_display(EINVAL), "EINVAL: Invalid argument");
+    EXPECT_EQ(ovl::sys::nix_errno_display(ENOTBLK), "ENOTBLK: Block device required");
+    EXPECT_EQ(ovl::sys::nix_errno_display(ENOTDIR), "ENOTDIR: Not a directory");
+    // Where nix's table and glibc's strerror differ, nix's text is the one the
+    // daemon prints.
+    EXPECT_EQ(ovl::sys::nix_errno_display(ELOOP), "ELOOP: Too many symbolic links encountered");
+    EXPECT_EQ(ovl::sys::nix_errno_display(EOPNOTSUPP),
+              "EOPNOTSUPP: Operation not supported on transport endpoint");
+    EXPECT_EQ(ovl::sys::nix_errno_display(0), "UnknownErrno: Unknown errno");
+    EXPECT_EQ(ovl::sys::nix_errno_display(4095), "UnknownErrno: Unknown errno");
 }
 
 // fuser: SessionACL::to_mount_option (session.rs 69-78).
