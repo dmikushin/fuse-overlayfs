@@ -103,23 +103,6 @@ std::expected<uint64_t, FsError> trash_copy_regular(
     return *n;
 }
 
-/// Rust `{:?}` of `std::time::Duration::from_secs_f64(S)`: "0ns", "500ms", "3s", "10s", "1ns"
-/// (measured with rustc 2026-12-11, logs/dur.rs; config.rs admits 0.0..=3600.0, and a finite f64
-/// that from_secs_f64 accepts rounds to whole nanoseconds).
-static std::string rust_duration_debug(double secs) {
-    const auto ns = static_cast<uint64_t>(secs * 1e9);
-    if (ns % 1'000'000'000 == 0) {
-        return std::format("{}s", ns / 1'000'000'000);
-    }
-    if (ns % 1'000'000 == 0) {
-        return std::format("{}ms", ns / 1'000'000);
-    }
-    if (ns % 1'000 == 0) {
-        return std::format("{}µs", ns / 1'000);
-    }
-    return std::format("{}ns", ns);
-}
-
 /// std::path::Path::parent for the absolute paths here (<trash>/<stamp>/<rel>): nullopt for "/".
 static std::optional<std::string> path_parent(const std::string& p) {
     const std::size_t slash = p.rfind('/');
@@ -150,11 +133,24 @@ std::expected<void, FsError> trash_sync_dirs(std::string_view trash, std::string
     return {};
 }
 
+/// Append one line (TEXT and a newline) to PATH, created when absent: Rust
+/// OpenOptions::new().create(true).append(true) + writeln!. std::fs::write would truncate the file
+/// and lose the history (D0 of opsrename's cross-review).
+static void append_log_line(std::string_view path, std::string_view text) {
+    auto fd = sys::stdfs::open_append(path);
+    if (!fd) {
+        return;
+    }
+    std::string line(text);
+    line.push_back('\n');
+    (void)sys::stdfs::write_all(fd->as_raw_fd(), line);
+}
+
 /// Record an eviction (an entry removed to make room) in <trash>.log.
 void trash_log_eviction(std::string_view trash, std::string_view stamp, uint64_t bytes) {
-    (void)sys::stdfs::write(
+    append_log_line(
         std::string(trash) + ".log",
-        std::format("{{\"evicted\": \"{}\", \"bytes\": {}, \"class\": \"in-git\"}}\n", stamp,
+        std::format("{{\"evicted\": \"{}\", \"bytes\": {}, \"class\": \"in-git\"}}", stamp,
                     bytes));
     LOG_WARN("trash: evicted {} ({} bytes, its content is in git) to stay within trash_max", stamp,
              bytes);
@@ -163,11 +159,11 @@ void trash_log_eviction(std::string_view trash, std::string_view stamp, uint64_t
 /// Record a removal refused because its file does not fit in the trash.
 void trash_log_refused(std::string_view trash, std::string_view rel, uint64_t bytes, uint64_t max,
                        const TrashHolding& kept) {
-    (void)sys::stdfs::write(
+    append_log_line(
         std::string(trash) + ".log",
         std::format(
             "{{\"refused\": {}, \"bytes\": {}, \"trash_max\": {}, \"short_by\": {}, "
-            "\"precious\": [{}, {}], \"unclassified\": [{}, {}], \"in_git\": [{}, {}]}}\n",
+            "\"precious\": [{}, {}], \"unclassified\": [{}, {}], \"in_git\": [{}, {}]}}",
             dbg(rel), bytes, max, kept.short_by(bytes, max), kept.precious.first,
             kept.precious.second, kept.unclassified.first, kept.unclassified.second,
             kept.in_git.first, kept.in_git.second));
@@ -558,13 +554,13 @@ std::expected<Staged, int> OverlayFs::trash_stage(KeepPlan plan, bool may_wait) 
                                  kept.in_git.first > 0)) {
                 std::string pending;
                 if (kept.unclassified.first > 0 && kept.precious.second + plan.size <= max) {
-                    // Rust: format!("... {} s ...", if may_wait { classify_wait } else { 0.0 })
-                    // with {:?} of the seconds as a Duration (from_secs_f64).
-                    pending =
-                        std::format("; {} trash entries pending classification after waiting up "
-                                    "to {} (classify_wait); retry",
-                                    kept.unclassified.first,
-                                    rust_duration_debug(may_wait ? config.classify_wait : 0.0));
+                    // Rust (636-643): "... waiting up to {} s (classify_wait) ..." with {} of the
+                    // f64 seconds: Display of f64, "10", "2.5", never a Duration (D1 of
+                    // opsrename's cross-review).
+                    pending = std::format("; {} trash entries pending classification after "
+                                          "waiting up to {} s (classify_wait); retry",
+                                          kept.unclassified.first,
+                                          may_wait ? config.classify_wait : 0.0);
                 }
                 LOG_WARN(
                     "trash: full: keeping {} ({} bytes) needs {} bytes more than trash_max={} "
@@ -595,9 +591,11 @@ std::expected<Staged, int> OverlayFs::trash_stage(KeepPlan plan, bool may_wait) 
     std::optional<int> made_err;
     {
         const auto made = [&]() -> std::expected<void, int> {
-            // Rust: if let Some(parent) = dst.parent(): always Some here (<trash>/<stamp>/<rel>).
-            if (auto r = sys::stdfs::create_dir_all(*path_parent(dst)); !r) {
-                return std::unexpected(r.error());
+            // Rust: if let Some(parent) = dst.parent() { create_dir_all(parent)? }
+            if (const std::optional<std::string> parent = path_parent(dst); parent.has_value()) {
+                if (auto r = sys::stdfs::create_dir_all(*parent); !r) {
+                    return std::unexpected(r.error());
+                }
             }
             switch (plan.kind) {
             case KeepKind::Link:
