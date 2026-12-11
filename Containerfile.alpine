@@ -1,5 +1,7 @@
 FROM alpine:edge AS builder
-RUN apk add --no-cache cmake ninja g++ make pkgconf fuse3-dev linux-headers git
+# No fuse3-dev: the daemon speaks the FUSE protocol itself. fuse3 is
+# needed only at run time, for the fusermount3 helper.
+RUN apk add --no-cache cmake ninja g++ make linux-headers git
 WORKDIR /build
 COPY . /build/fuse-overlayfs
 RUN cd fuse-overlayfs && \

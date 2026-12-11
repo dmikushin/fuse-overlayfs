@@ -19,11 +19,13 @@ $ fuse-overlayfs -o uidmapping=0:10:100:100:10000:2000,gidmapping=0:10:100:100:1
 Requirements:
 =======================================================
 
-Your system needs `libfuse` >= v3.2.1.
+The daemon speaks the FUSE kernel protocol itself; it does not link
+`libfuse`. What it needs at run time is the `fusermount3` helper, which the
+`fuse3` package provides, to mount as an unprivileged user:
 
-* On Fedora: `dnf install fuse3-devel`
-* On openSUSE: `zypper install fuse3-devel`
-* On Ubuntu >= 19.04: `apt install libfuse3-dev`
+* On Fedora: `dnf install fuse3`
+* On openSUSE: `zypper install fuse3`
+* On Ubuntu >= 19.04: `apt install fuse3`
 
 Also, please note that, when using `fuse-overlayfs` **from a user namespace**
 (for example, when using rootless `podman`) a Linux Kernel >= v4.18.0 is required.
@@ -40,8 +42,8 @@ cmake --build --preset default
 ```
 
 The preset uses Ninja, builds in `build/`, and produces the binary at
-`build/fuse-overlayfs`. A C++23 compiler, CMake >= 3.25, Ninja, pkg-config and
-the libfuse3 development files are required.
+`build/fuse-overlayfs`. A C++23 compiler, CMake >= 3.25 and Ninja are required;
+no FUSE development package is.
 
 To build and run the unit tests:
 
@@ -60,28 +62,23 @@ armv7l, s390x, ppc64le, riscv64) are available from the
 [GitHub Releases](https://github.com/containers/fuse-overlayfs/releases) page.
 
 
-Known deviations from the Rust implementation
+Comparison with the Rust implementation
 =======================================================
 
 This tree is a line-by-line C++ port of the Rust implementation, and it is
-checked against the Rust binary: the same 54 shell tests, the same 81 unit
-tests, and a comparison of the INIT reply the kernel receives. Four fields of
-that reply are forced by libfuse3 and cannot be made equal to fuser's without
-replacing libfuse3 with a fuser-protocol implementation:
+checked against the Rust binary: the same shell tests, the same unit tests, and
+a comparison of the INIT reply the kernel receives. There is no deviation left
+in that reply: `minor`, every capability flag including
+`SPLICE_WRITE|SPLICE_MOVE|SPLICE_READ`, `max_write` (16 MiB), `max_pages`
+(4096), `max_readahead`, `max_background`, `congestion_threshold`,
+`map_alignment`, `max_stack_depth` and `time_gran` are identical, because the
+protocol layer is fuser 0.17's, translated, and not libfuse.
 
-| field | this tree (libfuse3) | Rust (fuser) | why |
-|---|---|---|---|
-| `minor` | the kernel's minor (45 here) | 40, fuser's own ABI | libfuse echoes the kernel's minor |
-| `flags` `SPLICE_WRITE\|SPLICE_MOVE\|SPLICE_READ` | not set | set | libfuse3 does not name `SPLICE_MOVE` |
-| `max_write` | 1 MiB | 16 MiB | libfuse3 caps it; large writes still go through, chunked |
-| `max_pages` | 256 | 4096 | follows `max_write` |
+The capability lines the daemon logs are identical to the Rust binary's, one
+for one, and the INIT reply is compared field by field on every gate run.
 
-Everything else in the reply is identical (flags apart from those three bits,
-`flags2`, `max_readahead`, `max_background`, `congestion_threshold`,
-`map_alignment`, `max_stack_depth`, `time_gran`), and the capability lines the
-daemon logs are identical to the Rust binary's, one for one.
-
-Passthrough works: with the daemon running as root on a suitable kernel the
-kernel serves reads through the backing file and the daemon sees none of them;
-as an unprivileged user the kernel refuses the backing and the daemon falls
-back to serving the I/O itself, exactly as the Rust binary does.
+Passthrough works the same way it does for the Rust binary: with the daemon
+running as root on a suitable kernel the kernel serves reads through the backing
+file and the daemon sees none of them; as an unprivileged user the kernel
+refuses the backing, the daemon disables passthrough at run time and serves the
+I/O itself.

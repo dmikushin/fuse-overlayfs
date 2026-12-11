@@ -47,16 +47,18 @@ tests/run-parity.sh --ns -j 8 --label build-ns build/fuse-overlayfs
 
 `make` keeps working: `make build`, `make unit-test`, `make headers`, `make parity`, `make parity-ns`, `make install`, `make clean`.
 
-## Known deviations from the Rust implementation
+## No libfuse
 
-Four fields of the INIT reply are forced by libfuse3 and cannot match fuser's
-without replacing libfuse3 with a fuser-protocol port. They are documented in
-README.md and are the only known differences; do not "fix" them by guessing, and
-do not make the capability or INIT-reply comparison gates pass by weakening
-them — `tools/caps-diff.sh` and `tools/init-reply-diff.sh` compare against the
-Rust binary and print these four as KNOWN.
+The daemon speaks the FUSE kernel protocol itself: the protocol layer under
+`src/fuse/` is a C++ translation of fuser 0.17, and the tree neither links
+`libfuse` nor includes `<fuse3/...>`. Only the `fusermount3` *binary* is used,
+to mount as an unprivileged user, exactly as fuser's `mnt/fuse_pure.rs` does.
+
+The INIT reply the kernel receives must stay identical to the Rust oracle's,
+field by field, with no exception list: `tools/init-reply-diff.sh` compares it
+and fails on any difference. Do not reintroduce a "known deviation" table.
 
 Passthrough has been verified as root by the project owner: with the daemon
 running as root the kernel serves reads through the backing file and the daemon
 sees none of them; unprivileged, the kernel refuses the backing and the daemon
-serves the I/O itself, as the Rust binary does.
+disables passthrough at run time, as the Rust binary does.
