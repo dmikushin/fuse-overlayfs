@@ -182,49 +182,6 @@ std::string duration_debug(std::chrono::nanoseconds d) {
     return std::format("{}ns", nanos);
 }
 
-/// Whether BYTES is valid UTF-8: OsStr::to_str (None on invalid input) needs it.
-/// C++: leaf's util.hpp has no validator yet (asked); it moves there when it does.
-bool is_valid_utf8(std::string_view s) {
-    std::size_t i = 0;
-    while (i < s.size()) {
-        const auto b = static_cast<unsigned char>(s[i]);
-        std::size_t len = 0;
-        std::uint32_t cp = 0;
-        if (b < 0x80) {
-            ++i;
-            continue;
-        }
-        if ((b & 0xe0) == 0xc0) {
-            len = 2;
-            cp = b & 0x1f;
-        } else if ((b & 0xf0) == 0xe0) {
-            len = 3;
-            cp = b & 0x0f;
-        } else if ((b & 0xf8) == 0xf0) {
-            len = 4;
-            cp = b & 0x07;
-        } else {
-            return false;
-        }
-        if (i + len > s.size()) {
-            return false;
-        }
-        for (std::size_t k = 1; k < len; ++k) {
-            const auto cb = static_cast<unsigned char>(s[i + k]);
-            if ((cb & 0xc0) != 0x80) {
-                return false;
-            }
-            cp = (cp << 6) | (cb & 0x3f);
-        }
-        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) ||
-            cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
-            return false;
-        }
-        i += len;
-    }
-    return true;
-}
-
 /// Rust: `s.split(b' ')`, every field kept including the empty ones: the header of a
 /// `git ls-tree` record is "<mode> <type> <oid>".
 std::vector<std::string_view> split_spaces(std::string_view s) {
