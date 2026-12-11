@@ -10,6 +10,9 @@
 #include <expected>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include "error.hpp"
 #include "sys/mod.hpp"
@@ -55,5 +58,14 @@ private:
 
     DIR *dir_;
 };
+
+/// C++: not in sys/dir.rs -- the whole contents of a directory as
+/// (name, d_type) pairs, the shape Rust code got from
+/// `std::fs::read_dir(path).collect()` plus `entry.file_type()`. DIR* may only
+/// be touched in this module, so collection happens here. A d_type of
+/// DT_UNKNOWN is passed through unchanged: resolving it needs an lstat, which
+/// is the caller's decision.
+std::expected<std::vector<std::pair<std::string, uint8_t>>, FsError>
+read_dir_names(std::string_view path);
 
 } // namespace ovl::sys
