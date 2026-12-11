@@ -78,6 +78,11 @@ struct State {
     bool wanted;
     /// When <upperdir>.quota was last written.
     std::optional<std::chrono::steady_clock::time_point> reported;
+    /// Rust: the data of parking_lot::Mutex<State>, whose guard the Condvar
+    /// waits on -- so the waits below hold exactly `state` while the guard is
+    /// released (wait_until(wake_mutex, s.state_mutex)). One mutex, as in
+    /// Rust: a notify can never fall between a predicate check and its wait.
+    std::mutex wake_mutex;
 };
 
 struct UpperQuota {
@@ -92,14 +97,11 @@ struct UpperQuota {
     // cannot (it waits on std::unique_lock<std::mutex> only).
     State state;
     std::mutex state_mutex;
-    /// Rust: parking_lot::Condvar `wake`. Nobody waits on it any more: the
-    /// measuring thread polls the flag under the mutex (see cobble_libstop
-    /// for why it must not park), so notify_one has no waiter to wake and
-    /// the member is kept only to mirror the Rust struct.
-    std::condition_variable_any wake;
-    /// The mutex cobble_libstop's bounded wait takes; not the state mutex (see
-    /// the wait there).
-    std::mutex wake_mutex;
+    /// Rust: parking_lot::Condvar `wake`. A waiter takes `state` and the
+    /// guard over `state.wake_mutex` together, so this mutex is only ever
+    /// held by a waiter that has already released `state` (see
+    /// cobble_libstop).
+    std::condition_variable wake;
 
     UpperQuota() = default;
     UpperQuota(const UpperQuota &) = delete;
@@ -108,8 +110,14 @@ struct UpperQuota {
     // has no move constructor, so the move leaves OTHER's condition alone: it
     // is never used after the move (init() moves a local, then discards it).
     UpperQuota(UpperQuota &&other) noexcept
-        : cap(other.cap), roots(std::move(other.roots)), report(std::move(other.report)),
-          state(other.state), state_mutex() {
+        : cap(other.cap), roots(std::move(other.roots)), report(std::move(other.report)) {
+        state.used = other.state.used;
+        state.inflight = other.state.inflight;
+        state.measured = other.state.measured;
+        state.scanning = other.state.scanning;
+        state.grown_during_scan = other.state.grown_during_scan;
+        state.wanted = other.state.wanted;
+        state.reported = other.state.reported;
         other.cap = 0;
     }
     UpperQuota &operator=(UpperQuota &&) = delete;
@@ -175,6 +183,9 @@ void apply(uint64_t reserved, uint64_t actual) {
 }
 
 void request_measure(UpperQuota &q, State &s) {
+    // Rust: set under the guard, notify while holding it (parking_lot's
+    // Condvar::notify_one) -- the waiter is in the same critical section
+    // either way, so no wakeup can be lost.
     if (!s.wanted) {
         s.wanted = true;
         q.wake.notify_one();
@@ -292,15 +303,13 @@ uint64_t xattr_bytes(std::string_view path) {
 /// The background measurer: waits for a request, then measures (at most
 /// once per RECONCILE).
 ///
-/// C++ shape (parking_lot's "cobble" pattern): this thread never parks on the
-/// state mutex or its condition. It looks at the flags under the lock, sleeps
-/// in short bounded steps meanwhile, and takes the lock for the scan exactly
-/// where the Rust body takes it. Rust's static thread may sleep on a
-/// parking_lot Mutex at exit; a C++ thread that does is parked on a node
-/// parking_lot's unlock frees, and never wakes (measured: the daemon's exit
-/// took 3-15 s against the oracle's 0.145 s, with this thread asleep in
-/// condition_variable_any::wait and the exit path's destructor waiting on the
-/// same mutex).
+/// The wait is the Rust one: the flag is read and the sleep started in one
+/// critical section (state + state.wake_mutex held together, `state` released
+/// for the sleep), so a notify can never fall between the check and the wait;
+/// no polling, no timeout. Rust's parking_lot guard and C++'s two locks are
+/// the same critical section: parking_lot's CaS release suggests no handoff,
+/// the notify finds either an awake waiter or a waiter that already saw the
+/// flag.
 void cobble_libstop(UpperQuota &q) {
     std::optional<std::chrono::steady_clock::time_point> last;
     for (;;) {
@@ -311,18 +320,18 @@ void cobble_libstop(UpperQuota &q) {
                     break;
                 }
             }
-            // Rust: q.wake.wait(&mut s). C++: the wait takes NO mutex
-            // (condition_variable_any has a wait(unique_lock<Mutex>&) whose
-            // lock is released around the wait; here a plain predicate wait on
-            // a null lock is spelled by waiting on a mutex the thread does not
-            // share), so a notifier that holds the state mutex does not
-            // contend with the sleeper and the sleeper is not parked on a
-            // parking_lot node.
-            std::unique_lock<std::mutex> unused(q.wake_mutex);
-            q.wake.wait_for(unused, std::chrono::milliseconds(1), [&q] {
-                std::lock_guard<std::mutex> guard(q.state_mutex);
-                return q.state.wanted;
-            });
+            // Rust: `while !s.wanted { q.wake.wait(&mut s); }`. C++: lock both
+            // mutexes in one std::scoped_lock (deadlock-free by construction)
+            // and release `state` for the duration of the wait -- what
+            // parking_lot's Condvar::wait(guard) does with its single guard.
+            {
+                std::unique_lock<std::mutex> state_lock(q.state_mutex);
+                std::unique_lock<std::mutex> wait_lock(q.state.wake_mutex);
+                if (!q.state.wanted) {
+                    state_lock.unlock();
+                    q.wake.wait(wait_lock);
+                }
+            }
         }
         if (last) {
             const auto since = std::chrono::steady_clock::now() - *last;
