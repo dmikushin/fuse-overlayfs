@@ -181,8 +181,9 @@ int main(int argc, char **argv) {
     // EPIPE instead of killing the process -- the trash classifier writes the
     // object list to git's stdin and sees a failed write when git exits first.
     // C++: the default action of SIGPIPE terminates the process, so the same
-    // disposition is set here, before any thread, fork or write.
-    ::signal(SIGPIPE, SIG_IGN);
+    // disposition is set here, before any thread, fork or write; the syscall
+    // lives in sys::process (the Rust unsafe boundary).
+    ovl::sys::ignore_sigpipe();
 
     std::vector<std::string> args;
     args.reserve(argc > 0 ? static_cast<size_t>(argc) : 1);
