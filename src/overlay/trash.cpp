@@ -834,9 +834,6 @@ std::expected<std::optional<Staged>, int> OverlayFs::trash_before_truncate(
 
 /// How the path NAME in directory PARENT (a FUSE inode) stands to the
 /// protect= patterns.
-// C++: Rust's `self.inner.read()` is a `&RwLock`, which needs no `self` binding; C++'s `read()` is
-// a non-const member. ovcore holds `inner` in the (mutable) daemon object; `const_cast` here stands
-// for the shared borrow argument Rust passes implicitly, and the call never writes.
 ProtectState OverlayFs::protect_state(uint64_t parent, std::string_view name) const {
     if (config.protect.empty()) {
         return ProtectState::Free;
@@ -846,6 +843,9 @@ ProtectState OverlayFs::protect_state(uint64_t parent, std::string_view name) co
         path.clear();
     } else {
         // Rust: let inner = self.inner.read() until the path is built.
+        // C++: RwLock::read() is non-const and overlay.hpp still declares `inner` non-mutable (ovcore
+        // has the one-word change pending); `const_cast` is the shared borrow Rust passes implicitly,
+        // and the guard never writes.
         auto inner = const_cast<OverlayFs *>(this)->inner.read();
         const std::optional<NodeId> id = inner->lookup_node_id(parent);
         if (!id.has_value()) {
