@@ -4,19 +4,15 @@
 // TEST() with the same name and the same assertions (the inventory
 // tools/check_test_inventory.py matches on the name).
 //
-// main.rs's test lives in the crate-root module and calls
-// build_fuse_mount_options; src/main.cpp exports that function in namespace
-// ovl::main, so this file includes src/main.cpp (a _test.cpp of this port
-// links libovl, which holds every other module).
+// build_fuse_mount_options lives in src/main_options.cpp (libovl), declared
+// in src/main.hpp; this file includes the header only, so the test binary has
+// gtest_main's main() and not the daemon's.
 
 #include <algorithm>
 
 #include <gtest/gtest.h>
 
-// main() of the daemon is in that file too; the linker keeps only what this
-// object references (build_fuse_mount_options), and an unused main() does not
-// clash because unit_main_test links no other object defining main.
-#include "../../src/main.cpp"
+#include "main.hpp"
 
 TEST(Main, auto_unmount_is_forwarded_as_a_fuser_option) {
     const std::vector<std::string> options{"auto_unmount", "allow_other"};
