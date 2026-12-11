@@ -1141,18 +1141,23 @@ uint64_t from_libfuse_caps(uint64_t libfuse_bits) {
 
 
 namespace {
+// The kernel's own capability word, parsed from the FUSE_INIT request by the
+// session's handshake (fuse_session.cpp) BEFORE libfuse3 processes it: fuser
+// reads struct fuse_init_in.flags | flags2 << 32 itself (request.rs 982-990,
+// session.rs 412) and its InitFlags are kernel bits. libfuse3's
+// conn->capable/capable_ext speak FUSE_CAP_* numbers and have no name at all
+// for BIG_WRITES, MAX_PAGES and the extended bits it does not model, so they
+// cannot answer the question. 0 = not captured (no handshake: unit tests).
+std::atomic<uint64_t> kernel_init_flags{0};
+
 KernelConfig kernel_config_impl(const struct fuse_conn_info *conn) {
     // fuser session.rs 412: the kernel's capabilities, its max_readahead and
     // the protocol version it reported.
-    // Measured at INIT (probe in cb_init, 7.45): conn->capable = capable_ext =
-    // 0x7fbfffdb, libfuse3's OWN numbering. The kernel's low word only
-    // coincides with libfuse3's names up to a point; ORing conn->capable in
-    // raw produced 0x303fbfffdb, a mask with kernel bits at 1..19 that mean
-    // something else there (measured: FUSE_MAP_ALIGNMENT, FUSE_SUBMOUNTS and
-    // FUSE_BIG_WRITES reported as offered by a kernel that does not offer
-    // them). Only capable_ext, translated to the kernel's bits, is used;
-    // capabilities() drops FUSE_INIT_EXT as fuser does.
-    const InitFlags capabilities{from_libfuse_caps(conn->capable_ext)};
+    // Without a handshake (unit tests that build a fuse_conn_info by hand) the
+    // libfuse3 set, translated, stands in for the kernel's word.
+    const uint64_t raw = kernel_init_flags.load(std::memory_order_acquire);
+    const InitFlags capabilities{
+        raw != 0 ? raw : from_libfuse_caps(conn->capable_ext)};
     const Version abi{conn->proto_major, conn->proto_minor};
     return KernelConfig(capabilities, conn->max_readahead, abi);
 }
@@ -1160,6 +1165,10 @@ KernelConfig kernel_config_impl(const struct fuse_conn_info *conn) {
 // The INIT reply: the flags the filesystem requested, and the limits it set
 // (fuser session.rs 429-473). Exported (fuse.hpp): the session applies it too.
 } // namespace
+
+void set_kernel_init_flags(uint64_t flags) {
+    kernel_init_flags.store(flags, std::memory_order_release);
+}
 
 KernelConfig kernel_config_of(const struct fuse_conn_info *conn) { return kernel_config_impl(conn); }
 

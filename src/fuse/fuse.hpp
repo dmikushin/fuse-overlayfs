@@ -1230,6 +1230,13 @@ std::shared_ptr<void> adapter_state_new(Filesystem *fs, SessionACL acl);
 // capability bits libfuse3 understands (fuse_common.h FUSE_CAP_*) translated to
 // and from the kernel's (fuse.hpp InitFlags).
 KernelConfig kernel_config_of(const struct fuse_conn_info *conn);
+// fuse.cpp: the kernel's raw capability word (struct fuse_init_in
+// flags | flags2 << 32), parsed from the FUSE_INIT request by the session's
+// handshake before libfuse3 processes it. init() and the capability log are
+// fuser's, and fuser answers from the kernel's bits (request.rs 982-990), not
+// from libfuse3's FUSE_CAP_* set, which has no name for BIG_WRITES, MAX_PAGES
+// and the extended bits it does not model.
+void set_kernel_init_flags(uint64_t flags);
 void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg);
 uint64_t to_libfuse_caps(uint64_t kernel_bits);
 uint64_t from_libfuse_caps(uint64_t libfuse_bits);
