@@ -4,30 +4,59 @@
 
 This is a FUSE filesystem backing containers. A crash makes the filesystem unreachable and blocks the container permanently. **The process must never panic or abort.**
 
-- All errors must be handled and reported via FUSE error replies, never via `unwrap()`, `expect()`, or `panic!()`.
+- All errors must be handled and reported via FUSE error replies, never via an exception, `abort()` or an assertion in product code.
+- Use `std::expected<T, E>` for anything that can fail; the code does not throw, and the FUSE dispatch layer catches `...` and replies `EIO` as a last resort.
 - Use `reply.error(errno)` to report failures to the kernel.
 - All file accesses on the data directories must be done in a safe manner, using `openat2()` or equivalent.
 
-## No `unsafe` outside `src/sys/`
+## No syscalls outside `src/sys/`
 
-All `unsafe` code must live in `src/sys/` modules (`sys::fs`, `sys::io`, `sys::openat2`, `sys::xattr`, etc.). The rest of the codebase (`overlay.rs`, `copyup.rs`, `node.rs`, `layer.rs`, etc.) must be safe Rust only. If you need a new syscall or libc call, add a safe wrapper in the appropriate `src/sys/` module.
+Every call into libc and every syscall lives in `src/sys/` (`sys::fs`, `sys::io`, `sys::openat2`, `sys::xattr`, `sys::dir`, `sys::process`, `sys::stdfs`, ...). The rest of the code (`overlay/`, `copyup`, `node`, `layer`, ...) is written against those wrappers only. If you need a new syscall, add a wrapper in the matching `src/sys/` module.
 
 ## No regressions
 
 - All existing tests must pass before and after any change.
 - Do not remove or weaken existing tests.
-- New functionality should include tests.
 
 ## No warnings
 
-The code must compile with zero warnings. Fix warnings immediately — do not suppress them with `#[allow(...)]` unless there is a documented reason.  Always run `cargo fmt` before committing.
+The code must compile with zero warnings under `-Wall -Wextra`. Fix warnings immediately — do not suppress them, except a compiler false positive with a scoped `#pragma GCC diagnostic` around the single statement, a comment naming the compiler version and the reason, and no global suppression.
+
+Format with the repository `.clang-format` (`clang-format -i <file>`) before committing.
 
 ## Build and test commands
 
 ```sh
-# Build
-CARGO_HOME=.cargo cargo build --release
+# Configure and build (Ninja, RelWithDebInfo, C++23; build directory build/)
+cmake --preset default
+cmake --build --preset default
 
-# Run tests
-CARGO_HOME=.cargo cargo test --release
+# Run the unit tests (one GoogleTest binary per tests/unit/*.cpp)
+ctest --preset default
+
+# Every header of src/ must compile on its own and all of them together
+cmake --build build --target all_headers
+
+# Warnings as errors, the configuration the final gate uses
+cmake --preset default -DOVL_WERROR=ON
+
+# Shell tests against the reference binary (parity), one mode at a time
+tests/run-parity.sh -j 8 --label build build/fuse-overlayfs
+tests/run-parity.sh --ns -j 8 --label build-ns build/fuse-overlayfs
 ```
+
+`make` keeps working: `make build`, `make unit-test`, `make headers`, `make parity`, `make parity-ns`, `make install`, `make clean`.
+
+## Known deviations from the Rust implementation
+
+Four fields of the INIT reply are forced by libfuse3 and cannot match fuser's
+without replacing libfuse3 with a fuser-protocol port. They are documented in
+README.md and are the only known differences; do not "fix" them by guessing, and
+do not make the capability or INIT-reply comparison gates pass by weakening
+them — `tools/caps-diff.sh` and `tools/init-reply-diff.sh` compare against the
+Rust binary and print these four as KNOWN.
+
+Passthrough has been verified as root by the project owner: with the daemon
+running as root the kernel serves reads through the backing file and the daemon
+sees none of them; unprivileged, the kernel refuses the backing and the daemon
+serves the I/O itself, as the Rust binary does.

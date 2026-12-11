@@ -1,0 +1,14 @@
+# Context for Containerfile.alpine.
+#
+# build/ and build-asan/ hold configured CMake trees whose CMakeCache.txt names
+# an absolute source path; copied into the image they make the configure step
+# fail with "The current CMakeCache.txt directory ... is different than the
+# directory" (measured: podman build failed exactly there before this file
+# existed). They are also 260 MB and 1.3 GB of object files that have no
+# business in a build context - measured: with only build/ excluded, the COPY
+# step alone ran for minutes on build-asan/.
+build/
+build-asan/
+target/
+.cargo/
+.git/

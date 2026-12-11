@@ -1,4 +1,4 @@
-name: Rust Test
+name: C++ Test
 
 on: [push, pull_request]
 
@@ -8,40 +8,31 @@ jobs:
     steps:
     - name: checkout
       uses: actions/checkout@v4
-
-    - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
       with:
-        components: clippy, rustfmt
+        submodules: recursive
 
-    - name: Cache cargo
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-cargo-
+    - name: Install build dependencies
+      run: |
+        sudo apt-get update -q -y
+        sudo apt-get install -q -y cmake ninja-build g++ pkg-config libfuse3-dev ccache
 
-    - name: Check formatting
-      run: cargo fmt --check
-
-    - name: Clippy
-      run: cargo clippy --release -- -D warnings
+    - name: Configure
+      run: cmake --preset default
 
     - name: Build
-      run: cargo build --release
+      run: cmake --build --preset default
 
     - name: Unit tests
-      run: cargo test --release
+      run: ctest --preset default
+
+    - name: Every header compiles alone and together
+      run: cmake --build build --target all_headers
 
     - name: Archive build artifacts
       uses: actions/upload-artifact@v4
       with:
         name: fuse-overlayfs-x86_64
-        path: target/release/fuse-overlayfs
+        path: build/fuse-overlayfs
 
   integration-test:
     needs: build
@@ -117,45 +108,8 @@ jobs:
           ;;
         esac
 
-  cross-build:
-    runs-on: ubuntu-latest
-    name: Cross-build ${{ matrix.target }}
-    strategy:
-      matrix:
-        include:
-          - target: aarch64-unknown-linux-gnu
-            arch: aarch64
-          - target: armv7-unknown-linux-gnueabihf
-            arch: armv7l
-          - target: s390x-unknown-linux-gnu
-            arch: s390x
-          - target: powerpc64le-unknown-linux-gnu
-            arch: ppc64le
-          - target: riscv64gc-unknown-linux-gnu
-            arch: riscv64
-    steps:
-    - name: checkout
-      uses: actions/checkout@v4
-
-    - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        targets: ${{ matrix.target }}
-
-    - name: Install cross
-      run: cargo install cross --git https://github.com/cross-rs/cross --tag v0.2.5
-
-    - name: Cross-build
-      run: cross build --release --target ${{ matrix.target }}
-
-    - name: Archive build artifacts
-      uses: actions/upload-artifact@v4
-      with:
-        name: fuse-overlayfs-${{ matrix.arch }}
-        path: target/${{ matrix.target }}/release/fuse-overlayfs
-
   release:
-    needs: [build, cross-build]
+    needs: [build]
     runs-on: ubuntu-latest
     steps:
     - name: checkout
@@ -172,10 +126,8 @@ jobs:
     - name: Create release artifacts
       run: |
         mkdir -p /tmp/release
-        for arch in x86_64 aarch64 armv7l s390x ppc64le riscv64; do
-          cp "/tmp/artifacts/fuse-overlayfs-${arch}/fuse-overlayfs" "/tmp/release/fuse-overlayfs-${arch}"
-          chmod +x "/tmp/release/fuse-overlayfs-${arch}"
-        done
+        cp "/tmp/artifacts/fuse-overlayfs-x86_64/fuse-overlayfs" "/tmp/release/fuse-overlayfs-x86_64"
+        chmod +x "/tmp/release/fuse-overlayfs-x86_64"
         echo "$(git log -1 --pretty=%ct)" > /tmp/release/SOURCE_DATE_EPOCH
 
     - name: SHA256SUMS
