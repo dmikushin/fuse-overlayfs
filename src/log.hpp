@@ -4,6 +4,16 @@
 //
 // main.rs has two configurations; both are reproduced here byte for byte:
 //
+// Measured on the oracle binary (04ca1ff), which is the ground truth for both
+// configurations:
+//   FUSE_OVERLAYFS_DEBUG_LOG=/.../probe.log oracle/fuse-overlayfs
+//       -o lowerdir=/nonexistent-lower /nonexistent-mnt
+//   -> "[2026-12-11T10:33:42Z WARN  fuse_overlayfs::direct] cannot resolve ..."
+//      "[2026-12-11T10:33:42Z ERROR fuse_overlayfs] failed to load lower ..."
+// i.e. the debug log DOES carry the env_logger default prefix (timestamp,
+// 5-column level, module path), and main.rs:112-120's custom format is the
+// "fuse-overlayfs: message" one.
+//
 // 1. FUSE_OVERLAYFS_DEBUG_LOG set: level Debug, env_logger default format with
 //    the file as the sink:
 //        [2026-12-01T10:11:12Z DEBUG fuse_overlayfs::layer] message
