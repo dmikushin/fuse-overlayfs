@@ -494,9 +494,14 @@ void OverlayFs::releasedir(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*
     const uint64_t fh_u64 = static_cast<uint64_t>(fh);
     LOG_DEBUG("releasedir(fh={})", fh_u64);
     // C++: `self.open_dirs.write().remove(&fh).is_some()` -- erase() returns
-    // how many entries it removed.
-    std::lock_guard<std::mutex> dirs(this->open_dirs_mutex);
-    if (this->open_dirs.erase(fh_u64) > 0) {
+    // how many entries it removed, and Rust drops the lock the condition took
+    // before the block runs, so the scope ends here.
+    bool had_dir = false;
+    {
+        std::lock_guard<std::mutex> dirs(this->open_dirs_mutex);
+        had_dir = this->open_dirs.erase(fh_u64) > 0;
+    }
+    if (had_dir) {
         this->busy.closed();
     }
     reply.ok();
