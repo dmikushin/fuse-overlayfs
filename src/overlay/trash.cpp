@@ -366,71 +366,9 @@ void trash_consume_expired(std::string_view trash, TrashEntries& entries) {
     }
 }
 
-/// Rust split(|b| *b == b'/').filter(|c| !c.is_empty()).
-static std::vector<std::string_view> slash_components(std::string_view p) {
-    std::vector<std::string_view> out;
-    std::size_t i = 0;
-    while (i <= p.size()) {
-        std::size_t j = p.find('/', i);
-        if (j == std::string_view::npos) {
-            j = p.size();
-        }
-        if (j > i) {
-            out.push_back(p.substr(i, j - i));
-        }
-        i = j + 1;
-    }
-    return out;
-}
+// C++: protect_match and protect_walk (overlay.rs 6036-6080) live in src/overlay/trash_git.cpp
+// (trashgit, overlay.rs 5962-6661); this file only calls them.
 
-/// How PATH (relative, '/'-separated) stands to PATTERNS (each
-/// '/'-separated; a component `*` matches one name, `**` one or more).
-ProtectState protect_match(const std::vector<std::string>& patterns, std::string_view path) {
-    const std::vector<std::string_view> comps = slash_components(path);
-    ProtectState best = ProtectState::Free;
-    for (const std::string& p : patterns) {
-        const std::vector<std::string_view> pat = slash_components(p);
-        switch (protect_walk(pat, comps)) {
-        case ProtectState::Protected:
-            return ProtectState::Protected;
-        case ProtectState::OnWay:
-            best = ProtectState::OnWay;
-            break;
-        case ProtectState::Free:
-            break;
-        }
-    }
-    return best;
-}
-
-ProtectState protect_walk(const std::vector<std::string_view>& pat,
-                          const std::vector<std::string_view>& path) {
-    if (pat.empty()) {
-        return ProtectState::Protected; // the pattern matched a prefix of PATH
-    }
-    if (path.empty()) {
-        return ProtectState::OnWay;
-    }
-    if (pat[0] == "**") {
-        const ProtectState a =
-            protect_walk(std::vector<std::string_view>(pat.begin() + 1, pat.end()),
-                         std::vector<std::string_view>(path.begin() + 1, path.end()));
-        if (a == ProtectState::Protected) {
-            return a;
-        }
-        const ProtectState b =
-            protect_walk(pat, std::vector<std::string_view>(path.begin() + 1, path.end()));
-        if (b == ProtectState::Protected || a == ProtectState::OnWay) {
-            return b == ProtectState::Protected ? b : ProtectState::OnWay;
-        }
-        return b;
-    }
-    if (pat[0] == "*" || pat[0] == path[0]) {
-        return protect_walk(std::vector<std::string_view>(pat.begin() + 1, pat.end()),
-                            std::vector<std::string_view>(path.begin() + 1, path.end()));
-    }
-    return ProtectState::Free;
-}
 
 // ---------------------------------------------------------------------------------------------
 // OverlayFs methods (overlay.rs 519-1027). C++: in namespace ovl until ovcore's overlay.hpp lands;

@@ -137,41 +137,6 @@ TEST(OverlayTrash, gitdir_inside_mount_lexically) {
 }
 
 
-namespace {
-
-/// The protect= walker (overlay.rs 6036-6080): literal names protect themselves and everything
-/// below them, `*` one name, `**` one or more names.
-ProtectState st(const std::vector<std::string> &pats, std::string_view path) {
-    return protect_match(pats, path);
-}
-
-TEST(OverlayTrashProtect, literal_and_below) {
-    const std::vector<std::string> p{"keep"};
-    ASSERT_EQ(st(p, "keep"), ProtectState::Protected);
-    ASSERT_EQ(st(p, "keep/x"), ProtectState::Protected);
-    ASSERT_EQ(st(p, "keep/x/y"), ProtectState::Protected);
-    ASSERT_EQ(st(p, "other"), ProtectState::Free);
-    ASSERT_EQ(st(p, "keepx"), ProtectState::Free);
-    // A directory on the way to a deeper pattern.
-    const std::vector<std::string> q{"modules/a/config"};
-    ASSERT_EQ(st(q, "modules"), ProtectState::OnWay);
-    ASSERT_EQ(st(q, "modules/a"), ProtectState::OnWay);
-    ASSERT_EQ(st(q, "modules/a/config"), ProtectState::Protected);
-    ASSERT_EQ(st(q, "refs"), ProtectState::Free);
-}
-
-TEST(OverlayTrashProtect, wildcards) {
-    const std::vector<std::string> p{"modules/**/config"};
-    ASSERT_EQ(st(p, "modules/a/config"), ProtectState::Protected);
-    ASSERT_EQ(st(p, "modules/a/b/config"), ProtectState::Protected);
-    ASSERT_EQ(st(p, "modules/config"), ProtectState::OnWay);
-    ASSERT_EQ(st(p, "modules/a/b"), ProtectState::OnWay);
-    ASSERT_EQ(st(p, "refs/a/config"), ProtectState::Free);
-    ASSERT_EQ(st({"worktrees/*/gitdir"}, "worktrees/w/gitdir"), ProtectState::Protected);
-    ASSERT_EQ(st({"worktrees/*/gitdir"}, "worktrees/w/x/gitdir"), ProtectState::Free);
-}
-
-} // namespace
-
+// C++: protect_match/protect_walk tests are trashgit's (overlay.rs 6036-6080 is their range).
 
 } // namespace ovl
