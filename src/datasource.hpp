@@ -88,13 +88,14 @@ public:
                                                        mode_t mode) const = 0;
 
     /// List extended attributes.
-    // C++: `buf: &mut [u8]` -> std::span<char> (writable byte buffer).
+    // C++: `buf: &mut [u8]` -> std::span<uint8_t> (writable byte buffer, the
+    // same shape sys::xattr takes).
     virtual std::expected<size_t, FsError> listxattr(std::string_view path,
-                                                     std::span<char> buf) const = 0;
+                                                     std::span<uint8_t> buf) const = 0;
 
     /// Get an extended attribute value.
     virtual std::expected<size_t, FsError> getxattr(std::string_view path, std::string_view name,
-                                                    std::span<char> buf) const = 0;
+                                                    std::span<uint8_t> buf) const = 0;
 
     /// Read a symbolic link.
     virtual std::expected<std::string, FsError> readlinkat(std::string_view path) const = 0;
