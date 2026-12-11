@@ -44,6 +44,7 @@
 #include "fuse/fuse.hpp"
 #include "layer.hpp"
 #include "log.hpp"
+#include "main.hpp"
 #include "node.hpp"
 #include "overlay.hpp"
 #include "quota.hpp"
@@ -170,16 +171,6 @@ void check_writeable_proc();
 std::expected<void, std::string> wait_session_join(ovl::fuse::BackgroundSession &bg);
 
 } // namespace
-
-/// Rust: build_fuse_mount_options(options: &[String]) -> (Vec<MountOption>, SessionACL),
-/// a function of the crate root. C++: namespace ovl::main, exported (not in
-/// an anonymous namespace) so that the Rust #[test] that calls it can live in
-/// tests/unit/main_test.cpp, which links src/main.cpp's non-main functions
-/// (see that file).
-namespace ovl::main {
-std::pair<std::vector<fuse::MountOption>, fuse::SessionACL>
-build_fuse_mount_options(const std::vector<std::string> &options);
-} // namespace ovl::main
 
 int main(int argc, char **argv) {
     // Rust: the std runtime ignores SIGPIPE at process start (lang_start calls
@@ -490,57 +481,6 @@ std::expected<void, std::string> wait_session_join(ovl::fuse::BackgroundSession 
 }
 
 } // namespace
-
-namespace ovl::main {
-
-std::pair<std::vector<fuse::MountOption>, fuse::SessionACL>
-build_fuse_mount_options(const std::vector<std::string> &options) {
-    using fuse::MountOption;
-    using fuse::SessionACL;
-    std::vector<MountOption> fuse_options{MountOption::FSName(std::string("fuse-overlayfs"))};
-    SessionACL acl = SessionACL::Owner;
-
-    for (const std::string &opt : options) {
-        if (opt == "default_permissions") {
-            fuse_options.push_back(MountOption::DefaultPermissions);
-        } else if (opt == "allow_other") {
-            acl = SessionACL::All;
-        } else if (opt == "allow_root") {
-            acl = SessionACL::RootAndOwner;
-        } else if (opt == "auto_unmount") {
-            fuse_options.push_back(MountOption::AutoUnmount);
-        } else if (opt == "ro") {
-            fuse_options.push_back(MountOption::RO);
-        } else if (opt == "suid") {
-            fuse_options.push_back(MountOption::Suid);
-        } else if (opt == "nosuid") {
-            fuse_options.push_back(MountOption::NoSuid);
-        } else if (opt == "dev") {
-            fuse_options.push_back(MountOption::Dev);
-        } else if (opt == "nodev") {
-            fuse_options.push_back(MountOption::NoDev);
-        } else if (opt == "exec") {
-            fuse_options.push_back(MountOption::Exec);
-        } else if (opt == "noexec") {
-            fuse_options.push_back(MountOption::NoExec);
-        } else if (opt == "atime") {
-            fuse_options.push_back(MountOption::Atime);
-        } else if (opt == "noatime") {
-            fuse_options.push_back(MountOption::NoAtime);
-        } else if (opt == "diratime" || opt == "nodiratime" || opt == "debug") {
-            fuse_options.push_back(MountOption::CUSTOM(opt));
-        } else if (opt.starts_with("max_write=")) {
-            fuse_options.push_back(MountOption::CUSTOM(opt));
-        } else if (opt.starts_with("fsname=")) {
-            // Already set FSName above, skip duplicate
-        } else {
-            fuse_options.push_back(MountOption::CUSTOM(opt));
-        }
-    }
-    return {fuse_options, acl};
-}
-
-} // namespace ovl::main
 
 namespace {
 
