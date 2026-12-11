@@ -999,10 +999,103 @@ void dispatch(fuse_req_t req, Fn fn, const RequestScope *scope = nullptr, bool a
 // KernelConfig <-> fuse_conn_info (fuser lib.rs 208-392, session.rs 412-473)
 // ---------------------------------------------------------------------------
 
+// C++ deviation: libfuse3 names a capability in a different bit than the
+// kernel does (fuse_common.h FUSE_CAP_* against linux/fuse.h FUSE_*):
+// HANDLE_KILLPRIV 20 vs 19, POSIX_ACL 19 vs 20, HANDLE_KILLPRIV_V2 21 vs 28,
+// and PASSTHROUGH 29 vs 37 (the extended block). The InitFlags bits are the
+// kernel's (the ABI), so each capability is translated here for
+// conn->capable_ext and conn->want_ext. Measured on 7.2: capable_ext =
+// 7fbfffdb has PASSTHROUGH at 1 << 29, not at 1 << 37, which is why every
+// check of an extended capability said "not supported by kernel". Capabilities
+// libfuse3 does not hand out at all cannot be mapped: FUSE_NO_EXPORT_SUPPORT
+// (the kernel's 1 << 38, libfuse3's 1 << 30) never appeared in capable_ext, so
+// add_capabilities(FUSE_NO_EXPORT_SUPPORT) is refused here, as if the kernel
+// lacked it. Not measured whether the kernel then declines nfs filehandles.
+uint64_t to_libfuse_caps(uint64_t kernel_bits) {
+    struct {
+        uint64_t kernel;
+        uint64_t libfuse;
+    } const map[] = {
+        {InitFlags::FUSE_POSIX_LOCKS_.bits(), FUSE_CAP_POSIX_LOCKS},
+        {InitFlags::FUSE_ATOMIC_O_TRUNC_.bits(), FUSE_CAP_ATOMIC_O_TRUNC},
+        {InitFlags::FUSE_EXPORT_SUPPORT_.bits(), FUSE_CAP_EXPORT_SUPPORT},
+        {InitFlags::FUSE_DONT_MASK_.bits(), FUSE_CAP_DONT_MASK},
+        {InitFlags::FUSE_SPLICE_WRITE_.bits(), FUSE_CAP_SPLICE_WRITE},
+        {InitFlags::FUSE_SPLICE_MOVE_.bits(), FUSE_CAP_SPLICE_MOVE},
+        {InitFlags::FUSE_SPLICE_READ_.bits(), FUSE_CAP_SPLICE_READ},
+        {InitFlags::FUSE_FLOCK_LOCKS_.bits(), FUSE_CAP_FLOCK_LOCKS},
+        {InitFlags::FUSE_HAS_IOCTL_DIR_.bits(), FUSE_CAP_IOCTL_DIR},
+        {InitFlags::FUSE_AUTO_INVAL_DATA_.bits(), FUSE_CAP_AUTO_INVAL_DATA},
+        {InitFlags::FUSE_DO_READDIRPLUS_.bits(), FUSE_CAP_READDIRPLUS},
+        {InitFlags::FUSE_READDIRPLUS_AUTO_.bits(), FUSE_CAP_READDIRPLUS_AUTO},
+        {InitFlags::FUSE_ASYNC_DIO_.bits(), FUSE_CAP_ASYNC_DIO},
+        {InitFlags::FUSE_WRITEBACK_CACHE_.bits(), FUSE_CAP_WRITEBACK_CACHE},
+        {InitFlags::FUSE_NO_OPEN_SUPPORT_.bits(), FUSE_CAP_NO_OPEN_SUPPORT},
+        {InitFlags::FUSE_PARALLEL_DIROPS_.bits(), FUSE_CAP_PARALLEL_DIROPS},
+        {InitFlags::FUSE_HANDLE_KILLPRIV_.bits(), FUSE_CAP_HANDLE_KILLPRIV},
+        {InitFlags::FUSE_POSIX_ACL_.bits(), FUSE_CAP_POSIX_ACL},
+        {InitFlags::FUSE_CACHE_SYMLINKS_.bits(), FUSE_CAP_CACHE_SYMLINKS},
+        {InitFlags::FUSE_NO_OPENDIR_SUPPORT_.bits(), FUSE_CAP_NO_OPENDIR_SUPPORT},
+        {InitFlags::FUSE_EXPLICIT_INVAL_DATA_.bits(), FUSE_CAP_EXPLICIT_INVAL_DATA},
+        {InitFlags::FUSE_SETXATTR_EXT_.bits(), FUSE_CAP_SETXATTR_EXT},
+        {InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP_.bits(), FUSE_CAP_DIRECT_IO_ALLOW_MMAP},
+        {InitFlags::FUSE_HANDLE_KILLPRIV_V2_.bits(), FUSE_CAP_HANDLE_KILLPRIV_V2},
+        {InitFlags::FUSE_PASSTHROUGH_.bits(), FUSE_CAP_PASSTHROUGH},
+    };
+    uint64_t out = 0;
+    for (const auto &pair : map) {
+        if ((kernel_bits & pair.kernel) != 0) {
+            out |= pair.libfuse;
+        }
+    }
+    return out;
+}
+
+// The inverse: the kernel bits of a libfuse3 capability set.
+uint64_t from_libfuse_caps(uint64_t libfuse_bits) {
+    struct {
+        uint64_t kernel;
+        uint64_t libfuse;
+    } const map[] = {
+        {InitFlags::FUSE_POSIX_LOCKS_.bits(), FUSE_CAP_POSIX_LOCKS},
+        {InitFlags::FUSE_ATOMIC_O_TRUNC_.bits(), FUSE_CAP_ATOMIC_O_TRUNC},
+        {InitFlags::FUSE_EXPORT_SUPPORT_.bits(), FUSE_CAP_EXPORT_SUPPORT},
+        {InitFlags::FUSE_DONT_MASK_.bits(), FUSE_CAP_DONT_MASK},
+        {InitFlags::FUSE_SPLICE_WRITE_.bits(), FUSE_CAP_SPLICE_WRITE},
+        {InitFlags::FUSE_SPLICE_MOVE_.bits(), FUSE_CAP_SPLICE_MOVE},
+        {InitFlags::FUSE_SPLICE_READ_.bits(), FUSE_CAP_SPLICE_READ},
+        {InitFlags::FUSE_FLOCK_LOCKS_.bits(), FUSE_CAP_FLOCK_LOCKS},
+        {InitFlags::FUSE_HAS_IOCTL_DIR_.bits(), FUSE_CAP_IOCTL_DIR},
+        {InitFlags::FUSE_AUTO_INVAL_DATA_.bits(), FUSE_CAP_AUTO_INVAL_DATA},
+        {InitFlags::FUSE_DO_READDIRPLUS_.bits(), FUSE_CAP_READDIRPLUS},
+        {InitFlags::FUSE_READDIRPLUS_AUTO_.bits(), FUSE_CAP_READDIRPLUS_AUTO},
+        {InitFlags::FUSE_ASYNC_DIO_.bits(), FUSE_CAP_ASYNC_DIO},
+        {InitFlags::FUSE_WRITEBACK_CACHE_.bits(), FUSE_CAP_WRITEBACK_CACHE},
+        {InitFlags::FUSE_NO_OPEN_SUPPORT_.bits(), FUSE_CAP_NO_OPEN_SUPPORT},
+        {InitFlags::FUSE_PARALLEL_DIROPS_.bits(), FUSE_CAP_PARALLEL_DIROPS},
+        {InitFlags::FUSE_HANDLE_KILLPRIV_.bits(), FUSE_CAP_HANDLE_KILLPRIV},
+        {InitFlags::FUSE_POSIX_ACL_.bits(), FUSE_CAP_POSIX_ACL},
+        {InitFlags::FUSE_CACHE_SYMLINKS_.bits(), FUSE_CAP_CACHE_SYMLINKS},
+        {InitFlags::FUSE_NO_OPENDIR_SUPPORT_.bits(), FUSE_CAP_NO_OPENDIR_SUPPORT},
+        {InitFlags::FUSE_EXPLICIT_INVAL_DATA_.bits(), FUSE_CAP_EXPLICIT_INVAL_DATA},
+        {InitFlags::FUSE_SETXATTR_EXT_.bits(), FUSE_CAP_SETXATTR_EXT},
+        {InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP_.bits(), FUSE_CAP_DIRECT_IO_ALLOW_MMAP},
+        {InitFlags::FUSE_HANDLE_KILLPRIV_V2_.bits(), FUSE_CAP_HANDLE_KILLPRIV_V2},
+        {InitFlags::FUSE_PASSTHROUGH_.bits(), FUSE_CAP_PASSTHROUGH},
+    };
+    uint64_t out = 0;
+    for (const auto &pair : map) {
+        if ((libfuse_bits & pair.libfuse) != 0) {
+            out |= pair.kernel;
+        }
+    }
+    return out;
+}
+
 KernelConfig kernel_config_of(const struct fuse_conn_info *conn) {
     // fuser session.rs 412: the kernel's capabilities, its max_readahead and
     // the protocol version it reported.
-    const InitFlags capabilities{conn->capable_ext};
+    const InitFlags capabilities{from_libfuse_caps(conn->capable_ext)};
     const Version abi{conn->proto_major, conn->proto_minor};
     return KernelConfig(capabilities, conn->max_readahead, abi);
 }
@@ -1012,14 +1105,13 @@ KernelConfig kernel_config_of(const struct fuse_conn_info *conn) {
 void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg) {
     // add_capabilities refuses what the kernel does not offer, so requested is
     // a subset of the kernel's capabilities.
-    // fuser writes the whole requested set into want_ext. C++ deviation:
-    // FUSE_BIG_WRITES (1 << 5) is dropped, because it has no FUSE_CAP_ name in
-    // libfuse3 3.18, whose init check refuses any want_ext bit it cannot name
-    // ("unknown connection 'want' flags: 0x20") and aborts the mount with
-    // EPROTO (measured: same kernel, same mount, mask present -> mount fails,
-    // absent -> mount serves). The bit only told the kernel it may send writes
-    // over 4k, which the kernel grants on max_write alone.
-    conn->want_ext = cfg.requested().bits() & ~InitFlags::FUSE_BIG_WRITES_.bits();
+    // fuser writes the whole requested set into want_ext (session.rs 469).
+    // Through libfuse3 it goes in libfuse3's bit numbers, and only the
+    // capabilities libfuse3 has a name for: an unnamed bit (FUSE_BIG_WRITES,
+    // 1 << 5) made libfuse3 answer "unknown connection 'want' flags: 0x20" and
+    // the mount failed with EPROTO (measured, 3.18). BIG_WRITES only told the
+    // kernel it may send writes over 4k, which max_write grants as well.
+    conn->want_ext = to_libfuse_caps(cfg.requested().bits());
     conn->max_readahead = cfg.max_readahead();
     conn->max_write = cfg.max_write();
     conn->max_background = cfg.max_background();
@@ -2129,4 +2221,13 @@ const InitFlags InitFlags::FUSE_REQUEST_TIMEOUT_{4398046511104ULL};
 
 const TimeOrNow TimeOrNow::Now{};
 const TimeOrNow::NowTag TimeOrNow::SpecificTime{};
+// Test hooks (fuse_adapter_test.cpp): the capability translation between the
+// kernel's and libfuse3's bit numbers. They only forward; the adapter uses the
+// same two functions.
+KernelConfig kernel_config_for_test(struct fuse_conn_info *conn) { return kernel_config_of(conn); }
+
+void apply_kernel_config_for_test(struct fuse_conn_info *conn, const KernelConfig &cfg) {
+    apply_kernel_config(conn, cfg);
+}
+
 } // namespace ovl::fuse
