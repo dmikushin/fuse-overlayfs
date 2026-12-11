@@ -25,11 +25,16 @@ namespace ovl {
 
 // FUSE mount options that are passed through to the kernel.
 const char *const FUSE_PASSTHROUGH_OPTS[21] = {
-    "allow_root",          "default_permissions", "allow_other",  "auto_unmount",
-    "suid",                "nosuid",              "dev",          "nodev",
-    "exec",                "noexec",              "atime",        "noatime",
-    "diratime",            "nodiratime",          "splice_write", "splice_read",
-    "splice_move",         "kernel_cache",        "max_write",    "ro",
+    "allow_root",   "default_permissions",
+    "allow_other",  "auto_unmount",
+    "suid",         "nosuid",
+    "dev",          "nodev",
+    "exec",         "noexec",
+    "atime",        "noatime",
+    "diratime",     "nodiratime",
+    "splice_write", "splice_read",
+    "splice_move",  "kernel_cache",
+    "max_write",    "ro",
     "rw",
 };
 
@@ -104,10 +109,22 @@ std::optional<double> parse_f64(std::string_view s) {
         return negative ? -std::numeric_limits<double>::infinity()
                         : std::numeric_limits<double>::infinity();
     };
-    if (t == "inf" || t == "infinity") {
+    // f64::from_str compares the words with eq_ignore_ascii_case (measured:
+    // logs/rustharness/nan.rs accepts "NAN", "Inf", "INFINITY", "-nan").
+    const auto lower = [](std::string_view w) {
+        std::string out(w);
+        for (char &ch : out) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        return out;
+    };
+    const std::string word = lower(t);
+    if (word == "inf" || word == "infinity") {
         return saturate();
     }
-    if (t == "NaN") {
+    if (word == "nan") {
         return std::numeric_limits<double>::quiet_NaN();
     }
     size_t i = 0;

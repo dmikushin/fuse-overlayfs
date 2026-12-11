@@ -81,6 +81,12 @@ void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen
     const bool needs_write = (flags_raw & (O_APPEND | O_RDWR | O_WRONLY | O_CREAT | O_TRUNC)) != 0;
 
     // FAST PATH: read lock when no copy-up is needed (read-only or already on upper).
+    // C++: Rust `drop(inner)` (overlay.rs 4097) runs before the reply; a C++
+    // guard unlocks only at scope exit, so the work of the fast path is done in
+    // the scope below and the reply follows it (no truncation of controls).
+    std::shared_ptr<sys::UniqueFd> fast_fd;
+    bool fast_go = false;
+    bool fast_may_passthrough = false;
     {
         auto inner = this->inner.read();
         auto node_id = inner->resolve_node(ino);
@@ -111,64 +117,67 @@ void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen
                 bail(Errno::from_i32(opened.error().err));
                 return;
             }
-            std::shared_ptr<sys::UniqueFd> owned_fd =
-                std::make_shared<sys::UniqueFd>(std::move(*opened).into_owned());
-            trunc_release(before, owned_fd->as_raw_fd());
+            fast_fd = std::make_shared<sys::UniqueFd>(std::move(*opened).into_owned());
+            trunc_release(before, fast_fd->as_raw_fd());
             if ((flags_raw & O_TRUNC) != 0) {
                 if (auto nt = notifier_get(this->notifier)) {
                     std::ignore = nt->inval_inode(INodeNo(ino), -1, 0);
                 }
             }
-            const bool may_passthrough = inner->may_passthrough(*node_id);
-            // C++: Rust `drop(inner)` here; the guard of this block releases
-            // the read lock at the return below, after the reply object was
-            // handed over. The adapter sends nothing until the loop calls the
-            // reply, so the kernel sees the same order as in Rust. Flagged to
-            // ovcore in the report.
-            this->reply_open_maybe_passthrough(ino, std::move(owned_fd), may_passthrough, busy,
-                                               std::move(reply));
-            return;
+            fast_may_passthrough = inner->may_passthrough(*node_id);
+            fast_go = true;
         }
+    }
+    if (fast_go) {
+        this->reply_open_maybe_passthrough(ino, std::move(fast_fd), fast_may_passthrough, busy,
+                                           std::move(reply));
+        return;
     }
 
     // SLOW PATH: write lock for copy-up (writable open on a lower-layer file).
-    auto inner = this->inner.write();
+    // C++: Rust `drop(inner)` (overlay.rs 4145) runs before the reply, inside
+    // this function; the body is therefore scoped so that the lock is gone
+    // before reply_open_maybe_passthrough, exactly as in Rust. In Rust a
+    // `bail!` releases nothing (its guard is still in scope at the return);
+    // here the guard is also released at the return, with the same effect.
+    std::shared_ptr<sys::UniqueFd> slow_fd;
+    bool slow_may_passthrough = false;
+    {
+        auto inner = this->inner.write();
 
-    auto node_id = inner->resolve_node(ino);
-    if (!node_id.has_value()) {
-        bail(Errno::from_i32(node_id.error().err));
-        return;
-    }
-
-    if (auto up = inner->get_node_up(*node_id); !up.has_value()) {
-        bail(Errno::from_i32(up.error().err));
-        return;
-    }
-    const std::string path = inner->node_path(*node_id);
-    auto node_layer = inner->node_and_layer(*node_id);
-    if (!node_layer.has_value()) {
-        bail(Errno::from_i32(node_layer.error().err));
-        return;
-    }
-    const OvlLayer *layer = node_layer->second;
-    const std::optional<uint64_t> before = trunc_charge(*layer, path, flags_raw);
-    auto opened = layer->ds->openat(path, open_flags, 0700);
-    if (!opened.has_value()) {
-        bail(Errno::from_i32(opened.error().err));
-        return;
-    }
-    std::shared_ptr<sys::UniqueFd> owned_fd =
-        std::make_shared<sys::UniqueFd>(std::move(*opened).into_owned());
-    trunc_release(before, owned_fd->as_raw_fd());
-    if ((flags_raw & O_TRUNC) != 0) {
-        if (auto nt = notifier_get(this->notifier)) {
-            std::ignore = nt->inval_inode(INodeNo(ino), -1, 0);
+        auto node_id = inner->resolve_node(ino);
+        if (!node_id.has_value()) {
+            bail(Errno::from_i32(node_id.error().err));
+            return;
         }
+
+        if (auto up = inner->get_node_up(*node_id); !up.has_value()) {
+            bail(Errno::from_i32(up.error().err));
+            return;
+        }
+        const std::string path = inner->node_path(*node_id);
+        auto node_layer = inner->node_and_layer(*node_id);
+        if (!node_layer.has_value()) {
+            bail(Errno::from_i32(node_layer.error().err));
+            return;
+        }
+        const OvlLayer *layer = node_layer->second;
+        const std::optional<uint64_t> before = trunc_charge(*layer, path, flags_raw);
+        auto opened = layer->ds->openat(path, open_flags, 0700);
+        if (!opened.has_value()) {
+            bail(Errno::from_i32(opened.error().err));
+            return;
+        }
+        slow_fd = std::make_shared<sys::UniqueFd>(std::move(*opened).into_owned());
+        trunc_release(before, slow_fd->as_raw_fd());
+        if ((flags_raw & O_TRUNC) != 0) {
+            if (auto nt = notifier_get(this->notifier)) {
+                std::ignore = nt->inval_inode(INodeNo(ino), -1, 0);
+            }
+        }
+        slow_may_passthrough = inner->may_passthrough(*node_id);
     }
-    const bool may_passthrough = inner->may_passthrough(*node_id);
-    // C++: Rust `drop(inner)` before the reply; the guard releases at the end
-    // of open() instead (see the fast path).
-    this->reply_open_maybe_passthrough(ino, std::move(owned_fd), may_passthrough, busy,
+    this->reply_open_maybe_passthrough(ino, std::move(slow_fd), slow_may_passthrough, busy,
                                        std::move(reply));
 }
 
@@ -208,7 +217,11 @@ void OverlayFs::write(const Request /*req*/ &, INodeNo /*ino*/, FileHandle fh, u
                       const void *data, size_t data_len, fuse::WriteFlags write_flags,
                       OpenFlags /*flags*/, std::optional<LockOwner> /*lock_owner*/,
                       ReplyWrite reply) {
-    const std::string_view data_view(static_cast<const char *>(data), data_len);
+    // C++: std::string_view(nullptr, 0) is undefined; a zero-length data with a
+    // null pointer is a legal (empty) Rust slice.
+    const std::string_view data_view =
+        data != nullptr ? std::string_view(static_cast<const char *>(data), data_len)
+                        : std::string_view();
     LOG_DEBUG("write(fh={}, offset={}, size={})", static_cast<uint64_t>(fh), offset,
               data_view.size());
     auto fd = this->get_file(fh);
@@ -423,7 +436,10 @@ void OverlayFs::copy_file_range(const Request /*req*/ &, INodeNo /*ino_in*/, Fil
 void OverlayFs::ioctl(const Request /*req*/ &, INodeNo ino, FileHandle fh, IoctlFlags flags,
                       uint32_t cmd, const void *in_data, size_t in_data_len, uint32_t out_size,
                       ReplyIoctl reply) {
-    const std::string_view in_data_view(static_cast<const char *>(in_data), in_data_len);
+    // C++: as in write(): a null pointer with length 0 is a legal empty slice in Rust.
+    const std::string_view in_data_view =
+        in_data != nullptr ? std::string_view(static_cast<const char *>(in_data), in_data_len)
+                           : std::string_view();
     LOG_DEBUG("ioctl(ino={}, fh={}, cmd={})", static_cast<uint64_t>(ino), static_cast<uint64_t>(fh),
               cmd);
 
@@ -443,7 +459,11 @@ void OverlayFs::ioctl(const Request /*req*/ &, INodeNo ino, FileHandle fh, Ioctl
     // C++: `cmd as libc::Ioctl` (libc::Ioctl is c_int on Linux); the sys
     // wrapper takes the c_ulong form of the same bits.
     const int cmd_ioctl = static_cast<int>(cmd);
-    const unsigned long cmd_ulong = static_cast<unsigned long>(cmd_ioctl);
+    // C++: zero-extend the u32 cmd (Rust `cmd as libc::Ioctl` is a c_int, and
+    // libc::ioctl takes it back as c_ulong; sign-extending a cmd with bit 31
+    // set would set the upper half). Measured equivalent by opsxdir
+    // (~/scratch/fuse-overlayfs/cpp-port/ioctl_probe2.c), made explicit here.
+    const unsigned long cmd_ulong = static_cast<unsigned long>(cmd);
     long val = 0;
     const bool is_set = cmd_ioctl == FS_IOC_SETVERSION || cmd_ioctl == FS_IOC_SETFLAGS;
     const bool is_get = cmd_ioctl == FS_IOC_GETVERSION || cmd_ioctl == FS_IOC_GETFLAGS;
