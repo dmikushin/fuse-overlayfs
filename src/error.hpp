@@ -20,7 +20,9 @@ namespace ovl {
 struct FsError {
     int err;
 
-    /// Rust: `FsError::last()` -- the current errno, or EIO when it is unset.
+    /// Rust: `FsError::last()` -- the current errno.  error.rs writes
+    /// `unwrap_or(EIO)`, but that never fires: `io::Error::last_os_error()`
+    /// always carries a code, even 0 (measured on rustc 1.100.1).
     static FsError last();
 
     /// Rust: `FsError(e)` from an explicit errno value.
