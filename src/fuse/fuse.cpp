@@ -1145,12 +1145,14 @@ KernelConfig kernel_config_impl(const struct fuse_conn_info *conn) {
     // fuser session.rs 412: the kernel's capabilities, its max_readahead and
     // the protocol version it reported.
     // Measured at INIT (probe in cb_init, 7.45): conn->capable = capable_ext =
-    // 0x7fbfffdb, the kernel's own flag word. libfuse3 ORs the kernel's low
-    // word in and translates only the kernel's flags2 for the extended part.
-    // The only flag it leaves out is FUSE_INIT_EXT (1 << 30); capabilities()
-    // masks that off as fuser does.
-    const InitFlags capabilities{from_libfuse_caps(conn->capable_ext) |
-                                 static_cast<uint64_t>(conn->capable)};
+    // 0x7fbfffdb, libfuse3's OWN numbering. The kernel's low word only
+    // coincides with libfuse3's names up to a point; ORing conn->capable in
+    // raw produced 0x303fbfffdb, a mask with kernel bits at 1..19 that mean
+    // something else there (measured: FUSE_MAP_ALIGNMENT, FUSE_SUBMOUNTS and
+    // FUSE_BIG_WRITES reported as offered by a kernel that does not offer
+    // them). Only capable_ext, translated to the kernel's bits, is used;
+    // capabilities() drops FUSE_INIT_EXT as fuser does.
+    const InitFlags capabilities{from_libfuse_caps(conn->capable_ext)};
     const Version abi{conn->proto_major, conn->proto_minor};
     return KernelConfig(capabilities, conn->max_readahead, abi);
 }
