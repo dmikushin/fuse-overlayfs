@@ -7,6 +7,7 @@
 // and 1112597 for Debug on OsStr, all identical to Rust.
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -123,13 +124,33 @@ TEST(Util, test_rust_debug_vec_and_option) {
 }
 
 TEST(Util, test_io_error_display_matches_rust) {
-    // rustc: format!("{}", io::Error::from_raw_os_error(n))
-    EXPECT_EQ(ovl::io_error_display(0), "Success (os error 0)");
+    // rustc: format!("{}", io::Error::from_raw_os_error(n)).
+    //
+    // C++: the text is strerror's, and strerror's wording is the C library's, not
+    // Rust's -- rustc with glibc prints "Success" and "Operation not supported",
+    // rustc with musl prints "No error information" and "Not supported" (measured in
+    // alpine:edge with rustc). Rust's Display for an unknown errno is
+    // "Unknown error N", which no strerror produces, so that case keeps its literal
+    // on glibc and takes strerror's text under musl (alpine: "No error information
+    // (os error 9999)", measured). Asserting strerror at run time is therefore the
+    // libc-agnostic form of "matches rustc on this libc"; the literal glibc strings
+    // are pinned as well, so a glibc strerror change is still caught.
+    const int errnos[] = {0, 2, 17, 22, 95};
+    for (const int e : errnos) {
+        EXPECT_EQ(ovl::io_error_display(e),
+                  std::string(::strerror(e)) + " (os error " + std::to_string(e) + ")")
+            << "errno " << e;
+    }
     EXPECT_EQ(ovl::io_error_display(2), "No such file or directory (os error 2)");
+#ifdef __GLIBC__
+    EXPECT_EQ(ovl::io_error_display(0), "Success (os error 0)");
     EXPECT_EQ(ovl::io_error_display(17), "File exists (os error 17)");
     EXPECT_EQ(ovl::io_error_display(22), "Invalid argument (os error 22)");
     EXPECT_EQ(ovl::io_error_display(95), "Operation not supported (os error 95)");
     EXPECT_EQ(ovl::io_error_display(9999), "Unknown error 9999 (os error 9999)");
+#else
+    EXPECT_EQ(ovl::io_error_display(9999), std::string(::strerror(9999)) + " (os error 9999)");
+#endif
 }
 
 TEST(Util, test_rust_octal) {
