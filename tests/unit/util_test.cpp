@@ -124,32 +124,34 @@ TEST(Util, test_rust_debug_vec_and_option) {
 }
 
 TEST(Util, test_io_error_display_matches_rust) {
-    // rustc: format!("{}", io::Error::from_raw_os_error(n)).
-    //
-    // C++: the text is strerror's, and strerror's wording is the C library's, not
-    // Rust's -- rustc with glibc prints "Success" and "Operation not supported",
-    // rustc with musl prints "No error information" and "Not supported" (measured in
-    // alpine:edge with rustc). Rust's Display for an unknown errno is
-    // "Unknown error N", which no strerror produces, so that case keeps its literal
-    // on glibc and takes strerror's text under musl (alpine: "No error information
-    // (os error 9999)", measured). Asserting strerror at run time is therefore the
-    // libc-agnostic form of "matches rustc on this libc"; the literal glibc strings
-    // are pinned as well, so a glibc strerror change is still caught.
-    const int errnos[] = {0, 2, 17, 22, 95};
-    for (const int e : errnos) {
-        EXPECT_EQ(ovl::io_error_display(e),
-                  std::string(::strerror(e)) + " (os error " + std::to_string(e) + ")")
-            << "errno " << e;
+    // Rust: `io::Error::from_raw_os_error(n)` Display is
+    // "<strerror(n)> (os error n)", where the text comes from strerror_r, i.e.
+    // from the HOST libc. glibc says "Success" for errno 0 and "Operation not
+    // supported" for 95; musl says "No error information" and "Not supported".
+    // Both are what the Rust oracle prints on that libc, so the reference here
+    // is this libc's strerror(), not a literal -- a literal would assert the
+    // host instead of the port.
+    for (const int e : {0, 2, 5, 13, 17, 22, 30, 95, 116, 200, 9999, -5}) {
+        const std::string want =
+            std::string(std::strerror(e)) + " (os error " + std::to_string(e) + ")";
+        EXPECT_EQ(ovl::io_error_display(e), want) << "errno " << e;
     }
-    EXPECT_EQ(ovl::io_error_display(2), "No such file or directory (os error 2)");
-#ifdef __GLIBC__
+
+    // The suffix and the errno rendering are the port's own work, so they are
+    // pinned without depending on any libc's text.
+    EXPECT_TRUE(ovl::io_error_display(2).ends_with(" (os error 2)"));
+    EXPECT_TRUE(ovl::io_error_display(9999).ends_with(" (os error 9999)"));
+    EXPECT_TRUE(ovl::io_error_display(-5).ends_with(" (os error -5)"));
+
+#if defined(__GLIBC__)
+    // On glibc these were measured against a rustc binary built here; they are
+    // checked only where the libc is glibc, since the texts are the libc's.
     EXPECT_EQ(ovl::io_error_display(0), "Success (os error 0)");
+    EXPECT_EQ(ovl::io_error_display(2), "No such file or directory (os error 2)");
     EXPECT_EQ(ovl::io_error_display(17), "File exists (os error 17)");
     EXPECT_EQ(ovl::io_error_display(22), "Invalid argument (os error 22)");
     EXPECT_EQ(ovl::io_error_display(95), "Operation not supported (os error 95)");
     EXPECT_EQ(ovl::io_error_display(9999), "Unknown error 9999 (os error 9999)");
-#else
-    EXPECT_EQ(ovl::io_error_display(9999), std::string(::strerror(9999)) + " (os error 9999)");
 #endif
 }
 
