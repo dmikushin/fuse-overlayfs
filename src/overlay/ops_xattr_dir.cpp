@@ -41,6 +41,7 @@ namespace {
 
 // The bytes of a `Vec<u8>` as a string view (paths and names are raw bytes end
 // to end, PLAN.md section 2).
+std::string_view bytes(const std::vector<char> &v) { return std::string_view(v.data(), v.size()); }
 std::string_view bytes(const std::vector<uint8_t> &v) {
     return std::string_view(reinterpret_cast<const char *>(v.data()), v.size());
 }
@@ -151,65 +152,6 @@ std::chrono::nanoseconds duration_from_secs_f64(double secs) {
     return std::chrono::nanoseconds(static_cast<std::chrono::nanoseconds::rep>(nanos));
 }
 
-// Rust `{:?}` of an `OsStr`: a double-quoted string, valid UTF-8 chunks escaped
-// as `str`'s Debug escapes them, invalid bytes as `\xNN` (Rust's Utf8Lossy
-// Debug). Verified byte for byte against Rust 1.96 on 15 names
-// (~/scratch/fuse-overlayfs/cpp-port/probe/oracle.out).
-//
-// C++: a valid non-ASCII character is emitted as itself. Rust escapes the ones
-// that are not printable (categories Cc/Cf/Cs/Co/Cn/Z*, e.g. U+0085 ->
-// "\u{85}"), which needs a Unicode table; leaf owns the Rust-Debug helpers and
-// can carry that table here.
-std::string debug_os_str(std::string_view s) {
-    std::string out;
-    out.push_back('"');
-    size_t i = 0;
-    while (i < s.size()) {
-        const auto c = static_cast<unsigned char>(s[i]);
-        if (c < 0x80) {
-            switch (c) {
-            case '\t':
-                out += "\\t";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '"':
-                out += "\\\"";
-                break;
-            case 0:
-                out += "\\0";
-                break;
-            default:
-                if (c < 0x20 || c == 0x7F) {
-                    out += std::format("\\u{{{:x}}}", static_cast<uint32_t>(c));
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
-            }
-            ++i;
-            continue;
-        }
-        auto ch = decode_utf8(s, i);
-        if (ch) {
-            out.append(s.substr(i, ch->second));
-            i += ch->second;
-        } else {
-            out += std::format("\\x{:02X}", static_cast<uint32_t>(c));
-            ++i;
-        }
-    }
-    out.push_back('"');
-    return out;
-}
-
 } // namespace
 
 void OverlayFs::statfs(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*/,
@@ -223,7 +165,7 @@ void OverlayFs::statfs(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*/,
     const int fd = inner->layers[0].root_fd();
     auto svfs = sys::fstatvfs(fd);
     if (!svfs) {
-        reply.error(fuse::Errno::from_i32(svfs.error().value));
+        reply.error(fuse::Errno::from_i32(svfs.error().err));
         return;
     }
     const unsigned long name_max = svfs->f_namemax > 4 ? svfs->f_namemax - 4 : svfs->f_namemax;
@@ -263,18 +205,18 @@ void OverlayFs::setxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
     auto inner = this->inner.write();
     auto node_id = inner->resolve_node_for_write(ino_u64);
     if (!node_id) {
-        reply.error(fuse::Errno::from_i32(node_id.error().value));
+        reply.error(fuse::Errno::from_i32(node_id.error().err));
         return;
     }
     if (auto up = inner->get_node_up(*node_id); !up) {
-        reply.error(fuse::Errno::from_i32(up.error().value));
+        reply.error(fuse::Errno::from_i32(up.error().err));
         return;
     }
 
     const std::string path = inner->node_path(*node_id);
     auto node_layer = inner->node_and_layer(*node_id);
     if (!node_layer) {
-        reply.error(fuse::Errno::from_i32(node_layer.error().value));
+        reply.error(fuse::Errno::from_i32(node_layer.error().err));
         return;
     }
     const OvlLayer &layer = *node_layer->second;
@@ -288,14 +230,14 @@ void OverlayFs::setxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
     if (r) {
         reply.ok();
     } else {
-        reply.error(fuse::Errno::from_i32(r.error().value));
+        reply.error(fuse::Errno::from_i32(r.error().err));
     }
 }
 
 void OverlayFs::getxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std::string_view name,
                          uint32_t size, fuse::ReplyXattr reply) {
     const uint64_t ino_u64 = static_cast<uint64_t>(ino);
-    LOG_DEBUG("getxattr(ino={}, name={}, size={})", ino_u64, debug_os_str(name), size);
+    LOG_DEBUG("getxattr(ino={}, name={}, size={})", ino_u64, dbg(name), size);
     const auto name_str = os_str_to_str(name);
     if (!name_str) {
         reply.error(fuse::Errno::EINVAL);
@@ -309,13 +251,13 @@ void OverlayFs::getxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
     auto inner = this->inner.read();
     auto node_id = inner->resolve_node(ino_u64);
     if (!node_id) {
-        reply.error(fuse::Errno::from_i32(node_id.error().value));
+        reply.error(fuse::Errno::from_i32(node_id.error().err));
         return;
     }
     const std::string path = inner->node_path(*node_id);
     auto node_layer = inner->node_and_layer(*node_id);
     if (!node_layer) {
-        reply.error(fuse::Errno::from_i32(node_layer.error().value));
+        reply.error(fuse::Errno::from_i32(node_layer.error().err));
         return;
     }
     const OvlLayer &layer = *node_layer->second;
@@ -328,22 +270,22 @@ void OverlayFs::getxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
     }
 
     if (size == 0) {
-        std::vector<uint8_t> buf(65536, 0);
-        auto s = layer.ds->getxattr(path, *encoded, std::span<uint8_t>(buf));
+        std::vector<char> buf(65536, 0);
+        auto s = layer.ds->getxattr(path, *encoded, std::span<char>(buf));
         if (s) {
             reply.size(static_cast<uint32_t>(*s));
         } else {
-            reply.error(fuse::Errno::from_i32(s.error().value));
+            reply.error(fuse::Errno::from_i32(s.error().err));
         }
     } else {
         const size_t alloc_size = std::min(static_cast<size_t>(size), static_cast<size_t>(65536));
-        std::vector<uint8_t> buf(alloc_size, 0);
-        auto s = layer.ds->getxattr(path, *encoded, std::span<uint8_t>(buf));
+        std::vector<char> buf(alloc_size, 0);
+        auto s = layer.ds->getxattr(path, *encoded, std::span<char>(buf));
         if (s) {
             buf.resize(*s);
             reply.data(bytes(buf));
         } else {
-            reply.error(fuse::Errno::from_i32(s.error().value));
+            reply.error(fuse::Errno::from_i32(s.error().err));
         }
     }
 }
@@ -360,23 +302,23 @@ void OverlayFs::listxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, uin
     auto inner = this->inner.read();
     auto node_id = inner->resolve_node(ino_u64);
     if (!node_id) {
-        reply.error(fuse::Errno::from_i32(node_id.error().value));
+        reply.error(fuse::Errno::from_i32(node_id.error().err));
         return;
     }
     const std::string path = inner->node_path(*node_id);
     auto node_layer = inner->node_and_layer(*node_id);
     if (!node_layer) {
-        reply.error(fuse::Errno::from_i32(node_layer.error().value));
+        reply.error(fuse::Errno::from_i32(node_layer.error().err));
         return;
     }
     const OvlLayer &layer = *node_layer->second;
-    std::vector<uint8_t> buf(
+    std::vector<char> buf(
         size == 0 ? 65536 : std::min(static_cast<size_t>(size), static_cast<size_t>(65536)), 0);
-    auto s = layer.ds->listxattr(path, std::span<uint8_t>(buf));
+    auto s = layer.ds->listxattr(path, std::span<char>(buf));
     if (s) {
         buf.resize(*s);
         const std::vector<uint8_t> filtered =
-            xattr::filter_xattr_list(buf, layer.stat_override_mode());
+            xattr::filter_xattr_list(bytes(buf), layer.stat_override_mode());
         if (size == 0) {
             reply.size(static_cast<uint32_t>(filtered.size()));
         } else if (filtered.size() > static_cast<size_t>(size)) {
@@ -385,7 +327,7 @@ void OverlayFs::listxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, uin
             reply.data(bytes(filtered));
         }
     } else {
-        reply.error(fuse::Errno::from_i32(s.error().value));
+        reply.error(fuse::Errno::from_i32(s.error().err));
     }
 }
 
@@ -411,18 +353,18 @@ void OverlayFs::removexattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, s
     auto inner = this->inner.write();
     auto node_id = inner->resolve_node_for_write(ino_u64);
     if (!node_id) {
-        reply.error(fuse::Errno::from_i32(node_id.error().value));
+        reply.error(fuse::Errno::from_i32(node_id.error().err));
         return;
     }
     if (auto up = inner->get_node_up(*node_id); !up) {
-        reply.error(fuse::Errno::from_i32(up.error().value));
+        reply.error(fuse::Errno::from_i32(up.error().err));
         return;
     }
 
     const std::string path = inner->node_path(*node_id);
     auto node_layer = inner->node_and_layer(*node_id);
     if (!node_layer) {
-        reply.error(fuse::Errno::from_i32(node_layer.error().value));
+        reply.error(fuse::Errno::from_i32(node_layer.error().err));
         return;
     }
     const OvlLayer &layer = *node_layer->second;
@@ -436,7 +378,7 @@ void OverlayFs::removexattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, s
     if (r) {
         reply.ok();
     } else {
-        reply.error(fuse::Errno::from_i32(r.error().value));
+        reply.error(fuse::Errno::from_i32(r.error().err));
     }
 }
 
@@ -501,7 +443,7 @@ void OverlayFs::readdir(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*/, 
         const DirEntry &entry = dh.entries[i];
         const fuse::FileType kind = mode_to_filetype(entry.mode);
         if (reply.add(fuse::INodeNo(entry.ino), static_cast<uint64_t>(i + 1), kind,
-                      bytes(entry.name))) {
+                      entry.name)) {
             break;
         }
     }
@@ -512,24 +454,25 @@ void OverlayFs::readdirplus(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino
                             fuse::FileHandle fh, uint64_t offset, fuse::ReplyDirectoryPlus reply) {
     const uint64_t fh_u64 = static_cast<uint64_t>(fh);
     LOG_DEBUG("readdirplus(fh={}, offset={})", fh_u64, offset);
-    auto dirs = this->open_dirs.read();
-    auto it = dirs->find(fh_u64);
-    if (it == dirs->end()) {
-        reply.error(fuse::Errno::EBADF);
-        return;
-    }
     const size_t offset_v = static_cast<size_t>(offset);
     const std::chrono::nanoseconds ttl = duration_from_secs_f64(this->config.timeout);
 
     // Collect entries we need to emit (clone to release dirs lock before taking inner lock)
     std::vector<ReaddirplusEntry> entries;
-    const DirHandle &dh = *it->second;
-    for (size_t i = offset_v; i < dh.entries.size(); ++i) {
-        const DirEntry &e = dh.entries[i];
-        entries.push_back(ReaddirplusEntry{i, e.name, e.ino, e.mode, e.attr, e.node_id});
-    }
-    // Rust: drop(dirs);
-    dirs.unlock();
+    {
+        // C++: the guard is a scope; Rust releases the same lock with drop(dirs).
+        auto dirs = this->open_dirs.read();
+        auto it = dirs->find(fh_u64);
+        if (it == dirs->end()) {
+            reply.error(fuse::Errno::EBADF);
+            return;
+        }
+        const DirHandle &dh = *it->second;
+        for (size_t i = offset_v; i < dh.entries.size(); ++i) {
+            const DirEntry &e = dh.entries[i];
+            entries.push_back(ReaddirplusEntry{i, e.name, e.ino, e.mode, e.attr, e.node_id});
+        }
+    } // drop(dirs)
 
     // Register entries in inode table so FUSE inodes match what lookup would return
     auto inner = this->inner.write();
@@ -549,7 +492,7 @@ void OverlayFs::readdirplus(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino
                                           : false;
                 // C++: `register` is a reserved word in C++; node declares
                 // InodeTable::register_ with the Rust signature.
-                auto reg = inner->inodes.register_(inner->nodes, *e.node_id, tmp_ino, tmp_dev, nmode,
+                auto reg = inner->inodes.register_node(inner->nodes, *e.node_id, tmp_ino, tmp_dev, nmode,
                                                    is_lower);
                 if (reg) {
                     fuse_ino = reg->first;
@@ -613,12 +556,12 @@ void OverlayFs::fsyncdir(const fuse::Request & /*_req*/, fuse::INodeNo ino, fuse
     auto inner = this->inner.read();
     auto node_id = inner->resolve_node(ino_u64);
     if (!node_id) {
-        reply.error(fuse::Errno::from_i32(node_id.error().value));
+        reply.error(fuse::Errno::from_i32(node_id.error().err));
         return;
     }
     auto node = inner->node(*node_id);
     if (!node) {
-        reply.error(fuse::Errno::from_i32(node.error().value));
+        reply.error(fuse::Errno::from_i32(node.error().err));
         return;
     }
 
@@ -631,19 +574,19 @@ void OverlayFs::fsyncdir(const fuse::Request & /*_req*/, fuse::INodeNo ino, fuse
     const std::string path = inner->node_path(*node_id);
     auto layer = inner->layer((*node)->layer_idx);
     if (!layer) {
-        reply.error(fuse::Errno::from_i32(layer.error().value));
+        reply.error(fuse::Errno::from_i32(layer.error().err));
         return;
     }
     auto fd = sys::safe_openat((*layer)->root_fd(), path, O_NOFOLLOW | O_DIRECTORY, 0);
     if (!fd) {
-        reply.error(fuse::Errno::from_i32(fd.error().value));
+        reply.error(fuse::Errno::from_i32(fd.error().err));
         return;
     }
     auto result = datasync ? sys::fdatasync(fd->as_raw_fd()) : sys::fsync(fd->as_raw_fd());
     if (result) {
         reply.ok();
     } else {
-        reply.error(fuse::Errno::from_i32(result.error().value));
+        reply.error(fuse::Errno::from_i32(result.error().err));
     }
 }
 
