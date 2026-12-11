@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -113,8 +114,9 @@ void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen
                 std::make_shared<sys::UniqueFd>(std::move(*opened).into_owned());
             trunc_release(before, owned_fd->as_raw_fd());
             if ((flags_raw & O_TRUNC) != 0) {
-                // C++: the notifier member is a std::once_flag in overlay.hpp;
-                // see the report and the message to ovcore/glue.
+                if (auto nt = notifier_get(this->notifier)) {
+                    std::ignore = nt->inval_inode(INodeNo(ino), -1, 0);
+                }
             }
             const bool may_passthrough = inner->may_passthrough(*node_id);
             // C++: Rust `drop(inner)` here; the guard of this block releases
@@ -158,7 +160,9 @@ void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen
         std::make_shared<sys::UniqueFd>(std::move(*opened).into_owned());
     trunc_release(before, owned_fd->as_raw_fd());
     if ((flags_raw & O_TRUNC) != 0) {
-        // C++: as in the fast path; see the report and the message to ovcore/glue.
+        if (auto nt = notifier_get(this->notifier)) {
+            std::ignore = nt->inval_inode(INodeNo(ino), -1, 0);
+        }
     }
     const bool may_passthrough = inner->may_passthrough(*node_id);
     // C++: Rust `drop(inner)` before the reply; the guard releases at the end
