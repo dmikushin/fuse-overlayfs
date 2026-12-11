@@ -58,8 +58,12 @@ std::expected<void, int> create_dir_all(std::string_view path);
 /// std::fs::remove_dir: rmdir, the directory must be empty.
 std::expected<void, int> remove_dir(std::string_view path);
 
-/// std::fs::remove_dir_all: the whole tree, and a path that does not exist is
-/// success rather than ENOENT.
+/// std::fs::remove_dir_all: the whole tree.
+///
+/// Measured on rustc, because the arms are load-bearing for the trash eviction
+/// call site: a missing path is Err(ENOENT), not Ok; a symlink (dangling or to a
+/// directory) is Ok and only the link is removed; a regular file is Err(ENOTDIR)
+/// and the file is left alone.
 std::expected<void, int> remove_dir_all(std::string_view path);
 
 // ---------------------------------------------------------------------------
@@ -101,11 +105,16 @@ struct DirEntry {
     /// DirEntry::metadata(), which does NOT traverse a symlink this entry
     /// points at: Rust documents "This function will not traverse symlinks if
     /// this entry points at a symlink", and its unix implementation is lstat
-    /// on the path. An entry that could not be described keeps its error here,
-    /// so a caller that skipped failing entries in Rust skips them the same
-    /// way. trash measured the difference: stat(2) here made a symlink to a
-    /// directory look like the directory, and the trash walker recursed into
-    /// it instead of charging the link's own length.
+    /// on the path. trash measured the difference: stat(2) here made a symlink
+    /// to a directory look like the directory, and the trash walker recursed
+    /// into it instead of charging the link's own length.
+    ///
+    /// An entry that could not be described (removed between readdir and the
+    /// lstat, unreadable parent) keeps its error here rather than failing the
+    /// whole listing, so a caller translates Rust's
+    /// `let Ok(m) = e.metadata() else { continue }` directly. Every caller MUST
+    /// test has_value() before dereferencing: `*metadata` on the error state is
+    /// undefined and quota.cpp was calling it that way.
     std::expected<struct ::stat, int> metadata;
 };
 
