@@ -27,6 +27,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(OVL_WERROR "Treat compiler warnings as errors (final gate)" OFF)
+option(OVL_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer (preset asan)" OFF)
 
 # ccache, when present, is the compiler launcher for every C++ TU.
 find_program(OVL_CCACHE ccache)
@@ -41,6 +42,17 @@ endif()
 add_compile_options(-Wall -Wextra)
 if(OVL_WERROR)
     add_compile_options(-Werror)
+endif()
+
+# Runtime sanitizers, for the gate that runs the unit tests and the shell tests
+# against an instrumented daemon (preset `asan`). AddressSanitizer catches the
+# use-after-free and leak classes this port is most exposed to (raw fds, spans
+# over freed buffers); UBSan catches the signed/unsigned and shift slips that a
+# line-by-line translation from Rust invites.
+if(OVL_SANITIZE)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+    message(STATUS "fuse-overlayfs: sanitizers on (address,undefined)")
 endif()
 
 find_package(Threads REQUIRED)

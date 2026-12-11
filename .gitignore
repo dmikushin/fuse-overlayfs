@@ -1,5 +1,6 @@
 /target/
 .cargo/
 
-# CMake build tree (preset `default` puts it at build/).
+# CMake build trees: preset `default` uses build/, preset `asan` uses build-asan/.
 /build/
+/build-asan/
