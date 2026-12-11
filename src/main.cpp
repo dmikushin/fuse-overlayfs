@@ -35,6 +35,8 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <string_view>
+#include <variant>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -187,10 +189,26 @@ int main(int argc, char **argv) {
     for (int i = 0; i < argc; ++i) {
         args.emplace_back(argv[i] == nullptr ? "" : argv[i]);
     }
+    // Rust: --help/-h and --version/-V print and exit 0 INSIDE parse_args's
+    // argv loop, in order with every other element (config.rs 243-251), so the
+    // first element that exits or fails decides: `-o max_upper_bytes=abc
+    // --help` is "invalid max_upper_bytes value: abc (bytes)" and `-V -V
+    // -oupperdir=/u,threads=` is the version. C++: parse_args is pure and
+    // reports which of the three the loop ended in (ovl::ParseExit); main
+    // acts on it here, where the Rust exit was.
     auto parsed = ovl::parse_args(args);
     if (!parsed) {
+        if (std::holds_alternative<ovl::HelpRequest>(parsed.error())) {
+            ovl::print_help(args.empty() ? std::string_view() : std::string_view(args[0]));
+            std::exit(0);
+        }
+        if (std::holds_alternative<ovl::VersionRequest>(parsed.error())) {
+            ovl::print_version();
+            std::exit(0);
+        }
         // Rust: eprintln!("fuse-overlayfs: {}", e); std::process::exit(1);
-        std::fprintf(stderr, "fuse-overlayfs: %s\n", parsed.error().c_str());
+        std::fprintf(stderr, "fuse-overlayfs: %s\n",
+                     std::get<ovl::ParseMessage>(parsed.error()).message.c_str());
         std::exit(1);
     }
     ovl::OverlayConfig config = std::move(*parsed);
