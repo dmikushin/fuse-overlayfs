@@ -535,8 +535,9 @@ std::expected<void, FsError> copyup(const std::vector<OvlLayer> &layers, NodeAre
 
     // Copy data
     const int64_t size = static_cast<int64_t>(st->st_size);
+    // Rust returns here with `?` and leaves the workdir entry in place; the
+    // unlink of the claimed name belongs to the fsync and rename failures only.
     if (auto written = copy_data(sfd->as_raw_fd(), dfd.as_raw_fd(), size); !written) {
-        (void)sys::unlinkat(workdir_fd, c_wd_name, 0);
         return std::unexpected(written.error());
     }
     uint64_t copied = 0;
