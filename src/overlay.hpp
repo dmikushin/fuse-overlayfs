@@ -302,6 +302,11 @@ private:
 class BusyLock {
 public:
     explicit BusyLock(std::optional<sys::UniqueFd> fd);
+    /// C++: Rust moves a `BusyLock` into OverlayFs::new by value; main builds
+    /// it from the opened .busy descriptor. A move carries the fd and the
+    /// handle count (a moved-from lock holds no fd).
+    BusyLock(BusyLock&& other) noexcept;
+    BusyLock& operator=(BusyLock&&) = delete;
 
     /// Count one more open handle, taking the lock at the 0 to 1
     /// transition. The returned hold is handed to alloc_fh/alloc_dh, or
@@ -573,12 +578,6 @@ public:
     OverlayFs(OverlayConfig config, std::vector<OvlLayer> layers, int workdir_fd,
               std::shared_ptr<NotifierSlot> notifier, BusyLock busy);
 
-    // C++: Rust `self.inner`: RwLock<OverlayInner> is ovl::RwLock<OverlayInner>
-    // (src/sync.hpp). `self.inner.read()` / `self.inner.write()` are
-    // `inner.read()` / `inner.write()`; a guard gives `->` to the members and
-    // unlocks at scope exit, like the Rust guard.
-    ovl::RwLock<OverlayInner> inner;
-
     std::chrono::nanoseconds timeout() const;
 
     /// Allocate a file handle and store the fd.
@@ -836,6 +835,14 @@ public:
     // is named after it. ----
 
     OverlayConfig config;
+
+    // C++: Rust `self.inner`: RwLock<OverlayInner> is ovl::RwLock<OverlayInner>
+    // (src/sync.hpp). `self.inner.read()` / `self.inner.write()` are
+    // `inner.read()` / `inner.write()`; a guard gives `->` to the members and
+    // unlocks at scope exit, like the Rust guard. The Rust field order is
+    // config, inner, open_files, next_fh, ...; member order is construction
+    // order, so it is kept.
+    ovl::RwLock<OverlayInner> inner;
 
     /// Open file handles, separated from inner for concurrent I/O.
     mutable std::mutex open_files_mutex;
