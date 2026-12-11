@@ -224,11 +224,17 @@ public:
     fuse_req_t peek() const { return req_; }
     // The session, for anything that needs the connection after the reply.
     fuse_session *session() const { return session_; }
-    // fuse_reply_err on the request: fuser's reply error() and ok() (code 0).
-    // libfuse3 takes the errno as a POSITIVE number (the kernel side negates
-    // it), so Errno::code() goes out, not Errno::raw() (fuser's sign, which
-    // fuser's own wire encoder negates again). Measured: raw() made every
-    // error reply "fuse: bad error value: 2" and the kernel answered ERANGE.
+    // A successful reply: fuse_reply_err(req, 0), fuser's ResponseEmpty.
+    void ok() {
+        fuse_req_t r = take();
+        if (r != nullptr) {
+            fuse_reply_err(r, 0);
+        }
+    }
+    // fuse_reply_err on the request with an errno (Errno's positive code).
+    // Measured: Errno(0) maps to EIO by design (fuser's from_i32), so the
+    // success path must not go through it - ok() above is what unlink, rmdir,
+    // rename, fsync and the xattr ops answer.
     void err(Errno err) {
         fuse_req_t r = take();
         if (r != nullptr) {
@@ -294,7 +300,7 @@ ReplyXattr::~ReplyXattr() = default;
 
 void ReplyEmpty::ok() {
     if (core_) {
-        core_->err(Errno(0));
+        core_->ok();
     }
 }
 
@@ -330,8 +336,13 @@ void ReplyEntry::entry(const Duration &ttl, const FileAttr &attr, Generation gen
     }
     struct fuse_entry_param e;
     set_entry(attr, generation, &e);
+    // fuser reply.rs 223-233: entry_valid = ttl, attr_valid = ATTRIBUTE_TIMEOUT,
+    // which is Duration::ZERO (ll/reply.rs 26). overlay.rs relies on it:
+    // lookup passes Duration::ZERO for an underlying hardlink (lines 2634-2641,
+    // 2716-2723) so that the kernel re-asks for the file attributes, and a
+    // nonzero attr_valid there served stale attributes (review D2).
     e.entry_timeout = seconds_of_duration(ttl);
-    e.attr_timeout = seconds_of_duration(ttl);
+    e.attr_timeout = 0.0;
     fuse_reply_entry(req, &e);
 }
 
@@ -456,7 +467,9 @@ void ReplyCreate::created(const Duration &ttl, const FileAttr &attr, Generation 
     struct fuse_entry_param e;
     set_entry(attr, generation, &e);
     e.entry_timeout = seconds_of_duration(ttl);
-    e.attr_timeout = seconds_of_duration(ttl);
+    // fuser reply.rs 445-462: new_create(ttl, attr, ...) -> entry_valid = ttl,
+    // attr_valid = ATTRIBUTE_TIMEOUT (ZERO, ll/reply.rs 26), as for an entry.
+    e.attr_timeout = 0.0;
     struct fuse_file_info fi;
     std::memset(&fi, 0, sizeof(fi));
     apply_fopen_flags(&fi, flags, -1, fh);
@@ -480,7 +493,9 @@ void ReplyCreate::created_passthrough(const Duration &ttl, const FileAttr &attr,
     struct fuse_entry_param e;
     set_entry(attr, generation, &e);
     e.entry_timeout = seconds_of_duration(ttl);
-    e.attr_timeout = seconds_of_duration(ttl);
+    // fuser reply.rs 445-462: new_create(ttl, attr, ...) -> entry_valid = ttl,
+    // attr_valid = ATTRIBUTE_TIMEOUT (ZERO, ll/reply.rs 26), as for an entry.
+    e.attr_timeout = 0.0;
     struct fuse_file_info fi;
     std::memset(&fi, 0, sizeof(fi));
     apply_fopen_flags(&fi, flags | FopenFlags::FOPEN_PASSTHROUGH, backing_id.backing_id(), fh);
@@ -585,11 +600,15 @@ size_t dirent_size(uint64_t ino, uint64_t offset, FileType kind, std::string_vie
     return fuse_add_direntry(nullptr, nullptr, 0, n.c_str(), &st, static_cast<off_t>(offset));
 }
 
+// fuser ll/reply.rs DirEntryPlus::new(attr, attr_ttl, entry_ttl): the size is
+// what fuse_add_direntry_plus adds for the entry.
 size_t dirent_plus_size(const FileAttr &attr, Generation generation, const Duration &ttl,
                         uint64_t offset, std::string_view name) {
     struct fuse_entry_param e;
     set_entry(attr, generation, &e);
     e.entry_timeout = seconds_of_duration(ttl);
+    // fuser ll/reply.rs: attr_valid = attr_ttl = the ttl readdirplus passes,
+    // entry_valid = ttl; overlay.rs 4932-4941 passes ttl for both.
     e.attr_timeout = seconds_of_duration(ttl);
     const std::string n(name);
     return fuse_add_direntry_plus(nullptr, nullptr, 0, n.c_str(), &e, static_cast<off_t>(offset));
@@ -698,6 +717,7 @@ void ReplyDirectoryPlus::ok() {
         struct fuse_entry_param entry;
         set_entry(e.attr, e.generation, &entry);
         entry.entry_timeout = seconds_of_duration(e.ttl);
+        // fuser ll/reply.rs: attr_valid = the ttl readdirplus passes (both).
         entry.attr_timeout = seconds_of_duration(e.ttl);
         const size_t n =
             fuse_add_direntry_plus(req, buf.data() + pos, state_->size - pos, e.name.c_str(),
