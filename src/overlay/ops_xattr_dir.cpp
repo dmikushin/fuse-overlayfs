@@ -240,7 +240,7 @@ void OverlayFs::getxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
         auto s = layer.ds->getxattr(path, *encoded, std::span<uint8_t>(buf));
         if (s) {
             buf.resize(*s);
-            reply.data(bytes(buf));
+            reply.data(buf);
         } else {
             reply.error(fuse::Errno::from_i32(s.error().err));
         }
