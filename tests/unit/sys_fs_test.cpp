@@ -224,16 +224,15 @@ TEST(sys_fs_extra, utimensat_and_futimens_set_mtime) {
 }
 
 TEST(sys_fs_extra, mknodat_makes_char_device_whiteout) {
-    // The whiteout representation is a (0,0) char device; without CAP_MKNOD the kernel
-    // refuses with EPERM, and both outcomes are checked so the test asserts the errno
-    // rather than the privilege level.
+    // The whiteout representation is a (0,0) char device.
     TempDir dir;
     ovl::sys::UniqueFd dirfd = open_dir(dir.path());
-    // C++: the outcome depends on the filesystem, not only on the uid: measured on this
-    // host, an unprivileged mknodat of a char device succeeds on bcachefs and tmpfs
-    // (only the extended node is unprivileged) and is refused per-device elsewhere.
-    // So success is checked as a (0,0) char device, EPERM is accepted as the refusal,
-    // and any other errno fails.
+    // C++: the kernel's rule is per device, not per privilege level. Measured on this
+    // host (uid 1000, CapEff 0000): mknod "c 0 0" succeeds on tmpfs and bcachefs, the
+    // whiteout device being allowed unprivileged, while "c 1 3" is refused with EPERM on
+    // both. So 0:0 is asserted to work (that is the case overlay uses), EPERM is
+    // tolerated only in an environment whose kernel refuses even the whiteout, and any
+    // other errno fails.
     auto r = ovl::sys::mknodat(dirfd.as_raw_fd(), "w", S_IFCHR | 0000, ::makedev(0, 0));
     if (r.has_value()) {
         auto st = ovl::sys::fstatat(dirfd.as_raw_fd(), "w", AT_SYMLINK_NOFOLLOW);
