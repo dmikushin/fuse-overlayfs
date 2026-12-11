@@ -1000,13 +1000,14 @@ KernelConfig kernel_config_of(const struct fuse_conn_info *conn) {
 void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg) {
     // add_capabilities refuses what the kernel does not offer, so requested is
     // a subset of the kernel's capabilities.
-    // fuser writes the low 32 bits into want and the whole set into want_ext
-    // (session.rs 469: init.reply(&config) with fuse_init_out.flags); the
-    // legacy `want` is left alone here: libfuse3 sets it from want_ext and
-    // rejects a bit there whose CAP_ name it does not know ("unknown
-    // connection 'want' flags", measured on 3.18 with FUSE_BIG_WRITES = 1<<5,
-    // which has no FUSE_CAP_ name and needs none in libfuse3).
-    conn->want_ext = cfg.requested().bits();
+    // fuser writes the whole requested set into want_ext. C++ deviation:
+    // FUSE_BIG_WRITES (1 << 5) is dropped, because it has no FUSE_CAP_ name in
+    // libfuse3 3.18, whose init check refuses any want_ext bit it cannot name
+    // ("unknown connection 'want' flags: 0x20") and aborts the mount with
+    // EPROTO (measured: same kernel, same mount, mask present -> mount fails,
+    // absent -> mount serves). The bit only told the kernel it may send writes
+    // over 4k, which the kernel grants on max_write alone.
+    conn->want_ext = cfg.requested().bits() & ~InitFlags::FUSE_BIG_WRITES_.bits();
     conn->max_readahead = cfg.max_readahead();
     conn->max_write = cfg.max_write();
     conn->max_background = cfg.max_background();
