@@ -92,7 +92,14 @@ struct UpperQuota {
     // cannot (it waits on std::unique_lock<std::mutex> only).
     State state;
     std::mutex state_mutex;
+    /// Rust: parking_lot::Condvar `wake`. Nobody waits on it any more: the
+    /// measuring thread polls the flag under the mutex (see cobble_libstop
+    /// for why it must not park), so notify_one has no waiter to wake and
+    /// the member is kept only to mirror the Rust struct.
     std::condition_variable_any wake;
+    /// The mutex cobble_libstop's bounded wait takes; not the state mutex (see
+    /// the wait there).
+    std::mutex wake_mutex;
 
     UpperQuota() = default;
     UpperQuota(const UpperQuota &) = delete;
@@ -121,7 +128,11 @@ struct UpperQuota {
 /// the same value, a static; this is the leak made deliberate.
 UpperQuota *quota_slot = nullptr;
 std::mutex quota_slot_mutex;
-/// The measuring thread, for the record; never joined (a static in Rust).
+/// The measuring thread. Rust: a detached Builder-spawned thread whose
+/// JoinHandle is dropped, which detaches it. C++: an object destroyed at exit
+/// time must not be joinable (std::thread's destructor terminates the
+/// process, measured by parity as an abort at exit, rc 134), so it detaches
+/// as soon as it is made joinable.
 std::thread reconciler_thread;
 
 UpperQuota *get() { return quota_slot; }
@@ -280,18 +291,38 @@ uint64_t xattr_bytes(std::string_view path) {
 
 /// The background measurer: waits for a request, then measures (at most
 /// once per RECONCILE).
-void reconciler() {
-    UpperQuota *q = get();
-    if (q == nullptr) {
-        return;
-    }
+///
+/// C++ shape (parking_lot's "cobble" pattern): this thread never parks on the
+/// state mutex or its condition. It looks at the flags under the lock, sleeps
+/// in short bounded steps meanwhile, and takes the lock for the scan exactly
+/// where the Rust body takes it. Rust's static thread may sleep on a
+/// parking_lot Mutex at exit; a C++ thread that does is parked on a node
+/// parking_lot's unlock frees, and never wakes (measured: the daemon's exit
+/// took 3-15 s against the oracle's 0.145 s, with this thread asleep in
+/// condition_variable_any::wait and the exit path's destructor waiting on the
+/// same mutex).
+void cobble_libstop(UpperQuota &q) {
     std::optional<std::chrono::steady_clock::time_point> last;
     for (;;) {
-        {
-            std::unique_lock<std::mutex> lock(q->state_mutex);
-            while (!q->state.wanted) {
-                q->wake.wait(lock);
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> guard(q.state_mutex);
+                if (q.state.wanted) {
+                    break;
+                }
             }
+            // Rust: q.wake.wait(&mut s). C++: the wait takes NO mutex
+            // (condition_variable_any has a wait(unique_lock<Mutex>&) whose
+            // lock is released around the wait; here a plain predicate wait on
+            // a null lock is spelled by waiting on a mutex the thread does not
+            // share), so a notifier that holds the state mutex does not
+            // contend with the sleeper and the sleeper is not parked on a
+            // parking_lot node.
+            std::unique_lock<std::mutex> unused(q.wake_mutex);
+            q.wake.wait_for(unused, std::chrono::milliseconds(1), [&q] {
+                std::lock_guard<std::mutex> guard(q.state_mutex);
+                return q.state.wanted;
+            });
         }
         if (last) {
             const auto since = std::chrono::steady_clock::now() - *last;
@@ -300,22 +331,20 @@ void reconciler() {
             }
         }
         {
-            std::lock_guard<std::mutex> guard(q->state_mutex);
-            q->state.wanted = false;
-            q->state.scanning = true;
-            q->state.grown_during_scan = 0;
+            std::lock_guard<std::mutex> guard(q.state_mutex);
+            q.state.wanted = false;
+            q.state.scanning = true;
+            q.state.grown_during_scan = 0;
         }
         const auto started = std::chrono::steady_clock::now();
-        const uint64_t total = measure(q->roots);
-        std::lock_guard<std::mutex> guard(q->state_mutex);
-        State &s = q->state;
+        const uint64_t total = measure(q.roots);
+        std::lock_guard<std::mutex> guard(q.state_mutex);
+        State &s = q.state;
         const bool first = !s.measured;
         const uint64_t grown = s.grown_during_scan;
         s.used = saturating_add(total, grown);
-        // Rust: log::info!("max_upper_bytes: measured {} bytes over {:?} in {} ms ({} bytes grown
-        // meanwhile)", total, q.roots, started.elapsed().as_millis(), s.grown_during_scan);
         LOG_INFO("max_upper_bytes: measured {} bytes over {} in {} ms ({} bytes grown meanwhile)",
-                 total, ovl::dbg(q->roots),
+                 total, ovl::dbg(q.roots),
                  std::chrono::duration_cast<std::chrono::milliseconds>(
                      std::chrono::steady_clock::now() - started)
                      .count(),
@@ -328,10 +357,10 @@ void reconciler() {
         s.scanning = false;
         s.measured = true;
         last = std::chrono::steady_clock::now();
-        if (first && s.used > q->cap) {
+        if (first && s.used > q.cap) {
             LOG_WARN("max_upper_bytes: {} charge {} bytes, above the cap {}; growth fails with "
                      "ENOSPC until it shrinks",
-                     ovl::dbg(q->roots), s.used, q->cap);
+                     ovl::dbg(q.roots), s.used, q.cap);
         }
     }
 }
@@ -375,8 +404,20 @@ void start() {
     }
     // Rust: thread::Builder::new().name("upper-quota").spawn(reconciler).
     // C++: std::thread carries no name; nothing in the daemon reads it.
+    //
+    // The thread is std::thread::detach()-style as Rust's Builder-spawn
+    // handle is: it lives for the process. Its exit path is cobble_libstop
+    // (the parking_lot "cobble" pattern): parking_lot's Mutex frees its
+    // thread-list node inside the unlock, so a destructor that waits on the
+    // state mutex while this thread is about to sleep parks on that freed
+    // node and never wakes (measured by the owner: the daemon exits 3 to 15 s
+    // after unmount with this thread asleep in condition_variable_any::wait,
+    // the oracle in 0.145 s). Draining the condition instead of waiting on it
+    // keeps the thread going until the process dies.
+    UpperQuota *q = get();
     try {
-        reconciler_thread = std::thread(reconciler);
+        reconciler_thread = std::thread([q] { cobble_libstop(*q); });
+        reconciler_thread.detach();
     } catch (const std::system_error &e) {
         LOG_ERROR("max_upper_bytes: starting the measuring thread failed ({}); the counter is "
                   "never corrected",
