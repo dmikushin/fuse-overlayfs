@@ -225,6 +225,23 @@ bool is_valid_utf8(std::string_view s) {
     return true;
 }
 
+/// Rust: `s.split(b' ')`, every field kept including the empty ones: the header of a
+/// `git ls-tree` record is "<mode> <type> <oid>".
+std::vector<std::string_view> split_spaces(std::string_view s) {
+    std::vector<std::string_view> out;
+    std::size_t i = 0;
+    for (;;) {
+        const std::size_t j = s.find(' ', i);
+        if (j == std::string_view::npos) {
+            out.push_back(s.substr(i));
+            break;
+        }
+        out.push_back(s.substr(i, j - i));
+        i = j + 1;
+    }
+    return out;
+}
+
 /// The pieces of PATH split on '/', empty ones dropped: the components protect_match
 /// walks.
 std::vector<std::string_view> split_components(std::string_view path) {
@@ -687,7 +704,7 @@ trash_in_git(std::string_view gitdir, std::string_view trash,
                         const std::size_t tab = rec.find('\t');
                         if (tab != std::string_view::npos) {
                             const std::vector<std::string_view> f =
-                                split_components(rec.substr(0, tab));
+                                split_spaces(rec.substr(0, tab));
                             if (f.size() >= 3 && f[1] == "blob") {
                                 found[std::string(rec.substr(tab + 1))] = std::string(f[2]);
                             }
@@ -982,10 +999,7 @@ TrashEntries trash_scan(std::string_view trash) {
         return out;
     }
     for (const sys::stdfs::DirEntry &e : *rd) {
-        // Rust: e.file_name(); the entry a listing of TRASH yields is a direct child,
-        // so this is the name alone.
-        const std::optional<std::string> name = path_strip_prefix(e.path, trash);
-        if (!name.has_value() || !is_valid_utf8(*name)) {
+        if (!is_valid_utf8(e.name)) {
             continue;  // Rust: e.file_name().to_str(), None for invalid UTF-8
         }
         std::optional<std::string> rel;
@@ -995,7 +1009,7 @@ TrashEntries trash_scan(std::string_view trash) {
         entry.bytes = bytes;
         entry.rel = rel.has_value() ? std::move(*rel) : std::string();
         entry.class_ = class_;
-        out.emplace(*name, std::move(entry));
+        out.emplace(e.name, std::move(entry));
     }
     return out;
 }
