@@ -41,4 +41,4 @@ uint32_t find_mapping(uint32_t id, const std::vector<IdMapping> &mappings, bool 
                       bool squash_to_root, std::optional<uint32_t> squash_to_id,
                       uint32_t overflow_id);
 
-}  // namespace ovl::mapping
+} // namespace ovl::mapping

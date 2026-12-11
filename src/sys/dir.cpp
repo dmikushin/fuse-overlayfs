@@ -7,10 +7,6 @@
 
 #include <unistd.h>
 
-#include <string>
-#include <utility>
-#include <vector>
-
 #include "error.hpp"
 #include "sys/mod.hpp"
 
@@ -88,31 +84,6 @@ std::optional<RawDirEntry> DirStream::next_entry() {
     out.ino = static_cast<uint64_t>(entry->d_ino);
     out.dtype = static_cast<uint8_t>(entry->d_type);
     return out;
-}
-
-// C++: not in sys/dir.rs. Trash and overlay code in Rust called
-// std::fs::read_dir(name).collect() and looked at file_type(); DIR* access may
-// only happen in this module, so the whole collection is one call here, built
-// on libc opendir() exactly as Rust's std::fs::read_dir is. Entries whose
-// d_type is DT_UNKNOWN are returned with DT_UNKNOWN: deciding what an unknown
-// type is needs an lstat and belongs to the caller that cares, not here.
-std::expected<std::vector<std::pair<std::string, uint8_t>>, FsError>
-read_dir_names(std::string_view path) {
-    std::string c_path(path);
-    DIR *dir = ::opendir(c_path.c_str());
-    if (dir == nullptr) {
-        return std::unexpected(FsError::last());
-    }
-    std::vector<std::pair<std::string, uint8_t>> names;
-    for (;;) {
-        struct dirent *entry = ::readdir(dir);
-        if (entry == nullptr) {
-            break;
-        }
-        names.emplace_back(std::string(entry->d_name), static_cast<uint8_t>(entry->d_type));
-    }
-    ::closedir(dir);
-    return names;
 }
 
 } // namespace ovl::sys

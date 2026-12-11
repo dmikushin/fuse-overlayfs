@@ -19,6 +19,9 @@ namespace ovl {
 /// sequence at the end of the input is one U+FFFD for the whole tail).
 std::string from_utf8_lossy(std::string_view bytes);
 
+/// Rust: `std::str::from_utf8(bytes).is_ok()`, i.e. is `bytes` well-formed UTF-8.
+bool is_valid_utf8(std::string_view bytes);
+
 /// Rust: `{:?}` on a `&str` / `String` / `OsStr`: double quotes, escapes from
 /// char::escape_debug (\\ \" \n \r \t, \u{..} for other non-printable and for
 /// grapheme-extending code points, printable text literal).
@@ -75,14 +78,13 @@ std::string io_error_display(int errno_value);
 /// `{:#o}` prints a leading "0" instead, which is a different string.)
 std::string rust_octal(uint32_t v);
 
-}  // namespace ovl
+} // namespace ovl
 
-template <>
-struct std::formatter<ovl::Dbg, char> {
+template <> struct std::formatter<ovl::Dbg, char> {
     constexpr auto parse(std::format_parse_context &ctx) {
         auto it = ctx.begin();
         if (it != ctx.end() && *it == '?') {
-            ++it;  // Rust `{:?}`: the value is already Debug-rendered
+            ++it; // Rust `{:?}`: the value is already Debug-rendered
         }
         if (it != ctx.end() && *it != '}') {
             throw std::format_error("invalid format specifier for ovl::Dbg");

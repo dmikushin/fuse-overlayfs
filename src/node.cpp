@@ -159,12 +159,16 @@ FxHashMap *OvlNode::children_mut() {
 std::optional<NodeId> OvlNode::insert_child(std::string name_in, NodeId child_id) {
     if (DirState::Dir *d = dir_state.dir()) {
         d->whiteouts.erase(name_in);
-        // C++: HashMap::insert returns the previous value for the key and
-        // leaves the new one in place; insert_or_assign does the same.
-        auto [it, inserted] = d->children.insert_or_assign(std::move(name_in), child_id);
-        if (!inserted) {
-            return it->second;
+        // C++: HashMap::insert returns the OLD value for the key. The iterator
+        // that insert_or_assign hands back reads the NEW one, so the old id is
+        // taken before the write.
+        auto it = d->children.find(name_in);
+        if (it != d->children.end()) {
+            NodeId old = it->second;
+            d->children.insert_or_assign(std::move(name_in), child_id);
+            return old;
         }
+        d->children.insert_or_assign(std::move(name_in), child_id);
     }
     return std::nullopt;
 }

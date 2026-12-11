@@ -133,10 +133,10 @@ std::expected<void, int> OverlayFs::init(const Request & /*req*/, KernelConfig &
     LOG_DEBUG("init");
 
     (void)config.add_capabilities(
-        InitFlags::FUSE_DONT_MASK | InitFlags::FUSE_SPLICE_READ | InitFlags::FUSE_SPLICE_WRITE |
-        InitFlags::FUSE_SPLICE_MOVE | InitFlags::FUSE_PARALLEL_DIROPS |
-        InitFlags::FUSE_HANDLE_KILLPRIV | InitFlags::FUSE_CACHE_SYMLINKS |
-        InitFlags::FUSE_DO_READDIRPLUS | InitFlags::FUSE_READDIRPLUS_AUTO);
+        InitFlags::FUSE_DONT_MASK_ | InitFlags::FUSE_SPLICE_READ_ | InitFlags::FUSE_SPLICE_WRITE_ |
+        InitFlags::FUSE_SPLICE_MOVE_ | InitFlags::FUSE_PARALLEL_DIROPS_ |
+        InitFlags::FUSE_HANDLE_KILLPRIV_ | InitFlags::FUSE_CACHE_SYMLINKS_ |
+        InitFlags::FUSE_DO_READDIRPLUS_ | InitFlags::FUSE_READDIRPLUS_AUTO_);
     // Passthrough and writeback cache are mutually exclusive in the kernel.
     // Prefer passthrough when available (direct kernel I/O, zero FUSE overhead).
     // C++: `this->` because the parameter `config` shadows the member, as in Rust.
@@ -153,9 +153,9 @@ std::expected<void, int> OverlayFs::init(const Request & /*req*/, KernelConfig &
         LOG_INFO("FUSE passthrough disabled: incompatible with volatile (fsync=0) mode");
         passthrough = false;
     } else {
-        (void)config.add_capabilities(InitFlags::FUSE_PASSTHROUGH);
+        (void)config.add_capabilities(InitFlags::FUSE_PASSTHROUGH_);
         (void)config.set_max_stack_depth(2);
-        passthrough = config.capabilities().contains(InitFlags::FUSE_PASSTHROUGH);
+        passthrough = config.capabilities().contains(InitFlags::FUSE_PASSTHROUGH_);
     }
     // max_upper_bytes: no writeback cache. With it a buffered write() or
     // a store into a shared mapping reaches this daemon only at
@@ -166,15 +166,15 @@ std::expected<void, int> OverlayFs::init(const Request & /*req*/, KernelConfig &
                  "itself");
     }
     if (!passthrough && this->config.writeback && !quota::active()) {
-        (void)config.add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE);
+        (void)config.add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE_);
     }
     if (!this->config.noacl) {
-        (void)config.add_capabilities(InitFlags::FUSE_POSIX_ACL);
+        (void)config.add_capabilities(InitFlags::FUSE_POSIX_ACL_);
     }
     {
         auto inner = this->inner.read();
         if (!inner->ino_passthrough && this->config.nfs_filehandles == 0) {
-            (void)config.add_capabilities(InitFlags::FUSE_NO_EXPORT_SUPPORT);
+            (void)config.add_capabilities(InitFlags::FUSE_NO_EXPORT_SUPPORT_);
         }
     }
     this->passthrough_enabled.store(passthrough, std::memory_order_relaxed);

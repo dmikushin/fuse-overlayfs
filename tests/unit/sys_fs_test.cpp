@@ -7,6 +7,9 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
+
+#include <array>
 #include <unistd.h>
 
 #include <cerrno>
@@ -147,6 +150,197 @@ TEST(sys_fs, test_renameat) {
     ASSERT_TRUE(ovl::sys::renameat(dirfd.as_raw_fd(), c_old, dirfd.as_raw_fd(), c_new).has_value());
     ASSERT_FALSE(ovl::sys::fstatat(dirfd.as_raw_fd(), c_old, 0).has_value());
     ASSERT_TRUE(ovl::sys::fstatat(dirfd.as_raw_fd(), c_new, 0).has_value());
+}
+
+// Coverage for the remaining one-line wrappers of fs.rs that Rust does not test either.
+// Each is a round trip through the kernel: the test checks the effect, so a swapped
+// argument (path vs dirfd, mode vs uid) fails here and does not have to wait for parity.
+
+TEST(sys_fs_extra, fchmodat_sets_mode_of_named_file) {
+    TempDir dir;
+    {
+        ovl::sys::UniqueFd created(::open((dir.path() + "/f").c_str(), O_CREAT | O_RDWR, 0600));
+        ASSERT_GE(created.as_raw_fd(), 0);
+    }
+    ovl::sys::UniqueFd dirfd = open_dir(dir.path());
+    ASSERT_TRUE(ovl::sys::fchmodat(dirfd.as_raw_fd(), "f", 0640, 0).has_value());
+    auto st = ovl::sys::fstatat(dirfd.as_raw_fd(), "f", 0);
+    ASSERT_TRUE(st.has_value());
+    ASSERT_EQ(st->st_mode & 07777, 0640u);
+}
+
+TEST(sys_fs_extra, fchownat_reports_eperm_for_foreign_owner) {
+    // The only uid an unprivileged test may set is its own, and setting one's own uid
+    // is a no-op the kernel allows; a foreign uid must be refused and the errno must
+    // come back unchanged, which is what checks the arguments are passed through.
+    TempDir dir;
+    {
+        ovl::sys::UniqueFd created(::open((dir.path() + "/f").c_str(), O_CREAT | O_RDWR, 0600));
+        ASSERT_GE(created.as_raw_fd(), 0);
+    }
+    ovl::sys::UniqueFd dirfd = open_dir(dir.path());
+    auto own = ovl::sys::fchownat(dirfd.as_raw_fd(), "f", ::getuid(), ::getgid(), 0);
+    ASSERT_TRUE(own.has_value()) << std::strerror(own.error().err);
+    auto foreign = ovl::sys::fchownat(dirfd.as_raw_fd(), "f", 4242424u, 4242424u, 0);
+    if (::geteuid() != 0) {
+        ASSERT_FALSE(foreign.has_value());
+        ASSERT_EQ(foreign.error().err, EPERM);
+    }
+    auto missing = ovl::sys::fchownat(dirfd.as_raw_fd(), "missing", 0, 0, 0);
+    ASSERT_FALSE(missing.has_value());
+    ASSERT_EQ(missing.error().err, ENOENT);
+}
+
+TEST(sys_fs_extra, utimensat_and_futimens_set_mtime) {
+    TempDir dir;
+    {
+        ovl::sys::UniqueFd created(::open((dir.path() + "/f").c_str(), O_CREAT | O_RDWR, 0600));
+        ASSERT_GE(created.as_raw_fd(), 0);
+    }
+    ovl::sys::UniqueFd dirfd = open_dir(dir.path());
+    std::array<struct timespec, 2> times{{{1000, 0}, {2000000000, 123456789}}};
+    ASSERT_TRUE(ovl::sys::utimensat(dirfd.as_raw_fd(), "f", times, 0).has_value());
+    auto st = ovl::sys::fstatat(dirfd.as_raw_fd(), "f", 0);
+    ASSERT_TRUE(st.has_value());
+    ASSERT_EQ(st->st_mtim.tv_sec, 2000000000);
+    ASSERT_EQ(st->st_mtim.tv_nsec, 123456789);
+
+    ovl::sys::UniqueFd file(::open((dir.path() + "/f").c_str(), O_RDWR));
+    ASSERT_GE(file.as_raw_fd(), 0);
+    std::array<struct timespec, 2> ftimes{{{1000, 0}, {1500000000, 7}}};
+    ASSERT_TRUE(ovl::sys::futimens(file.as_raw_fd(), ftimes).has_value());
+    auto st2 = ovl::sys::fstat(file.as_raw_fd());
+    ASSERT_TRUE(st2.has_value());
+    ASSERT_EQ(st2->st_mtim.tv_sec, 1500000000);
+    ASSERT_EQ(st2->st_mtim.tv_nsec, 7);
+
+    // UTIME_OMIT leaves mtime untouched, which is what setattr's UTIME_OMIT paths rely on.
+    std::array<struct timespec, 2> omit{{{0, UTIME_NOW}, {0, UTIME_OMIT}}};
+    ASSERT_TRUE(ovl::sys::futimens(file.as_raw_fd(), omit).has_value());
+    auto st3 = ovl::sys::fstat(file.as_raw_fd());
+    ASSERT_TRUE(st3.has_value());
+    ASSERT_EQ(st3->st_mtim.tv_sec, 1500000000);
+    ASSERT_EQ(st3->st_mtim.tv_nsec, 7);
+}
+
+TEST(sys_fs_extra, mknodat_makes_char_device_whiteout) {
+    // The whiteout representation is a (0,0) char device.
+    TempDir dir;
+    ovl::sys::UniqueFd dirfd = open_dir(dir.path());
+    // C++: the kernel's rule is per device, not per privilege level. Measured on this
+    // host (uid 1000, CapEff 0000): mknod "c 0 0" succeeds on tmpfs and bcachefs, the
+    // whiteout device being allowed unprivileged, while "c 1 3" is refused with EPERM on
+    // both. So 0:0 is asserted to work (that is the case overlay uses), EPERM is
+    // tolerated only in an environment whose kernel refuses even the whiteout, and any
+    // other errno fails.
+    auto r = ovl::sys::mknodat(dirfd.as_raw_fd(), "w", S_IFCHR | 0000, ::makedev(0, 0));
+    if (r.has_value()) {
+        auto st = ovl::sys::fstatat(dirfd.as_raw_fd(), "w", AT_SYMLINK_NOFOLLOW);
+        ASSERT_TRUE(st.has_value());
+        ASSERT_EQ(st->st_mode & S_IFMT, S_IFCHR);
+        ASSERT_EQ(::major(st->st_rdev), 0u);
+        ASSERT_EQ(::minor(st->st_rdev), 0u);
+    } else {
+        ASSERT_EQ(r.error().err, EPERM) << std::strerror(r.error().err);
+    }
+    auto bad_parent = ovl::sys::mknodat(dirfd.as_raw_fd(), "nope/w", S_IFCHR | 0000, 0);
+    ASSERT_FALSE(bad_parent.has_value());
+    ASSERT_EQ(bad_parent.error().err, ENOENT);
+}
+
+TEST(sys_fs_extra, linkat_creates_second_name) {
+    TempDir dir;
+    {
+        ovl::sys::UniqueFd created(::open((dir.path() + "/a").c_str(), O_CREAT | O_RDWR, 0600));
+        ASSERT_GE(created.as_raw_fd(), 0);
+    }
+    ovl::sys::UniqueFd dirfd = open_dir(dir.path());
+    ASSERT_TRUE(ovl::sys::linkat(dirfd.as_raw_fd(), "a", dirfd.as_raw_fd(), "b", 0).has_value());
+    auto a = ovl::sys::fstatat(dirfd.as_raw_fd(), "a", 0);
+    auto b = ovl::sys::fstatat(dirfd.as_raw_fd(), "b", 0);
+    ASSERT_TRUE(a.has_value());
+    ASSERT_TRUE(b.has_value());
+    ASSERT_EQ(a->st_ino, b->st_ino);
+    ASSERT_EQ(b->st_nlink, 2u);
+    auto again = ovl::sys::linkat(dirfd.as_raw_fd(), "a", dirfd.as_raw_fd(), "b", 0);
+    ASSERT_FALSE(again.has_value());
+    ASSERT_EQ(again.error().err, EEXIST);
+}
+
+TEST(sys_fs_extra, truncate_sets_size_by_path) {
+    TempDir dir;
+    std::string file = dir.path() + "/f";
+    {
+        ovl::sys::UniqueFd created(::open(file.c_str(), O_CREAT | O_RDWR, 0600));
+        ASSERT_GE(created.as_raw_fd(), 0);
+        ASSERT_EQ(::write(created.as_raw_fd(), "0123456789", 10), 10);
+    }
+    ASSERT_TRUE(ovl::sys::truncate(file, 4).has_value());
+    ovl::sys::UniqueFd fd(::open(file.c_str(), O_RDWR));
+    ASSERT_GE(fd.as_raw_fd(), 0);
+    auto st = ovl::sys::fstat(fd.as_raw_fd());
+    ASSERT_TRUE(st.has_value());
+    ASSERT_EQ(st->st_size, 4);
+    auto missing = ovl::sys::truncate(dir.path() + "/missing", 4);
+    ASSERT_FALSE(missing.has_value());
+    ASSERT_EQ(missing.error().err, ENOENT);
+}
+
+TEST(sys_fs_extra, fallocate_extends_file) {
+    TempDir dir;
+    ovl::sys::UniqueFd fd(::open((dir.path() + "/f").c_str(), O_CREAT | O_RDWR, 0600));
+    ASSERT_GE(fd.as_raw_fd(), 0);
+    auto r = ovl::sys::fallocate(fd.as_raw_fd(), 0, 0, 65536);
+    if (!r.has_value() && (r.error().err == EOPNOTSUPP || r.error().err == ENOSYS)) {
+        GTEST_SKIP() << "filesystem does not support fallocate: " << std::strerror(r.error().err);
+    }
+    ASSERT_TRUE(r.has_value()) << std::strerror(r.error().err);
+    auto st = ovl::sys::fstat(fd.as_raw_fd());
+    ASSERT_TRUE(st.has_value());
+    ASSERT_EQ(st->st_size, 65536);
+}
+
+TEST(sys_fs_extra, ofd_setlk_conflicts_with_second_open_description) {
+    // quota's lock file relies on two independent opens conflicting; a same-process
+    // second fcntl record lock would not, so this pins the OFD variant.
+    TempDir dir;
+    std::string file = dir.path() + "/lock";
+    ovl::sys::UniqueFd a(::open(file.c_str(), O_CREAT | O_RDWR, 0600));
+    ASSERT_GE(a.as_raw_fd(), 0);
+    ASSERT_TRUE(ovl::sys::ofd_setlk(a.as_raw_fd(), F_WRLCK).has_value());
+    ovl::sys::UniqueFd b(::open(file.c_str(), O_RDWR));
+    ASSERT_GE(b.as_raw_fd(), 0);
+    auto second = ovl::sys::ofd_setlk(b.as_raw_fd(), F_WRLCK);
+    ASSERT_FALSE(second.has_value());
+    ASSERT_EQ(second.error().err, EAGAIN);
+    // Same open file description is allowed to re-lock and then unlock.
+    ASSERT_TRUE(ovl::sys::ofd_setlk(a.as_raw_fd(), F_WRLCK).has_value());
+    ASSERT_TRUE(ovl::sys::ofd_setlk(a.as_raw_fd(), F_UNLCK).has_value());
+    ASSERT_TRUE(ovl::sys::ofd_setlk(b.as_raw_fd(), F_WRLCK).has_value());
+}
+
+TEST(sys_fs_extra, statfs_and_statvfs_describe_directory) {
+    TempDir dir;
+    auto sfs = ovl::sys::statfs(dir.path());
+    ASSERT_TRUE(sfs.has_value()) << std::strerror(sfs.error().err);
+    ASSERT_GT(sfs->f_bsize, 0L);
+    ASSERT_GT(sfs->f_blocks, 0u);
+    auto svfs = ovl::sys::statvfs(dir.path());
+    ASSERT_TRUE(svfs.has_value()) << std::strerror(svfs.error().err);
+    ASSERT_GT(svfs->f_namemax, 0u);
+    auto missing = ovl::sys::statfs(dir.path() + "/missing");
+    ASSERT_FALSE(missing.has_value());
+    ASSERT_EQ(missing.error().err, ENOENT);
+}
+
+TEST(sys_fs_extra, zeroed_stat_is_all_zero) {
+    struct ::stat st = ovl::sys::zeroed_stat();
+    ASSERT_EQ(st.st_mode, 0u);
+    ASSERT_EQ(st.st_ino, 0u);
+    ASSERT_EQ(st.st_size, 0);
+    ASSERT_EQ(st.st_nlink, 0u);
+    ASSERT_EQ(st.st_uid, 0u);
+    ASSERT_EQ(st.st_dev, 0u);
 }
 
 // C++: not in Rust (no tests in openat2.rs/statx.rs/handle.rs/mod.rs). These pin the

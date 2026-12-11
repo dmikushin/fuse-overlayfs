@@ -41,7 +41,7 @@ bool is_encoded_xattr_name(std::string_view name, StatOverrideMode stat_override
 /// Decode an xattr name: strip containers override prefix if encoded,
 /// return the name if accessible, or None if internal.
 std::optional<std::string_view> decode_xattr_name(std::string_view name,
-                                                 StatOverrideMode stat_override_mode);
+                                                  StatOverrideMode stat_override_mode);
 
 /// Encode an xattr name for storage: if the name is an internal xattr
 /// and we're in containers mode, prefix it with the containers override prefix.
@@ -51,8 +51,9 @@ std::optional<std::string> encode_xattr_name(std::string_view name,
 
 /// Filter an xattr list buffer: remove internal xattrs that should be hidden,
 /// decode encoded container xattr names.
-/// Returns the filtered list (the Rust return value is the new length of the
-/// filtered buffer; the buffer itself is what callers pass on).
+/// Rust: `filter_xattr_list(buf: &[u8]) -> Vec<u8>` returns the filtered buffer
+/// itself (its doc comment calls it "the new length" but the code returns the
+/// Vec), so this returns those bytes, NUL-terminated entries included.
 std::string filter_xattr_list(std::string_view buf, StatOverrideMode stat_override_mode);
 
-}  // namespace ovl::xattr
+} // namespace ovl::xattr

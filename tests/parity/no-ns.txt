@@ -1,0 +1,13 @@
+# Tests that must run OUTSIDE the --ns namespace of run-parity.sh, because they
+# create a user namespace of their own with "unshare --map-auto -rm":
+# a second, nested mapping of subordinate ids cannot be written from inside the
+# outer namespace (newuidmap is not usable there). Evidence, ns baseline
+# 2026-12-11, both tests failed in 0.02-0.04 s with
+#   "unshare: failed to write /proc/6/uid_map: Operation not permitted"
+# in both review-lib modes. In plain mode both pass on the oracle, so the
+# harness runs them unprivileged even when --ns is given.
+#
+# test-cap-recreate-6-chown-no-fowner (tests/test-cap-recreate-6-chown-no-fowner.sh:7)
+# test-folder-1-squash-owner (tests/test-folder-1-squash-owner.sh:11)
+test-cap-recreate-6-chown-no-fowner
+test-folder-1-squash-owner

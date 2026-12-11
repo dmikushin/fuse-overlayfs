@@ -20,7 +20,9 @@ namespace ovl {
 struct FsError {
     int err;
 
-    /// Rust: `FsError::last()` -- the current errno, or EIO when it is unset.
+    /// Rust: `FsError::last()` -- the current errno.  error.rs writes
+    /// `unwrap_or(EIO)`, but that never fires: `io::Error::last_os_error()`
+    /// always carries a code, even 0 (measured on rustc 1.100.1).
     static FsError last();
 
     /// Rust: `FsError(e)` from an explicit errno value.
@@ -35,8 +37,7 @@ constexpr bool operator==(const FsError &a, const FsError &b) { return a.err == 
 constexpr bool operator!=(const FsError &a, const FsError &b) { return a.err != b.err; }
 
 /// Rust: `pub type FsResult<T> = Result<T, FsError>`.
-template <typename T>
-using FsResult = std::expected<T, FsError>;
+template <typename T> using FsResult = std::expected<T, FsError>;
 
 /// Rust: `pub fn cstr(s: &str) -> FsResult<CString>` -- EINVAL if `s` contains a
 /// null byte.  A std::string is already NUL-terminated for the C wrappers in
@@ -46,12 +47,11 @@ FsResult<std::string> cstr(std::string_view s);
 /// Rust: `pub fn cstr_bytes(s: &[u8]) -> FsResult<CString>`.
 FsResult<std::string> cstr_bytes(std::string_view s);
 
-}  // namespace ovl
+} // namespace ovl
 
 /// Rust `{}` on an FsError prints the Display text ("No such file or directory
 /// (os error 2)"); Rust `{:?}` prints the derived Debug text ("FsError(2)").
-template <>
-struct std::formatter<ovl::FsError, char> {
+template <> struct std::formatter<ovl::FsError, char> {
     bool debug = false;
 
     constexpr auto parse(std::format_parse_context &ctx) {
