@@ -5,7 +5,6 @@
 // 3896-4010 (link), 4556-4768 (create).
 
 #include <fcntl.h>
-#include <linux/stat.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
