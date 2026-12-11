@@ -274,7 +274,8 @@ enum class FuseNotifyCode : uint32_t {
 };
 
 // fuser: impl TryFrom<u32> for fuse_notify_code (num_enum).
-inline std::optional<FuseNotifyCode> try_from(FuseNotifyCode * /*tag*/, uint32_t value) noexcept {
+inline std::optional<FuseNotifyCode> try_from(const FuseNotifyCode * /*tag*/,
+                                              uint32_t value) noexcept {
     switch (value) {
     case 1:
         return FuseNotifyCode::FUSE_POLL;
