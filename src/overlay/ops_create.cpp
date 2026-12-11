@@ -5,7 +5,6 @@
 // 3896-4010 (link), 4556-4768 (create).
 
 #include <fcntl.h>
-#include <linux/stat.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -340,9 +339,9 @@ void OverlayFs::symlink(const Request &req, INodeNo parent, std::string_view lin
 }
 
 // A hard link to an entry that is on the upper layer.
-void OverlayFs::link(const Request &req, INodeNo ino, INodeNo newparent, std::string_view newname,
-                     ReplyEntry reply) {
-    (void)req;
+// Rust: fn link(&self, _req: &Request, ino, newparent, newname, reply)
+void OverlayFs::link(const Request & /*_req*/, INodeNo ino, INodeNo newparent,
+                     std::string_view newname, ReplyEntry reply) {
     if (whiteout_name(newname) || protected_inode(static_cast<uint64_t>(ino)) ||
         protected_new(static_cast<uint64_t>(newparent), newname, false)) {
         reply.error(Errno::EPERM_);

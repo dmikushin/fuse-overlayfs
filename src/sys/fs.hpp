@@ -22,7 +22,8 @@
 // `struct ::stat`) to disambiguate it from the function.
 
 #include <fcntl.h>
-#include <linux/stat.h>
+// C++: struct statx must come from <sys/stat.h> alone; adding <linux/stat.h>
+// redefines it under musl (see the note in sys/statx.hpp).
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>

@@ -92,7 +92,12 @@ struct UpperQuota {
     // cannot (it waits on std::unique_lock<std::mutex> only).
     State state;
     std::mutex state_mutex;
-    std::condition_variable_any wake;
+    /// Rust: parking_lot::Condvar `wake`, waited on WITH `state_mutex` -- one
+    /// mutex for both, so the flag check and the start of the sleep are one
+    /// critical section and no notify can fall between them (see
+    /// cobble_libstop). A C++ second mutex for the wait loses a wakeup: copyup
+    /// measured 500k back-to-back requests parking the thread for ever.
+    std::condition_variable wake;
 
     UpperQuota() = default;
     UpperQuota(const UpperQuota &) = delete;
@@ -102,7 +107,7 @@ struct UpperQuota {
     // is never used after the move (init() moves a local, then discards it).
     UpperQuota(UpperQuota &&other) noexcept
         : cap(other.cap), roots(std::move(other.roots)), report(std::move(other.report)),
-          state(other.state), state_mutex() {
+          state(other.state) {
         other.cap = 0;
     }
     UpperQuota &operator=(UpperQuota &&) = delete;
@@ -111,10 +116,24 @@ struct UpperQuota {
 /// Rust: `static QUOTA: OnceLock<UpperQuota>`, reached with OnceLock::get()
 /// (a read of an immutable value) and answered by OnceLock::set() (the
 /// caller ignores its Err when already set). C++: set once under a mutex.
-std::optional<UpperQuota> quota_slot;
+///
+/// One process, one mount (the daemon maps one mount per process), so the
+/// slot is never dropped: the reconciler thread started by start() outlives
+/// main's return, and destroying a std::mutex or a
+/// std::condition_variable_any a live thread waits on never returns -- the
+/// daemon then hung at exit with max_upper_bytes (measured by parity: the
+/// process stayed in futex_wait forever after the session ended). Rust leaks
+/// the same value, a static; this is the leak made deliberate.
+UpperQuota *quota_slot = nullptr;
 std::mutex quota_slot_mutex;
+/// The measuring thread. Rust: a detached Builder-spawned thread whose
+/// JoinHandle is dropped, which detaches it. C++: an object destroyed at exit
+/// time must not be joinable (std::thread's destructor terminates the
+/// process, measured by parity as an abort at exit, rc 134), so it detaches
+/// as soon as it is made joinable.
+std::thread reconciler_thread;
 
-UpperQuota *get() { return quota_slot ? &*quota_slot : nullptr; }
+UpperQuota *get() { return quota_slot; }
 
 /// Rust: a.saturating_add(b) / a.saturating_sub(b) / a.saturating_mul(b).
 uint64_t saturating_mul(uint64_t a, uint64_t b) {
@@ -154,6 +173,9 @@ void apply(uint64_t reserved, uint64_t actual) {
 }
 
 void request_measure(UpperQuota &q, State &s) {
+    // Rust: set under the guard, notify while holding it (parking_lot's
+    // Condvar::notify_one) -- the waiter is in the same critical section
+    // either way, so no wakeup can be lost.
     if (!s.wanted) {
         s.wanted = true;
         q.wake.notify_one();
@@ -245,33 +267,48 @@ uint64_t xattr_bytes(std::string_view path) {
         while (end < static_cast<size_t>(n) && buf[end] != 0) {
             ++end;
         }
+        // Rust's split advances the iterator; the C++ loop advances start by
+        // hand, before every branch that leaves the iteration (the UTF-8 skip
+        // included: a `continue` that did not move start rescan the same
+        // segment forever).
+        const size_t next = end + 1;
         if (end > start) {
             const std::string_view name(reinterpret_cast<const char *>(buf.data() + start),
                                         end - start);
+            // Rust: let Ok(name) = std::str::from_utf8(name) else { continue };
+            if (!is_valid_utf8(name)) {
+                start = next;
+                continue;
+            }
             // An empty buffer asks for the value's size.
             auto v = sys::lgetxattr(path, name, static_cast<uint8_t *>(nullptr), 0);
             const uint64_t value_len = v.has_value() ? static_cast<uint64_t>(*v) : 0;
             total = saturating_add(total, static_cast<uint64_t>(name.size()) + value_len);
         }
-        start = end + 1;
+        start = next;
     }
     return total;
 }
 
 /// The background measurer: waits for a request, then measures (at most
 /// once per RECONCILE).
-void reconciler() {
-    UpperQuota *q = get();
-    if (q == nullptr) {
-        return;
-    }
+///
+/// The wait is the Rust one, on ONE mutex: `q.wake.wait(state_lock, pred)`
+/// takes the state mutex, releases it for the duration of the sleep and takes
+/// it back to re-check the flag, so the check and the start of the sleep are
+/// one critical section and a notify can never fall between them. No second
+/// mutex (copyup measured that shape losing a wakeup under 500k back-to-back
+/// requests), no polling, no timeout.
+void cobble_libstop(UpperQuota &q) {
     std::optional<std::chrono::steady_clock::time_point> last;
     for (;;) {
         {
-            std::unique_lock<std::mutex> lock(q->state_mutex);
-            while (!q->state.wanted) {
-                q->wake.wait(lock);
-            }
+            // Rust: `while !s.wanted { q.wake.wait(&mut s); }` -- the flag is
+            // read and the sleep started under ONE mutex, the state mutex that
+            // condition_variable takes and releases around the wait, so a
+            // notify cannot fall between the check and the wait.
+            std::unique_lock<std::mutex> state_lock(q.state_mutex);
+            q.wake.wait(state_lock, [&q] { return q.state.wanted; });
         }
         if (last) {
             const auto since = std::chrono::steady_clock::now() - *last;
@@ -280,22 +317,20 @@ void reconciler() {
             }
         }
         {
-            std::lock_guard<std::mutex> guard(q->state_mutex);
-            q->state.wanted = false;
-            q->state.scanning = true;
-            q->state.grown_during_scan = 0;
+            std::lock_guard<std::mutex> guard(q.state_mutex);
+            q.state.wanted = false;
+            q.state.scanning = true;
+            q.state.grown_during_scan = 0;
         }
         const auto started = std::chrono::steady_clock::now();
-        const uint64_t total = measure(q->roots);
-        std::lock_guard<std::mutex> guard(q->state_mutex);
-        State &s = q->state;
+        const uint64_t total = measure(q.roots);
+        std::lock_guard<std::mutex> guard(q.state_mutex);
+        State &s = q.state;
         const bool first = !s.measured;
         const uint64_t grown = s.grown_during_scan;
         s.used = saturating_add(total, grown);
-        // Rust: log::info!("max_upper_bytes: measured {} bytes over {:?} in {} ms ({} bytes grown
-        // meanwhile)", total, q.roots, started.elapsed().as_millis(), s.grown_during_scan);
         LOG_INFO("max_upper_bytes: measured {} bytes over {} in {} ms ({} bytes grown meanwhile)",
-                 total, ovl::dbg(q->roots),
+                 total, ovl::dbg(q.roots),
                  std::chrono::duration_cast<std::chrono::milliseconds>(
                      std::chrono::steady_clock::now() - started)
                      .count(),
@@ -308,10 +343,10 @@ void reconciler() {
         s.scanning = false;
         s.measured = true;
         last = std::chrono::steady_clock::now();
-        if (first && s.used > q->cap) {
+        if (first && s.used > q.cap) {
             LOG_WARN("max_upper_bytes: {} charge {} bytes, above the cap {}; growth fails with "
                      "ENOSPC until it shrinks",
-                     ovl::dbg(q->roots), s.used, q->cap);
+                     ovl::dbg(q.roots), s.used, q.cap);
         }
     }
 }
@@ -346,7 +381,7 @@ void init(uint64_t cap, const std::string *upperdir) {
     s.wanted = true;
     s.reported = std::nullopt;
     // Rust: QUOTA.set(q) -- absent so far (checked above), so this sets it.
-    quota_slot.emplace(std::move(q));
+    quota_slot = new UpperQuota(std::move(q));
 }
 
 void start() {
@@ -355,9 +390,20 @@ void start() {
     }
     // Rust: thread::Builder::new().name("upper-quota").spawn(reconciler).
     // C++: std::thread carries no name; nothing in the daemon reads it.
+    //
+    // The thread is std::thread::detach()-style as Rust's Builder-spawn
+    // handle is: it lives for the process. Its exit path is cobble_libstop
+    // (the parking_lot "cobble" pattern): parking_lot's Mutex frees its
+    // thread-list node inside the unlock, so a destructor that waits on the
+    // state mutex while this thread is about to sleep parks on that freed
+    // node and never wakes (measured by the owner: the daemon exits 3 to 15 s
+    // after unmount with this thread asleep in condition_variable_any::wait,
+    // the oracle in 0.145 s). Draining the condition instead of waiting on it
+    // keeps the thread going until the process dies.
+    UpperQuota *q = get();
     try {
-        std::thread thread(reconciler);
-        thread.detach();
+        reconciler_thread = std::thread([q] { cobble_libstop(*q); });
+        reconciler_thread.detach();
     } catch (const std::system_error &e) {
         LOG_ERROR("max_upper_bytes: starting the measuring thread failed ({}); the counter is "
                   "never corrected",
@@ -459,6 +505,10 @@ uint64_t measure(const std::vector<std::string> &roots) {
         }
         // Rust: for e in rd.flatten() { let Ok(m) = e.metadata() else { continue }; ... }
         for (const auto &entry : *rd) {
+            // Rust: let Ok(m) = e.metadata() else { continue };
+            if (!entry.metadata) {
+                continue;
+            }
             const struct stat &m = *entry.metadata;
             if (S_ISDIR(m.st_mode)) {
                 stack.push_back(entry.path);

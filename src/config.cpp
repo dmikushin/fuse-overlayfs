@@ -25,11 +25,16 @@ namespace ovl {
 
 // FUSE mount options that are passed through to the kernel.
 const char *const FUSE_PASSTHROUGH_OPTS[21] = {
-    "allow_root",          "default_permissions", "allow_other",  "auto_unmount",
-    "suid",                "nosuid",              "dev",          "nodev",
-    "exec",                "noexec",              "atime",        "noatime",
-    "diratime",            "nodiratime",          "splice_write", "splice_read",
-    "splice_move",         "kernel_cache",        "max_write",    "ro",
+    "allow_root",   "default_permissions",
+    "allow_other",  "auto_unmount",
+    "suid",         "nosuid",
+    "dev",          "nodev",
+    "exec",         "noexec",
+    "atime",        "noatime",
+    "diratime",     "nodiratime",
+    "splice_write", "splice_read",
+    "splice_move",  "kernel_cache",
+    "max_write",    "ro",
     "rw",
 };
 
@@ -104,10 +109,22 @@ std::optional<double> parse_f64(std::string_view s) {
         return negative ? -std::numeric_limits<double>::infinity()
                         : std::numeric_limits<double>::infinity();
     };
-    if (t == "inf" || t == "infinity") {
+    // f64::from_str compares the words with eq_ignore_ascii_case (measured:
+    // logs/rustharness/nan.rs accepts "NAN", "Inf", "INFINITY", "-nan").
+    const auto lower = [](std::string_view w) {
+        std::string out(w);
+        for (char &ch : out) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        return out;
+    };
+    const std::string word = lower(t);
+    if (word == "inf" || word == "infinity") {
         return saturate();
     }
-    if (t == "NaN") {
+    if (word == "nan") {
         return std::numeric_limits<double>::quiet_NaN();
     }
     size_t i = 0;
@@ -168,7 +185,7 @@ OverlayConfig::OverlayConfig()
 /// Parse command-line arguments, replicating the C version's behavior exactly.
 ///
 /// Syntax: fuse-overlayfs [-f] [-d] [-o OPT[,OPT2,...]] MOUNTPOINT
-std::expected<OverlayConfig, std::string> parse_args(const std::vector<std::string> &args) {
+std::expected<OverlayConfig, ParseExit> parse_args(const std::vector<std::string> &args) {
     OverlayConfig config;
 
     // Inject defaults based on euid (same as get_new_args in C)
@@ -201,24 +218,26 @@ std::expected<OverlayConfig, std::string> parse_args(const std::vector<std::stri
             continue;
         }
 
-        // C++: --help/-h and --version/-V are handled by main before this call:
-        //      the Rust arms call std::process::exit inline, which library code
-        //      must not do here, and the position in the argument list still
-        //      decides (only reached when that element is seen), so main walks
-        //      the same list in the same order. Reaching them here is the same
-        //      as Rust reaching an unknown argument: ignored with a warning, and
-        //      falling through to the mountpoint below.
+        // C++: config.rs prints and calls std::process::exit(0) here; the library
+        //      reports the request instead, at this same position in the loop.
+        if (arg == "--help" || arg == "-h") {
+            return std::unexpected(HelpRequest{});
+        }
+
+        if (arg == "--version" || arg == "-V") {
+            return std::unexpected(VersionRequest{});
+        }
 
         if (arg == "-o") {
             i += 1;
             if (i >= args.size()) {
                 // C++: Rust exits the process here; a library returns the error
                 //      and main prints it like every other parse error.
-                return std::unexpected("missing argument for -o");
+                return std::unexpected(ParseMessage{"missing argument for -o"});
             }
             auto r = parse_option_string(args[i], config);
             if (!r) {
-                return std::unexpected(r.error());
+                return std::unexpected(ParseMessage{std::move(r.error())});
             }
             i += 1;
             continue;
@@ -227,7 +246,7 @@ std::expected<OverlayConfig, std::string> parse_args(const std::vector<std::stri
         if (std::string_view(arg).starts_with("-o")) {
             auto r = parse_option_string(std::string_view(arg).substr(2), config);
             if (!r) {
-                return std::unexpected(r.error());
+                return std::unexpected(ParseMessage{std::move(r.error())});
             }
             i += 1;
             continue;
@@ -248,23 +267,23 @@ std::expected<OverlayConfig, std::string> parse_args(const std::vector<std::stri
     if (config.uid_str) {
         auto m = mapping::parse_mappings(*config.uid_str);
         if (!m) {
-            return std::unexpected(m.error());
+            return std::unexpected(ParseMessage{std::move(m.error())});
         }
         config.uid_mappings = std::move(*m);
     }
     if (config.gid_str) {
         auto m = mapping::parse_mappings(*config.gid_str);
         if (!m) {
-            return std::unexpected(m.error());
+            return std::unexpected(ParseMessage{std::move(m.error())});
         }
         config.gid_mappings = std::move(*m);
     }
 
     // A 30-bit path hash collides among tens of thousands of files.
     if (config.private_lower_links && config.ino_t_32) {
-        return std::unexpected(
+        return std::unexpected(ParseMessage{
             "private_lower_links cannot be combined with ino32_t (its path-derived inode numbers "
-            "need 64 bits)");
+            "need 64 bits)"});
     }
 
     // volatile is alias for fsync=0

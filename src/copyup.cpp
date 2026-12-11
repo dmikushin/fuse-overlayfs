@@ -6,7 +6,6 @@
 #include "copyup.hpp"
 
 #include <fcntl.h>
-#include <linux/stat.h>
 #include <sys/stat.h>
 #include <unistd.h>
 

@@ -19,12 +19,32 @@
         "CMAKE_CXX_EXTENSIONS": "OFF",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }
+    },
+    {
+      "name": "asan",
+      "displayName": "asan: the default configuration under AddressSanitizer + UBSan",
+      "description": "A second build tree, build-asan, with -fsanitize=address,undefined -fno-omit-frame-pointer. Used by the gate that runs the unit tests and one parity pass against an instrumented daemon; never for release binaries.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_STANDARD": "23",
+        "CMAKE_CXX_STANDARD_REQUIRED": "ON",
+        "CMAKE_CXX_EXTENSIONS": "OFF",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "OVL_SANITIZE": "ON"
+      }
     }
   ],
   "buildPresets": [
     {
       "name": "default",
       "configurePreset": "default",
+      "jobs": 8
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
       "jobs": 8
     }
   ],

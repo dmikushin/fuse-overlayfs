@@ -44,6 +44,27 @@ TEST(Node, test_create_dir_node) {
     EXPECT_FALSE(dir.get_child(bytes("nonexistent")).has_value());
 }
 
+// C++: not a Rust test (node.rs has none for a re-insert). Rust's
+// HashMap::insert returns the OLD value for the key; C++ insert_or_assign's
+// iterator reads the NEW one, which made insert_child report the id it had
+// just written (review N3, reproduced in
+// ~/scratch/fuse-overlayfs-cpp/review/leaftest/node_insert_check.cpp).
+TEST(Node, test_insert_child_returns_previous_id) {
+    NodeArena arena;
+    OvlNode dir_node(bytes("dir"), 0, 200, 1, true);
+
+    OvlNode first_node(bytes("x"), 0, 300, 1, false);
+    NodeId first = arena.insert(std::move(first_node));
+    EXPECT_FALSE(dir_node.insert_child(bytes("x"), first).has_value());
+
+    OvlNode second_node(bytes("y"), 0, 301, 1, false);
+    NodeId second = arena.insert(std::move(second_node));
+    std::optional<NodeId> previous = dir_node.insert_child(bytes("x"), second);
+    ASSERT_TRUE(previous.has_value());
+    EXPECT_EQ(*previous, first) << "insert_child must return the REPLACED id";
+    EXPECT_EQ(dir_node.get_child(bytes("x")), std::optional<NodeId>(second));
+}
+
 TEST(Node, test_node_arena) {
     NodeArena arena;
     OvlNode node(bytes("a"), 0, 100, 1, false);
