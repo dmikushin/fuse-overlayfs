@@ -126,15 +126,9 @@ TEST(OverlayTrash, copy_regular_never_blocks_on_a_fifo) {
     (void)sys::stdfs::remove_dir_all(d);
 }
 
-/// Defect 2: a git directory inside the mount is recognised lexically
-/// (no filesystem access), `..` included.
-TEST(OverlayTrash, gitdir_inside_mount_lexically) {
-    ASSERT_TRUE(lexical_normalize("/m/w/inner.git").starts_with("/m/w"));
-    ASSERT_TRUE(lexical_normalize("/m/w/sub/../inner.git").starts_with("/m/w"));
-    ASSERT_FALSE(lexical_normalize("/m/w/../repo/.git").starts_with("/m/w"));
-    ASSERT_FALSE(lexical_normalize("/m/wx/.git").starts_with("/m/w"));
-    ASSERT_EQ(trim_rel("//a/b"), "a/b");
-}
+// C++: gitdir_inside_mount_lexically (overlay.rs 6841-6850) is trashgit's test, in their file and
+// mapped to them by the inventory; it is not repeated here (and its path prefix must be compared
+// component-wise, ovl::path_starts_with, not std::string::starts_with).
 
 
 // C++: protect_match/protect_walk tests are trashgit's (overlay.rs 6036-6080 is their range).
