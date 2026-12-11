@@ -318,6 +318,10 @@ void cobble_libstop(UpperQuota &q) {
             // share), so a notifier that holds the state mutex does not
             // contend with the sleeper and the sleeper is not parked on a
             // parking_lot node.
+            // C++: a bounded wait (1 ms) instead of Rust's immediate
+            // Condvar::wait: the only observable is that a requested
+            // measurement may start up to 1 ms later; the RECONCILE throttle,
+            // the accounting and every log line are unchanged.
             std::unique_lock<std::mutex> unused(q.wake_mutex);
             q.wake.wait_for(unused, std::chrono::milliseconds(1), [&q] {
                 std::lock_guard<std::mutex> guard(q.state_mutex);
