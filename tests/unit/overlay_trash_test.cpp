@@ -20,8 +20,8 @@ namespace {
 std::string scratch(const std::string &name) {
     const std::string d = "/home/marcusmae/scratch/fuse-overlayfs/cpp-port/logs/trash-tests/" + name +
                           "-" + std::to_string(::getpid());
-    (void)remove_tree(d);
-    if (!create_dir_all(d)) {
+    (void)sys::stdfs::remove_dir_all(d);
+    if (!sys::stdfs::create_dir_all(d)) {
         ADD_FAILURE() << "mkdir " << d;
     }
     return d;
@@ -57,7 +57,7 @@ TEST(OverlayTrash, make_room_evicts_in_git_oldest_first_only) {
     ASSERT_EQ(std::make_tuple(h.fixed_count(), h.fixed_bytes(), h.in_git.first),
               std::make_tuple(2u, 200u, 0u));
     ASSERT_EQ(h.short_by(150, 300), 50u);
-    (void)remove_tree(d);
+    (void)sys::stdfs::remove_dir_all(d);
 }
 
 /// Evict-on-fit: whether a new entry fits once every in-git entry is
@@ -103,7 +103,7 @@ TEST(OverlayTrash, make_room_stops_once_the_need_fits) {
     ASSERT_TRUE(e.contains("00000000000000000002-2"));
     ASSERT_TRUE(e.contains("00000000000000000003-3"));
     ASSERT_TRUE(e.contains("00000000000000000004-4"));
-    (void)remove_tree(d);
+    (void)sys::stdfs::remove_dir_all(d);
 }
 
 /// Defect 1: copying a FIFO never opens it for reading (that blocks
@@ -122,8 +122,8 @@ TEST(OverlayTrash, copy_regular_never_blocks_on_a_fifo) {
     auto r = trash_copy_regular(p, d + "/q", ident, true);
     ASSERT_FALSE(r.has_value());
     ASSERT_EQ(r.error().err, EAGAIN);
-    ASSERT_FALSE(path_exists(d + "/q"));
-    (void)remove_tree(d);
+    ASSERT_FALSE(sys::stdfs::path_exists(d + "/q"));
+    (void)sys::stdfs::remove_dir_all(d);
 }
 
 /// Defect 2: a git directory inside the mount is recognised lexically

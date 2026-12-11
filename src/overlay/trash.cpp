@@ -43,152 +43,10 @@
 #include "sys/dir.hpp"
 #include "sys/fs.hpp"
 #include "sys/io.hpp"
+#include "sys/stdfs.hpp"
 #include "util.hpp"
 
 namespace ovl {
-
-// C++: the std::fs calls with no sys wrapper (sysb owns the syscalls, not these conveniences;
-// message of 2026-12-11). They are Rust std::fs operations: create_dir_all, remove_dir_all,
-// read (a whole file), append (OpenOptions create+append), sync_all on a directory, read_dir of
-// names, symlink, exists.
-
-/// Errno of a wrapper's FsError.
-static int errno_of(const FsError &e) { return e.err; }
-
-/// Rust std::fs::create_dir_all: every missing component (mkdirat, EEXIST tolerated), stopping at
-/// the first other failure.
-static std::expected<void, int> create_dir_all(std::string_view path) {
-    std::string seen;
-    std::size_t i = 0;
-    while (i <= path.size()) {
-        const std::size_t slash = path.find('/', i);
-        const std::size_t end = slash == std::string_view::npos ? path.size() : slash;
-        seen.assign(path.substr(0, end));
-        if (!seen.empty()) {
-            (void)sys::mkdirat(AT_FDCWD, seen, 0777);
-            const int e = errno;
-            if (e != 0 && e != EEXIST) {
-                auto st = sys::fstatat(AT_FDCWD, seen, AT_SYMLINK_NOFOLLOW);
-                if (!st || !S_ISDIR(st->st_mode)) {
-                    return std::unexpected(e);
-                }
-            }
-        }
-        if (slash == std::string_view::npos) {
-            break;
-        }
-        i = slash + 1;
-    }
-    return {};
-}
-
-/// Rust std::fs::remove_dir_all: children first, then the directory (as remove_tree).
-static std::expected<void, int> remove_tree(std::string_view path) {
-    auto st = sys::fstatat(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW);
-    if (!st) {
-        return std::unexpected(errno_of(st.error()));
-    }
-    if (!S_ISDIR(st->st_mode)) {
-        auto r = sys::unlinkat(AT_FDCWD, path, 0);
-        return r ? std::expected<void, int>{} : std::unexpected(errno_of(r.error()));
-    }
-    auto d = sys::DirStream::from_raw_fd(sys::open_trusted(path, O_RDONLY | O_DIRECTORY, 0)
-                                             .transform([](sys::UniqueFd fd) { return fd.into_raw(); })
-                                             .value_or(-1));
-    if (!d) {
-        return std::unexpected(errno_of(d.error()));
-    }
-    const std::string base(path);
-    while (const auto e = d->next_entry()) {
-        if (e->name == "." || e->name == "..") {
-            continue;
-        }
-        if (auto r = remove_tree(base + "/" + e->name); !r) {
-            return r;
-        }
-    }
-    auto r = sys::unlinkat(AT_FDCWD, path, AT_REMOVEDIR);
-    return r ? std::expected<void, int>{} : std::unexpected(errno_of(r.error()));
-}
-
-/// Rust std::fs::read (the whole file, bytes).
-static std::expected<std::string, int> read_file(std::string_view path) {
-    auto fd = sys::open_trusted(path, O_RDONLY, 0);
-    if (!fd) {
-        return std::unexpected(errno_of(fd.error()));
-    }
-    std::string out;
-    char buf[4096];
-    for (;;) {
-        auto n = sys::read(fd->as_raw_fd(), reinterpret_cast<uint8_t *>(buf), sizeof buf);
-        if (!n) {
-            return std::unexpected(errno_of(n.error()));
-        }
-        if (*n == 0) {
-            break;
-        }
-        out.append(buf, *n);
-    }
-    return out;
-}
-
-/// std::fs::OpenOptions::new().create(true).append(true).open(PATH), then write BYTES in full.
-static std::expected<void, int> append_file(std::string_view path, std::string_view bytes) {
-    auto fd = sys::open_trusted(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
-    if (!fd) {
-        return std::unexpected(errno_of(fd.error()));
-    }
-    std::size_t done = 0;
-    while (done < bytes.size()) {
-        auto w = sys::write(fd->as_raw_fd(), reinterpret_cast<const uint8_t *>(bytes.data() + done),
-                            bytes.size() - done);
-        if (!w) {
-            return std::unexpected(errno_of(w.error()));
-        }
-        done += *w;
-    }
-    return {};
-}
-
-/// std::fs::File::open(DIR)?.sync_all(): open the directory, fsync it, close it.
-static std::expected<void, int> sync_dir(std::string_view dir) {
-    auto fd = sys::open_trusted(dir, O_RDONLY | O_DIRECTORY, 0);
-    if (!fd) {
-        return std::unexpected(errno_of(fd.error()));
-    }
-    auto r = sys::fsync(fd->as_raw_fd());
-    return r ? std::expected<void, int>{} : std::unexpected(errno_of(r.error()));
-}
-
-/// std::fs::read_dir(PATH)?.flatten() over file names (std::fs::DirEntry::file_name is the raw
-/// bytes; the type byte is fs::DirEntry::file_type().is_dir()).
-static std::expected<std::vector<std::pair<std::string, bool>>, int> read_dir_names(
-    std::string_view path) {
-    auto fd = sys::open_trusted(path, O_RDONLY | O_DIRECTORY, 0);
-    if (!fd) {
-        return std::unexpected(errno_of(fd.error()));
-    }
-    auto d = sys::DirStream::from_fd(std::move(*fd));
-    if (!d) {
-        return std::unexpected(errno_of(d.error()));
-    }
-    std::vector<std::pair<std::string, bool>> out;
-    while (const auto e = d->next_entry()) {
-        out.emplace_back(e->name, e->dtype == DT_DIR);
-    }
-    return out;
-}
-
-/// std::fs::symlink: symlinkat(target, AT_FDCWD, linkpath).
-static std::expected<void, int> symlink_file(std::string_view target, std::string_view linkpath) {
-    auto r = sys::symlinkat(target, AT_FDCWD, linkpath);
-    return r ? std::expected<void, int>{} : std::unexpected(errno_of(r.error()));
-}
-
-/// std::path::Path::exists(): a stat that succeeds (symlink_metadata: no link followed).
-static bool path_exists(std::string_view path) {
-    return static_cast<bool>(sys::fstatat(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW));
-}
 
 // C++: KeepKind, KeepPlan, Staged, TrashClass, TrashEntry, TrashEntries, TrashHolding and
 // ProtectState are declared by overlay.hpp (ovcore), in Rust order; the functions below are mine.
@@ -204,15 +62,16 @@ TrashEntries trash_load(std::string_view trash);
 std::expected<uint64_t, FsError> trash_copy_regular(
     std::string_view src, std::string_view dst,
     const std::tuple<uint64_t, uint64_t, uint64_t, int64_t, int64_t> &ident, bool sync) {
-    // C++: Rust std::fs::OpenOptions::open has an absolute path and a custom flag (no
-    // O_DIRECTORY); openat2's resolve_clamp_permission (kernel 6.x) refuses OPENAT2_RESOLVE_IN_ROOT
-    // for such an open, so this is plain open(2) with the same flags, which also keeps the FIFO
-    // unopened (O_NONBLOCK: open succeeds or fails, it never waits for a writer).
-    sys::UniqueFd from(::open(std::string(src).c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
+    // C++: Rust std::fs::OpenOptions::open with custom flags (no O_DIRECTORY). Kept as open(2)
+    // with the same flags rather than safe_openat: openat2's resolve_clamp_permission (kernel 6.x)
+    // refuses OPENAT2_RESOLVE_IN_ROOT for an absolute path with neither O_DIRECTORY nor
+    // O_CREAT|O_TMPFILE, and the open never follows a link (O_NOFOLLOW), the concern openat2
+    // answers. O_NONBLOCK keeps the FIFO unopened for reading: it never waits for a writer.
+    auto from = sys::stdfs::open(src, O_RDONLY | O_NONBLOCK | O_NOFOLLOW, 0);
     if (!from) {
-        return std::unexpected(FsError::from_errno(errno));
+        return std::unexpected(FsError::from_errno(from.error()));
     }
-    auto m = sys::fstat(from.as_raw_fd());
+    auto m = sys::fstat(from->as_raw_fd());
     if (!m) {
         return std::unexpected(m.error());
     }
@@ -231,33 +90,17 @@ std::expected<uint64_t, FsError> trash_copy_regular(
     if (!to) {
         return std::unexpected(to.error());
     }
-    // std::io::copy: the read, then the write, per 8 KiB chunk.
-    std::uint64_t n = 0;
-    std::vector<std::uint8_t> buf(8 * 1024);
-    for (;;) {
-        auto r = sys::read(from.as_raw_fd(), buf.data(), buf.size());
-        if (!r) {
-            return std::unexpected(r.error());
-        }
-        if (*r == 0) {
-            break;
-        }
-        std::size_t done = 0;
-        while (done < *r) {
-            auto w = sys::write(to->as_raw_fd(), buf.data() + done, *r - done);
-            if (!w) {
-                return std::unexpected(w.error());
-            }
-            done += *w;
-        }
-        n += *r;
+    // std::io::copy: stdfs::copy_fd reads and writes in full, EINTR retried.
+    auto n = sys::stdfs::copy_fd(from->as_raw_fd(), to->as_raw_fd());
+    if (!n) {
+        return std::unexpected(FsError::from_errno(n.error()));
     }
     if (sync) {
         if (auto s = sys::fsync(to->as_raw_fd()); !s) {
             return std::unexpected(s.error());
         }
     }
-    return n;
+    return *n;
 }
 
 /// Rust `{:?}` of `std::time::Duration::from_secs_f64(S)`: "0ns", "500ms", "3s", "10s", "1ns"
@@ -295,9 +138,9 @@ static std::optional<std::string> path_parent(const std::string& p) {
 std::expected<void, FsError> trash_sync_dirs(std::string_view trash, std::string_view dst) {
     std::optional<std::string> d = path_parent(std::string(dst));
     while (d.has_value()) {
-        auto r = sync_dir(*d);
+        auto r = sys::sync_dir(*d);
         if (!r) {
-            return std::unexpected(FsError::from_errno(r.error()));
+            return std::unexpected(r.error());
         }
         if (*d == trash) {
             break;
@@ -309,7 +152,7 @@ std::expected<void, FsError> trash_sync_dirs(std::string_view trash, std::string
 
 /// Record an eviction (an entry removed to make room) in <trash>.log.
 void trash_log_eviction(std::string_view trash, std::string_view stamp, uint64_t bytes) {
-    (void)append_file(
+    (void)sys::stdfs::write(
         std::string(trash) + ".log",
         std::format("{{\"evicted\": \"{}\", \"bytes\": {}, \"class\": \"in-git\"}}\n", stamp,
                     bytes));
@@ -320,7 +163,7 @@ void trash_log_eviction(std::string_view trash, std::string_view stamp, uint64_t
 /// Record a removal refused because its file does not fit in the trash.
 void trash_log_refused(std::string_view trash, std::string_view rel, uint64_t bytes, uint64_t max,
                        const TrashHolding& kept) {
-    (void)append_file(
+    (void)sys::stdfs::write(
         std::string(trash) + ".log",
         std::format(
             "{{\"refused\": {}, \"bytes\": {}, \"trash_max\": {}, \"short_by\": {}, "
@@ -389,7 +232,7 @@ void trash_make_room(std::string_view trash, TrashEntries& entries, uint64_t nee
         }
         const TrashEntry e = std::move(it->second);
         entries.erase(it);
-        auto r = remove_tree(std::string(trash) + "/" + *oldest);
+        auto r = sys::stdfs::remove_dir_all(std::string(trash) + "/" + *oldest);
         if (r) {
             trash_log_eviction(trash, *oldest, e.bytes);
         } else if (r.error() == ENOENT) {
@@ -483,12 +326,12 @@ static std::optional<std::uint64_t> parse_u64_trimmed(std::string_view s) {
 /// is gone) leaves it entirely.
 void trash_consume_expired(std::string_view trash, TrashEntries& entries) {
     const std::string dir = std::string(trash) + ".expired.d";
-    auto rd = read_dir_names(dir);
+    auto rd = sys::read_dir_names(dir);
     if (!rd) {
         return;
     }
-    for (const auto& [name, is_dir] : *rd) {
-        (void)is_dir;
+    for (const auto& [name, dtype] : *rd) {
+        (void)dtype;
         // Rust: f.file_name().to_string_lossy().starts_with('.').
         if (!name.empty() && name[0] == '.') {
             continue;
@@ -497,10 +340,10 @@ void trash_consume_expired(std::string_view trash, TrashEntries& entries) {
         std::string text;
         // C++: Rust read_to_string: an invalid UTF-8 file gives Err(InvalidData), which
         // unwrap_or_default turns into "" (same as no text). Expiry reports are ASCII.
-        if (auto t = read_file(path); t) {
+        if (auto t = sys::stdfs::read_to_string(path); t) {
             text = std::move(*t);
         }
-        (void)sys::unlinkat(AT_FDCWD, path, 0);
+        (void)sys::stdfs::remove_file(path);
         for (const std::string& line : rust_lines(text)) {
             const std::optional<std::string_view> stamp = expiry_field(line, "expired");
             const std::optional<std::string_view> bytes_text = expiry_field(line, "bytes");
@@ -512,7 +355,8 @@ void trash_consume_expired(std::string_view trash, TrashEntries& entries) {
                 LOG_WARN("trash: ignoring a malformed expiry report {}: {}", path, line);
                 continue;
             }
-            const bool gone = !path_exists(std::string(trash) + "/" + std::string(*stamp));
+            const bool gone = !sys::stdfs::exists(std::string(trash) + "/" + std::string(*stamp))
+                                   .value_or(false);
             auto it = entries.find(std::string(*stamp));
             if (it != entries.end()) {
                 it->second.bytes = it->second.bytes > *bytes ? it->second.bytes - *bytes : 0;
@@ -750,34 +594,34 @@ std::expected<Staged, int> OverlayFs::trash_stage(KeepPlan plan, bool may_wait) 
     {
         const auto made = [&]() -> std::expected<void, int> {
             // Rust: if let Some(parent) = dst.parent(): always Some here (<trash>/<stamp>/<rel>).
-            if (auto r = create_dir_all(*path_parent(dst)); !r) {
+            if (auto r = sys::stdfs::create_dir_all(*path_parent(dst)); !r) {
                 return std::unexpected(r.error());
             }
             switch (plan.kind) {
             case KeepKind::Link:
-                if (auto r = sys::linkat(AT_FDCWD, plan.src, AT_FDCWD, dst, 0); !r) {
-                    return std::unexpected(errno_of(r.error()));
+                if (auto r = sys::stdfs::hard_link(plan.src, dst); !r) {
+                    return std::unexpected(r.error());
                 }
                 break;
             case KeepKind::Symlink: {
-                auto target = sys::readlinkat(AT_FDCWD, plan.src);
+                auto target = sys::stdfs::read_link(plan.src);
                 if (!target) {
-                    return std::unexpected(errno_of(target.error()));
+                    return std::unexpected(target.error());
                 }
-                if (auto r = symlink_file(*target, dst); !r) {
+                if (auto r = sys::stdfs::symlink(*target, dst); !r) {
                     return std::unexpected(r.error());
                 }
                 break;
             }
             case KeepKind::Copy:
                 if (auto r = trash_copy_regular(plan.src, dst, plan.ident, sync); !r) {
-                    return std::unexpected(errno_of(r.error()));
+                    return std::unexpected(r.error().err);
                 }
                 break;
             }
             if (sync) {
                 if (auto r = trash_sync_dirs(trash, dst); !r) {
-                    return std::unexpected(errno_of(r.error()));
+                    return std::unexpected(r.error().err);
                 }
             }
             return {};
@@ -794,7 +638,7 @@ std::expected<Staged, int> OverlayFs::trash_stage(KeepPlan plan, bool may_wait) 
     }
     // Err(e)
     const int e = *made_err;
-    (void)remove_tree(dir);
+    (void)sys::stdfs::remove_dir_all(dir);
     {
         auto &shared = *trash_shared;
         std::unique_lock lock(shared.entries_mutex);
@@ -869,7 +713,7 @@ void OverlayFs::trash_wait_fit(uint64_t size) {
 void OverlayFs::trash_discard(Staged staged) {
     if (config.trash.has_value() && staged.stamp.has_value()) {
         const std::string &trash = *config.trash;
-        (void)remove_tree(trash + "/" + *staged.stamp);
+        (void)sys::stdfs::remove_dir_all(trash + "/" + *staged.stamp);
         auto &shared = *trash_shared;
         std::unique_lock lock(shared.entries_mutex);
         if (shared.entries.has_value()) {
