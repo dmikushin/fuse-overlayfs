@@ -42,11 +42,15 @@ inline constexpr uint64_t INODE_COST = 1024;
 /// Rust: #[must_use] pub struct Ticket(u64); Drop returns the reservation.
 /// C++: the destructor of Ticket calls settle(0) unless the ticket was
 /// settled; there is no std::mem::forget in settle, so `reserved` is saved.
+namespace detail {
+/// Rust: the module scope a Drop impl shares with its struct. The two Drop
+/// impls (Ticket, Held) and init() are defined here in quota.cpp.
+void ticket_drop(uint64_t bytes) noexcept;
+void held_drop(uint64_t bytes) noexcept;
+} // namespace ovl::quota::detail
+
 class Ticket {
 public:
-    /// Take over a reservation made by reserve(). Not for public use: a
-    /// Ticket is produced by reserve().
-    explicit Ticket(uint64_t bytes) noexcept : bytes_(bytes) {}
     Ticket(Ticket &&other) noexcept : bytes_(other.bytes_), active_(other.active_) {
         other.active_ = false;
     }
@@ -66,9 +70,19 @@ public:
     Ticket &operator=(const Ticket &) = delete;
 
     uint64_t bytes() const noexcept { return bytes_; }
+    /// Rust: std::mem::forget(t): the destructor must not return the
+    /// reservation a second time (settle() and hold() hand it on).
+    void disarm() noexcept { active_ = false; }
+
+    /// Not in Rust (there the tuple field is the door); the one way to build
+    /// a Ticket from reserve() and hold().
+    static Ticket of(uint64_t bytes) noexcept { return Ticket(bytes); }
 
 private:
-    void drop() noexcept;
+    /// Rust: `pub struct Ticket(u64)` -- the field is reachable inside the
+    /// module only; C++: a private constructor, reached by Ticket::of().
+    Ticket(uint64_t bytes) noexcept : bytes_(bytes) {}
+    void drop() noexcept { detail::ticket_drop(bytes_); }
     uint64_t bytes_;
     bool active_ = true;
 };
@@ -78,7 +92,6 @@ private:
 /// measurement replaces the estimate.
 class Held {
 public:
-    explicit Held(uint64_t bytes) noexcept : bytes_(bytes) {}
     Held(Held &&other) noexcept : bytes_(other.bytes_), active_(other.active_) {
         other.active_ = false;
     }
@@ -93,11 +106,17 @@ public:
     }
     /// Rust: `impl Drop for Held` -> apply(self.0, self.0).
     ~Held() { drop(); }
+
     Held(const Held &) = delete;
     Held &operator=(const Held &) = delete;
 
+    /// Not in Rust (there the tuple field is the door); the one way to build
+    /// a Held from hold().
+    static Held of(uint64_t bytes) noexcept { return Held(bytes); }
+
 private:
-    void drop() noexcept;
+    explicit Held(uint64_t bytes) noexcept : bytes_(bytes) {}
+    void drop() noexcept { detail::held_drop(bytes_); }
     uint64_t bytes_;
     bool active_ = true;
 };

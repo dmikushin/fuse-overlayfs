@@ -47,6 +47,9 @@ public:
     const T &operator*() const { return *data_; }
     const T *get() const { return data_; }
 
+    /// Rust: `drop(guard)` in the middle of a scope; the guard is inert after.
+    void unlock() { lock_.unlock(); }
+
 private:
     std::shared_lock<std::shared_mutex> lock_;
     const T *data_;
@@ -62,6 +65,9 @@ public:
     T *operator->() const { return data_; }
     T &operator*() const { return *data_; }
     T *get() const { return data_; }
+
+    /// Rust: `drop(guard)` in the middle of a scope; the guard is inert after.
+    void unlock() { lock_.unlock(); }
 
 private:
     std::unique_lock<std::shared_mutex> lock_;
