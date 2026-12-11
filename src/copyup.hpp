@@ -60,12 +60,12 @@ std::expected<WdClaim<T>, FsError> claim_wd_name(uint64_t &wd_counter, Make make
                 return WdClaim<T>{name, name, std::move(*made)};
             }
         }
-        if (made.error() == FsError(EEXIST)) {
+        if (made.error() == FsError{EEXIST}) {
             continue;
         }
         return std::unexpected(made.error());
     }
-    return std::unexpected(FsError(EEXIST));
+    return std::unexpected(FsError{EEXIST});
 }
 
 /// Create parent directories on the upper layer for a node that needs copy-up.
