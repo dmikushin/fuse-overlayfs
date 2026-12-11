@@ -222,6 +222,19 @@ esac
 maxjobs=$(nproc)
 [ "$jobs" -le "$maxjobs" ] || jobs=$maxjobs
 
+# One run per label: two runs with the same label share (and wipe) the same log
+# directory and the same results file, which silently mixes their results --
+# measured 2026-12-11, an old and a new run of label "build" interleaved result
+# lines. The lock lives beside the log directory, not in it (the directory is
+# wiped below), and is held by this shell until it exits.
+mkdir -p -- "$LOGROOT" || die "cannot create $LOGROOT"
+LOCKFILE=$LOGROOT/.$label.lock
+exec {lockfd}>"$LOCKFILE" || die "cannot create lock $LOCKFILE"
+echo $$ >"$LOCKFILE"
+if ! flock -n "$lockfd"; then
+    die "another run with label '$label' is in progress ($LOCKFILE holds pid $(cat "$LOCKFILE" 2>/dev/null)); wait for it or pick another --label"
+fi
+
 LOGDIR=$LOGROOT/$label
 [ -d "$LOGDIR" ] && rm -rf -- "$LOGDIR"
 mkdir -p -- "$LOGDIR" || die "cannot create $LOGDIR"
