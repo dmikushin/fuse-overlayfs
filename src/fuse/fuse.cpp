@@ -954,6 +954,8 @@ struct SessionState {
     // The filesystem's init() error (fuser session.rs 421-427), 0 when init
     // succeeded; read back by Session::new_ after the handshake.
     int init_error = 0;
+    // Set once the filesystem's init callback has run (the INIT is answered).
+    bool init_done = false;
     std::atomic<uint64_t> unique{0};
 
     // fuser request.rs 72-98: RootAndOwner admits the owner and root, Owner
@@ -1312,6 +1314,7 @@ void cb_init(void *userdata, struct fuse_conn_info *conn) {
         const std::expected<void, int> res = st->filesystem->init(request, cfg);
         ::ovl::fuse::apply_kernel_config(conn, cfg);
         log_capabilities(cfg.capabilities(), cfg.requested());
+        st->init_done = true;
         // fuser session.rs 421-427: an init error is the INIT reply's errno and
         // the session ends; run_impl and Session::new_ read it back through
         // adapter_init_error and fail the way fuser's new() does.
@@ -2121,6 +2124,10 @@ const void *adapter_lowlevel_ops(const void *state) {
 }
 
 size_t adapter_lowlevel_ops_size() { return sizeof(struct fuse_lowlevel_ops); }
+
+bool adapter_init_done(const void *state) {
+    return static_cast<const SessionState *>(state)->init_done;
+}
 
 int adapter_init_error(const void *state) {
     return static_cast<const SessionState *>(state)->init_error;

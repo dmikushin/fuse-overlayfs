@@ -1239,6 +1239,7 @@ size_t adapter_lowlevel_ops_size();
 void adapter_session_set(void *state, struct fuse_session *se);
 void adapter_init(void *state, struct fuse_conn_info *conn);
 int adapter_init_error(const void *state);
+bool adapter_init_done(const void *state);
 
 // fuser: pub struct Session<FS>: a mounted filesystem and its event loop.
 // The adapter owns the Filesystem for the whole session (fuser keeps it inside

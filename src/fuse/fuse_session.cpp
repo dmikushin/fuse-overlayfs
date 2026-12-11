@@ -27,7 +27,6 @@
 #include <vector>
 #include <utility>
 
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <fuse3/fuse_lowlevel.h>
@@ -146,6 +145,35 @@ void loop_worker(fuse_session *se, std::mutex &error_lock, int &first_error, siz
     buf.mem = nullptr;
 }
 
+// The INIT handshake: receive one request and process it through libfuse3's
+// dispatch (the adapter's init callback runs inside), as fuse_loop_mt's do_init
+// does before it starts its workers. A request other than INIT means the kernel
+// queued work before the handshake finished; it is processed the same way and
+// the loop asks again. Returns an error only when the connection broke.
+std::expected<void, std::string> handshake(fuse_session *se, const void *adapter) {
+    for (;;) {
+        if (::fuse_session_exited(se)) {
+            // libfuse3 leaves the session exited once INIT is answered.
+            return {};
+        }
+        struct fuse_buf buf;
+        std::memset(&buf, 0, sizeof(buf));
+        const int size = ::fuse_session_receive_buf(se, &buf);
+        if (size == -EINTR || size == -EAGAIN) {
+            continue;
+        }
+        if (size <= 0) {
+            std::free(buf.mem);
+            return std::unexpected(os_error(size < 0 ? -size : EIO));
+        }
+        ::fuse_session_process_buf(se, &buf);
+        std::free(buf.mem);
+        if (adapter_init_done(adapter)) {
+            return {};
+        }
+    }
+}
+
 // The spawned loop threads (n_threads - 1 of them), started before main.rs
 // forks the daemon: a daemonizing child inherits only the calling thread, so
 // threads spawned after the fork were the only ones left (measured: 3 tasks in
@@ -217,23 +245,11 @@ std::expected<Session, std::string> Session::new_(Filesystem &fs, std::string_vi
     }
     // fuser's MountImpl::new canonicalizes the mountpoint (realpath); a path
     // that does not resolve fails the mount there, before any mount(2).
+    // A regular file is accepted as a mountpoint, as the oracle does on this
+    // host (measured: both mount over the file and then answer EIO).
     char *canonical = ::realpath(std::string(mountpoint).c_str(), nullptr);
     if (canonical == nullptr) {
         return std::unexpected(os_error(errno));
-    }
-    // fuser mnt/fuse_pure.rs fuse_mount_sys: File::open(mountpoint).metadata()
-    // fails with ENOTDIR when the mountpoint is a regular file ("mount failed:
-    // Input/output error (os error 5)" is the kernel's answer to mount(2) on a
-    // file; fuser's own open of the path succeeds, so the failure surfaces from
-    // mount()). A stat that says "not a directory" is the same failure, earlier
-    // and with a message a reader can act on; any other stat is left to
-    // libfuse3.
-    {
-        struct stat st;
-        if (::stat(canonical, &st) == 0 && !S_ISDIR(st.st_mode)) {
-            std::free(canonical);
-            return std::unexpected(os_error(EIO));
-        }
     }
     std::string point(canonical);
     std::free(canonical);
@@ -281,15 +297,21 @@ std::expected<Session, std::string> Session::new_(Filesystem &fs, std::string_vi
         return std::unexpected(os_error(err));
     }
     impl->mounted = true;
-    // The INIT runs here, in this thread, through the adapter's init callback
-    // (fuse_session_loop answers FUSE_INIT and returns); fuser sends the same
-    // reply inside Session::new (session.rs 332-475) and fails new() on the
-    // filesystem's init error.
-    if (::fuse_session_loop(impl->se) != 0) {
-        const int err = errno != 0 ? errno : EIO;
-        ::fuse_session_destroy(impl->se);
-        impl->se = nullptr;
-        return std::unexpected(os_error(err));
+    // The handshake, in this thread, one request at a time, through the
+    // adapter's init callback: fuser sends the INIT reply inside Session::new
+    // (session.rs 332-475) and fails new() on the filesystem's init error.
+    // C++ deviation: fuse_session_loop is libfuse3's BLOCKING loop (it runs
+    // until the session exits, it does not handshake and return); calling it
+    // here consumed the whole session and the worker pool below never started
+    // (measured: a mount with threads=32 ran one task). receive+process of the
+    // INIT request is what fuse_loop_mt's do_init does.
+    {
+        std::expected<void, std::string> hs = handshake(impl->se, adapter.get());
+        if (!hs.has_value()) {
+            ::fuse_session_destroy(impl->se);
+            impl->se = nullptr;
+            return std::unexpected(hs.error());
+        }
     }
     if (const int init_error = adapter_init_error(adapter.get()); init_error != 0) {
         ::fuse_session_destroy(impl->se);
