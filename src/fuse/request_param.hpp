@@ -14,8 +14,6 @@
 // and pid() are 0 and unique() is RequestId(0); the old adapter's value constructor
 // Request(unique, uid, gid, pid) is gone with the libfuse3 adapter.
 //
-// RequestId (fuser: ll/request.rs 51-57, re-exported as fuser::RequestId) lives here rather than
-// in an identifier header because this is the only fuser module of this port that publishes it.
 
 #ifndef OVL_FUSE_REQUEST_PARAM_HPP
 #define OVL_FUSE_REQUEST_PARAM_HPP
@@ -23,19 +21,14 @@
 #include <cstdint>
 
 #include "fuse/ll/fuse_abi.hpp"
+#include "fuse/ll/request.hpp"
 
 namespace ovl::fuse {
 
-// fuser: pub struct RequestId(pub u64): the kernel's unique id of a request.
-// `u64::from(id)` is the implicit conversion; `.v` is the field.
-struct RequestId {
-    uint64_t v = 0;
-    constexpr RequestId() = default;
-    constexpr explicit RequestId(uint64_t value) : v(value) {}
-    constexpr operator uint64_t() const { return v; }
-    friend constexpr bool operator==(RequestId a, RequestId b) { return a.v == b.v; }
-    friend constexpr bool operator<(RequestId a, RequestId b) { return a.v < b.v; }
-};
+// fuser: request_param.rs uses `ll::RequestId` (lib.rs publishes it with `pub use
+// crate::ll::RequestId;`, ll/request.rs 51-57 is its definition). So does this port: RequestId
+// lives in ll/request.hpp (owned by llreq1) and is re-exported here, not defined twice.
+using RequestId = ::ovl::fuse::ll::RequestId;
 
 // fuser: pub struct Request (request_param.rs), #[repr(transparent)] over fuse_in_header.
 class Request {
