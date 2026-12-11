@@ -5,10 +5,12 @@
 // code is otherwise only exercised through a live FUSE mount at P4.
 //
 // The tree is opened through copyup's DirectAccess, so the tests also run the
-// same openat2 path the daemon uses. Unprivileged, mknod of a char device fails
-// with EPERM and the code must fall back to the .wh.<name> file; privileged, the
-// char device is created. Both outcomes are accepted where the Rust leaves the
-// choice to the kernel.
+// same openat2 path the daemon uses. Whether mknod of a char device is allowed
+// depends on the kernel and the filesystem, not on the uid: measured on this
+// host (Linux 7.2.2) even uid 1000 with CapEff=0 creates a 0,0 chardev on both
+// tmpfs and bcachefs, so the char-device arm is the one that runs here and the
+// .wh. fallback is reached by asking for it (can_mknod=false). The tests accept
+// either arm where the Rust leaves the choice to the kernel.
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -25,6 +27,7 @@
 
 #include "direct.hpp"
 #include "sys/fs.hpp"
+#include "sys/xattr.hpp"
 #include "whiteout.hpp"
 #include "xattr.hpp"
 
@@ -70,10 +73,12 @@ TEST(Whiteout, test_create_whiteout_falls_back_to_wh_file) {
     ovl::DirectAccess ds;
     ASSERT_TRUE(ds.load_data_source(dir.path()).has_value());
 
-    // can_mknod = false: the Rust code must create .wh.<name> directly.
+    // can_mknod = false: the Rust code must create .wh.<name> directly, and no
+    // entry at the original name (in particular no char device).
     ASSERT_TRUE(ovl::whiteout::create_whiteout(ds.root_fd(), "sub", "gone", false).has_value());
     EXPECT_TRUE(std::filesystem::exists(dir.child("sub/.wh.gone")));
     EXPECT_FALSE(std::filesystem::exists(dir.child("sub/gone")));
+    EXPECT_FALSE(is_char_whiteout(dir.child("sub/gone")));
 }
 
 TEST(Whiteout, test_create_whiteout_with_mknod_creates_a_char_device_or_falls_back) {
@@ -84,8 +89,8 @@ TEST(Whiteout, test_create_whiteout_with_mknod_creates_a_char_device_or_falls_ba
     ASSERT_TRUE(ds.load_data_source(dir.path()).has_value());
 
     ASSERT_TRUE(ovl::whiteout::create_whiteout(ds.root_fd(), "sub", "gone", true).has_value());
-    // Either the kernel overlayfs form (char device 0,0) or, unprivileged, the
-    // .wh. form -- exactly the Rust fallback.
+    // Either the kernel overlayfs form (char device 0,0) or, where mknod is
+    // refused, the .wh. form -- exactly the Rust fallback.
     const bool device = is_char_whiteout(dir.child("sub/gone"));
     const bool wh_file = std::filesystem::exists(dir.child("sub/.wh.gone"));
     EXPECT_TRUE(device || wh_file);
@@ -148,6 +153,29 @@ TEST(Whiteout, test_set_fd_opaque_creates_the_sentinel) {
     // xattr_set`).
     EXPECT_TRUE(ovl::whiteout::set_fd_opaque(opened->as_raw_fd()).has_value());
     EXPECT_TRUE(std::filesystem::exists(dir.child("d/.wh..wh..opq")));
+
+    // Exactly one of the two namespaces holds the flag, with the value "y" of
+    // length 1: root gets trusted.overlay.opaque, a normal user gets
+    // user.overlay.opaque after trusted.* is refused with EPERM. Both were
+    // measured on this host (logs/whiteout-probe.txt in the port scratch tree).
+    const auto read_xattr = [&](std::string_view name) {
+        char value[8] = {0};
+        return ovl::sys::fgetxattr(opened->as_raw_fd(), name, reinterpret_cast<uint8_t *>(value),
+                                   sizeof(value))
+            .transform([&](size_t n) { return std::string(value, n); });
+    };
+    const auto trusted = read_xattr(ovl::xattr::PRIVILEGED_OPAQUE_XATTR);
+    const auto unprivileged = read_xattr(ovl::xattr::UNPRIVILEGED_OPAQUE_XATTR);
+    const bool root_set = trusted.has_value();
+    if (::geteuid() == 0) {
+        EXPECT_TRUE(root_set) << "root should set trusted.overlay.opaque";
+        EXPECT_FALSE(unprivileged.has_value());
+    } else {
+        EXPECT_FALSE(root_set) << "trusted.* needs CAP_SYS_ADMIN";
+        EXPECT_TRUE(unprivileged.has_value())
+            << "the EPERM fallback should set user.overlay.opaque";
+    }
+    EXPECT_EQ(root_set ? *trusted : *unprivileged, "y");
 }
 
 TEST(Whiteout, test_delete_whiteout_rejects_names_with_nul) {
@@ -160,4 +188,25 @@ TEST(Whiteout, test_delete_whiteout_rejects_names_with_nul) {
     const auto removed = ovl::whiteout::delete_whiteout(ds.root_fd(), std::nullopt, ".", bad);
     ASSERT_FALSE(removed.has_value());
     EXPECT_EQ(removed.error().err, EINVAL);
+}
+
+TEST(Whiteout, test_create_whiteout_reports_eexist_for_a_non_whiteout) {
+    TempDir dir;
+    ASSERT_EQ(::mkdir(dir.child("sub").c_str(), 0700), 0);
+
+    ovl::DirectAccess ds;
+    ASSERT_TRUE(ds.load_data_source(dir.path()).has_value());
+
+    // A real file already sits at the name: mknodat answers EEXIST, the entry
+    // is not a whiteout, and the Rust returns EEXIST instead of overwriting it.
+    ASSERT_EQ(::close(::open(dir.child("sub/busy").c_str(), O_CREAT | O_WRONLY, 0700)), 0);
+    const auto made = ovl::whiteout::create_whiteout(ds.root_fd(), "sub", "busy", true);
+    ASSERT_FALSE(made.has_value());
+    EXPECT_EQ(made.error().err, EEXIST);
+    EXPECT_FALSE(std::filesystem::exists(dir.child("sub/.wh.busy")));
+
+    // Asking for the .wh. form with the same name is not EEXIST (the file is
+    // created, not replaced) -- the Rust fallback opens with O_CREAT.
+    EXPECT_TRUE(ovl::whiteout::create_whiteout(ds.root_fd(), "sub", "busy", false).has_value());
+    EXPECT_TRUE(std::filesystem::exists(dir.child("sub/.wh.busy")));
 }
