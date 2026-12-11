@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "mapping.hpp"
@@ -143,16 +144,33 @@ struct OverlayConfig {
 /// FUSE mount options that are passed through to the kernel.
 extern const char *const FUSE_PASSTHROUGH_OPTS[21];
 
+/// C++: the two requests config.rs answers by printing and exiting inside its own
+/// argv loop (--help/-h, --version/-V). The library does not exit, so parse_args
+/// reports the request to its caller at the very element it meets, keeping the
+/// position of config.rs; main prints with print_help(argv[0]) / print_version()
+/// and exits 0.
+struct HelpRequest {};
+struct VersionRequest {};
+
+/// C++: the failure side of parse_args, in place of the Rust String error: a
+/// message main prints as "fuse-overlayfs: <msg>" and exits 1, or a help/version
+/// request.
+struct ParseMessage {
+    std::string message;
+};
+
+using ParseExit = std::variant<ParseMessage, HelpRequest, VersionRequest>;
+
 /// Parse command-line arguments, replicating the C version's behavior exactly.
 ///
 /// Syntax: fuse-overlayfs [-f] [-d] [-o OPT[,OPT2,...]] MOUNTPOINT
 ///
-/// C++: on "-o" with no following argument returns Err("missing argument for -o")
-///     instead of exiting the process.
-/// C++: --help/-h and --version/-V are NOT handled here (the Rust function calls
-///     std::process::exit); parse_args ignores them as unknown arguments and
-///     main calls print_help()/print_version() before parse_args.
-std::expected<OverlayConfig, std::string> parse_args(const std::vector<std::string> &args);
+/// C++: on "-o" with no following argument returns ParseMessage("missing argument
+///     for -o") instead of exiting the process.
+/// C++: --help/-h and --version/-V return HelpRequest/VersionRequest at the element
+///     where config.rs prints and exits; an element before them that fails returns
+///     ParseMessage first, as the single Rust loop does.
+std::expected<OverlayConfig, ParseExit> parse_args(const std::vector<std::string> &args);
 
 /// Parse a comma-separated option string (from -o opt1,opt2,key=val,...).
 std::expected<void, std::string> parse_option_string(std::string_view opts, OverlayConfig &config);
