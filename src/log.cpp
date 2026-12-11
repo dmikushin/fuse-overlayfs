@@ -158,14 +158,28 @@ std::string_view trim(std::string_view s) {
 
 /// Rust: `env_filter::parser::parse_spec`, minus the `/regex` message filter
 /// (nothing in this project sets one; a spec carrying one is parsed up to the
-/// '/' and the regex is ignored).
+/// '/' and the regex is ignored).  Measured against env_filter 1.0.0 with a
+/// rustc probe: a spec with more than one '/' is rejected as a whole and no
+/// directive from it is applied, a directive with more than one '=' is
+/// rejected alone, and levels are names only (log 0.4.29's LevelFilter::from_str
+/// rejects "4").
 void parse_spec(std::string_view spec) {
     State &s = state();
     std::vector<Directive> parsed;
     std::vector<std::string> errors;
 
-    const size_t slash = spec.find('/');
-    std::string_view mods = spec.substr(0, slash);
+    const size_t first_slash = spec.find('/');
+    const size_t second_slash =
+        first_slash == std::string_view::npos ? std::string_view::npos : spec.find('/', first_slash + 1);
+    if (second_slash != std::string_view::npos) {
+        // Rust: `parse_spec` returns an empty ParseResult for this, so nothing
+        // from the spec is applied.
+        std::fprintf(stderr, "warning: invalid logging spec '%.*s' (too many '/'s), ignoring it\n",
+                     static_cast<int>(spec.size()), spec.data());
+        return;
+    }
+    std::string_view mods = first_slash == std::string_view::npos ? spec : spec.substr(0, first_slash);
+
     while (!mods.empty()) {
         const size_t comma = mods.find(',');
         const std::string_view part = trim(mods.substr(0, comma));
@@ -181,6 +195,10 @@ void parse_spec(std::string_view spec) {
                 // A bare name is the module, at the maximum level.
                 parsed.push_back(Directive{std::string(part), Level::Trace});
             }
+            continue;
+        }
+        if (part.find('=', eq + 1) != std::string_view::npos) {
+            errors.push_back("invalid logging spec '" + std::string(part) + "'");
             continue;
         }
         const std::string_view name = trim(part.substr(0, eq));

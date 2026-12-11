@@ -19,6 +19,9 @@ namespace ovl {
 /// sequence at the end of the input is one U+FFFD for the whole tail).
 std::string from_utf8_lossy(std::string_view bytes);
 
+/// Rust: `std::str::from_utf8(bytes).is_ok()`, i.e. is `bytes` well-formed UTF-8.
+bool is_valid_utf8(std::string_view bytes);
+
 /// Rust: `{:?}` on a `&str` / `String` / `OsStr`: double quotes, escapes from
 /// char::escape_debug (\\ \" \n \r \t, \u{..} for other non-printable and for
 /// grapheme-extending code points, printable text literal).

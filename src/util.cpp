@@ -1134,6 +1134,18 @@ std::string from_utf8_lossy(std::string_view bytes) {
     return out;
 }
 
+bool is_valid_utf8(std::string_view bytes) {
+    size_t i = 0;
+    while (i < bytes.size()) {
+        const Sequence seq = validate_sequence(bytes, i);
+        if (seq.width == 0) {
+            return false;
+        }
+        i += static_cast<size_t>(seq.width);
+    }
+    return true;
+}
+
 std::string rust_debug(std::string_view s) {
     // C++: a std::string_view can hold invalid UTF-8, a Rust &str cannot, so
     // the text is decoded lossily first; for valid UTF-8 the result is exact.
