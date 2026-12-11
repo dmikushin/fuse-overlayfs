@@ -197,17 +197,47 @@ int main(int argc, char **argv) {
         args.emplace_back(argv[i] == nullptr ? "" : argv[i]);
     }
     // C++: --help/-h and --version/-V print and exit 0 INSIDE the Rust argv
-    // loop (config.rs 243-251), position-dependent: the first such element at
-    // index >= 1 wins and the elements before it are not parsed. config.cpp's
-    // parse_args no longer exits, so main walks argv the same way first.
-    for (size_t i = 1; i < args.size(); ++i) {
-        if (args[i] == "--help" || args[i] == "-h") {
-            ovl::print_help(args[0]);
-            std::exit(0);
-        }
-        if (args[i] == "--version" || args[i] == "-V") {
-            ovl::print_version();
-            std::exit(0);
+    // loop (config.rs 243-251), in order with every other element: `-o
+    // nosuchoption --help` prints "unknown option: nosuchoption", not help.
+    // config::parse_args does not exit; until it reports the help/version
+    // element it meets (requested from config, cross-review X2), this small
+    // walk keeps the flags working, honouring the Rust loop's order: -f and -d
+    // are stepped over, -o consumes its value, and every option string is
+    // parsed here so that its error is the one the Rust loop would return
+    // before reaching a later flag.
+    {
+        ovl::OverlayConfig scratch;
+        for (size_t i = 1; i < args.size(); ++i) {
+            const std::string &a = args[i];
+            if (a == "-f" || a == "-d" || a == "--debug") {
+                continue;
+            }
+            if (a == "--help" || a == "-h") {
+                ovl::print_help(args[0]);
+                std::exit(0);
+            }
+            if (a == "--version" || a == "-V") {
+                ovl::print_version();
+                std::exit(0);
+            }
+            std::optional<std::string_view> opts;
+            if (a == "-o") {
+                ++i;
+                if (i >= args.size()) {
+                    std::fprintf(stderr, "fuse-overlayfs: missing argument for -o\n");
+                    std::exit(1);
+                }
+                opts = args[i];
+            } else if (a.starts_with("-o")) {
+                opts = std::string_view(a).substr(2);
+            }
+            if (opts) {
+                auto ok = ovl::parse_option_string(*opts, scratch);
+                if (!ok) {
+                    std::fprintf(stderr, "fuse-overlayfs: %s\n", ok.error().c_str());
+                    std::exit(1);
+                }
+            }
         }
     }
     auto parsed = ovl::parse_args(args);
