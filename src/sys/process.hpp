@@ -23,6 +23,13 @@ void daemonize();
 
 uint32_t geteuid();
 
+/// C++: not in sys/process.rs. Rust's runtime sets SIGPIPE to SIG_IGN before
+/// main() (std::rt::init), so a write to a pipe whose reader is gone returns
+/// EPIPE there. A C++ process keeps the default action and dies instead: the
+/// trash classifier writing to a git that already exited would take the daemon
+/// down. main() must call this once, before any thread or child exists.
+void ignore_sigpipe();
+
 // ---------------------------------------------------------------------------
 // C++: not in sys/process.rs.
 //
