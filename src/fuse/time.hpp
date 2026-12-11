@@ -7,6 +7,11 @@
 // system_clock's epoch to be 1970-01-01) and whose duration is whatever libstdc++ chooses. The
 // conversions below go through int64 seconds + uint32 nanoseconds exactly as fuser's do, so the
 // wire values (fuse_attr.atime/atimensec, ...) are identical whatever the clock's tick.
+//
+// Namespace (ruling F1, as asked by llreq2): fuser's time.rs is a crate-root module, and both of
+// its functions are used from `ll` here -- system_time_from_time by ll/request.hpp (SetAttr),
+// time_from_system_time by ll/reply.hpp -- so they live in ovl::fuse::ll, where each caller
+// writes them unqualified. src/fuse/fuse.hpp re-exports the crate-root surface.
 
 #ifndef OVL_FUSE_TIME_HPP
 #define OVL_FUSE_TIME_HPP
@@ -15,7 +20,7 @@
 #include <cstdint>
 #include <utility>
 
-namespace ovl::fuse {
+namespace ovl::fuse::ll {
 
 /// Converts a `system_clock::time_point` to a tuple of (seconds, nanoseconds) since the Unix
 /// epoch.
@@ -76,6 +81,6 @@ inline std::chrono::system_clock::time_point system_time_from_time(int64_t secs,
                                                 nanoseconds{nsecs} + nanoseconds{1'000'000'000})));
 }
 
-} // namespace ovl::fuse
+} // namespace ovl::fuse::ll
 
 #endif // OVL_FUSE_TIME_HPP
