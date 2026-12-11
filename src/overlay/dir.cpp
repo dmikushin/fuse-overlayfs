@@ -3,9 +3,13 @@
 // Directory lookup and loading, node hiding, and the ACL creation mask.
 // Translated from src/overlay.rs 1697-2510.
 
+#include <dirent.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -34,15 +38,15 @@ namespace ovl {
 // Resolve the inode of the lower directory an upper directory was
 // copied up from, using the origin xattr stored on copy-up.
 // Returns the (ino, dev) of the lowest layer where the origin is visible.
-std::optional<std::pair<uint64_t, uint64_t>> OverlayInner::lookup_origin(
-    std::string_view path, std::optional<size_t> last_layer_stop) const {
+std::optional<std::pair<uint64_t, uint64_t>>
+OverlayInner::lookup_origin(std::string_view path, std::optional<size_t> last_layer_stop) const {
     // The parent does not merge any lower layer.
     if (last_layer_stop.has_value() && *last_layer_stop == 0) {
         return std::nullopt;
     }
 
     std::string buf(static_cast<size_t>(PATH_MAX), '\0');
-    auto len = this->layers[0].ds->getxattr(path, xattr::ORIGIN_XATTR, std::span<uint8_t>(reinterpret_cast<uint8_t *>(buf.data()), buf.size()));
+    auto len = this->layers[0].ds->getxattr(path, xattr::ORIGIN_XATTR, std::span<char>(buf));
     if (!len) {
         return std::nullopt;
     }
@@ -78,8 +82,7 @@ std::optional<std::pair<uint64_t, uint64_t>> OverlayInner::lookup_origin(
         if (this->is_wh_file(layer_idx, origin_parent, origin_name)) {
             break;
         }
-        auto st =
-            layer.ds->statat(origin, AT_SYMLINK_NOFOLLOW, STATX_TYPE | STATX_INO);
+        auto st = layer.ds->statat(origin, AT_SYMLINK_NOFOLLOW, STATX_TYPE | STATX_INO);
         if (!st) {
             if (st.error().err == ENOENT || st.error().err == ENOTDIR) {
                 // keep looking
@@ -237,8 +240,8 @@ void OverlayInner::load_dir_impl(NodeId parent_id, std::string_view path,
             // Check for char device (0,0) whiteout
             if (entry->dtype == DT_CHR || entry->dtype == DT_UNKNOWN) {
                 std::string node_path = OverlayInner::child_path(path, entry->name);
-                auto st = this->layers[layer_idx].ds->statat(node_path, AT_SYMLINK_NOFOLLOW,
-                                                            STATX_TYPE);
+                auto st =
+                    this->layers[layer_idx].ds->statat(node_path, AT_SYMLINK_NOFOLLOW, STATX_TYPE);
                 if (st && OverlayInner::is_chardev_whiteout(*st)) {
                     if (OvlNode *parent = this->nodes.get_mut(parent_id)) {
                         parent->insert_whiteout(entry->name);
@@ -261,9 +264,9 @@ void OverlayInner::load_dir_impl(NodeId parent_id, std::string_view path,
                 mode = is_dir ? S_IFDIR : 0;
                 nlink = 1;
             } else {
-                auto st = this->layers[layer_idx].ds->statat(
-                    node_path, AT_SYMLINK_NOFOLLOW,
-                    STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_INO);
+                auto st = this->layers[layer_idx].ds->statat(node_path, AT_SYMLINK_NOFOLLOW,
+                                                             STATX_TYPE | STATX_MODE | STATX_NLINK |
+                                                                 STATX_INO);
                 if (st) {
                     ino = static_cast<uint64_t>(st->st_ino);
                     dev = static_cast<uint64_t>(st->st_dev);
@@ -424,9 +427,8 @@ std::optional<NodeId> OverlayInner::do_lazy_lookup(NodeId parent_id, std::string
         }
 
         bool is_dir = (st.st_mode & S_IFMT) == S_IFDIR;
-        OvlNode child = OvlNode(std::string(name), layer_idx,
-                                     static_cast<uint64_t>(st.st_ino),
-                                     static_cast<uint64_t>(st.st_dev), is_dir);
+        OvlNode child = OvlNode(std::string(name), layer_idx, static_cast<uint64_t>(st.st_ino),
+                                static_cast<uint64_t>(st.st_dev), is_dir);
         child.mode = st.st_mode;
         child.tmp_nlink = static_cast<uint64_t>(st.st_nlink);
         child.last_layer_idx = layer_idx;
@@ -487,8 +489,7 @@ bool OverlayInner::reload_dir(NodeId node_id, const OverlayConfig &config) {
     return true;
 }
 
-std::vector<DirEntry> OverlayInner::build_dir_entries(NodeId node_id,
-                                                      const OverlayConfig &config) {
+std::vector<DirEntry> OverlayInner::build_dir_entries(NodeId node_id, const OverlayConfig &config) {
     this->reload_dir(node_id, config);
 
     const OvlNode *node = this->nodes.get(node_id);
@@ -632,8 +633,8 @@ std::expected<void, FsError> OverlayInner::get_node_up(NodeId node_id) {
             return {};
         }
     }
-    return copyup(this->layers, this->nodes, node_id, this->workdir_fd,
-                          this->wd_counter, this->sync_copyup);
+    return copyup(this->layers, this->nodes, node_id, this->workdir_fd, this->wd_counter,
+                  this->sync_copyup);
 }
 
 // Hide a node: move it to workdir and create whiteout if needed.
@@ -660,8 +661,7 @@ std::expected<void, FsError> OverlayInner::hide_node(NodeId node_id, bool unlink
         if (parent_id.has_value()) {
             parent_last = this->dir_last_layer(*parent_id);
         }
-        bool needs_whiteout =
-            last_layer_idx > 0 || (parent_last.has_value() && *parent_last > 0);
+        bool needs_whiteout = last_layer_idx > 0 || (parent_last.has_value() && *parent_last > 0);
 
         // Safely resolve the source path's parent to avoid symlink traversal
         // C++: Rust aliased sys::openat2::open_parent_safe_cstr as safe_parent.
@@ -704,9 +704,8 @@ std::expected<void, FsError> OverlayInner::hide_node(NodeId node_id, bool unlink
                     }
                 }
             }
-            auto claimed = claim_wd_name<void>(this->wd_counter, [&](std::string_view c) {
-                return into_wd(c, 0);
-            });
+            auto claimed = claim_wd_name<void>(this->wd_counter,
+                                               [&](std::string_view c) { return into_wd(c, 0); });
             if (!claimed) {
                 return std::unexpected(claimed.error());
             }
@@ -767,10 +766,11 @@ std::expected<NodeId, FsError> OverlayInner::resolve_node_for_write(uint64_t ino
 
 // Create a child node, insert into arena and parent, register in inode table.
 // Returns (child_id, fuse_ino) or error.
-std::optional<std::pair<NodeId, uint64_t>> OverlayInner::create_and_register_child(
-    NodeId parent_id, std::string_view name, const sys::Stat &st, bool is_dir) {
+std::optional<std::pair<NodeId, uint64_t>>
+OverlayInner::create_and_register_child(NodeId parent_id, std::string_view name,
+                                        const sys::Stat &st, bool is_dir) {
     OvlNode child = OvlNode(std::string(name), 0, static_cast<uint64_t>(st.st_ino),
-                                 static_cast<uint64_t>(st.st_dev), is_dir);
+                            static_cast<uint64_t>(st.st_dev), is_dir);
     child.parent = parent_id;
     child.mode = st.st_mode;
     child.tmp_nlink = static_cast<uint64_t>(st.st_nlink);
@@ -779,10 +779,9 @@ std::optional<std::pair<NodeId, uint64_t>> OverlayInner::create_and_register_chi
     }
 
     NodeId child_id = this->nodes.insert(std::move(child));
-    auto registered = this->inodes.register_node(this->nodes, child_id,
-                                                static_cast<uint64_t>(st.st_ino),
-                                                static_cast<uint64_t>(st.st_dev),
-                                                st.st_mode, false);
+    auto registered =
+        this->inodes.register_node(this->nodes, child_id, static_cast<uint64_t>(st.st_ino),
+                                   static_cast<uint64_t>(st.st_dev), st.st_mode, false);
     if (!registered) {
         return std::nullopt;
     }
@@ -803,8 +802,8 @@ std::optional<std::pair<NodeId, uint64_t>> OverlayInner::create_and_register_chi
 // the requested MODE (permission bits), and the resulting mode. The third
 // value is true when the ACL has entries beyond owner/group/other (it must
 // be stored; otherwise the mode alone says it all). None: malformed.
-std::optional<std::tuple<std::string, uint32_t, bool>> acl_create_masq(
-    std::string_view default_acl, uint32_t mode) {
+std::optional<std::tuple<std::string, uint32_t, bool>> acl_create_masq(std::string_view default_acl,
+                                                                       uint32_t mode) {
     const uint16_t USER_OBJ = 0x01;
     const uint16_t USER = 0x02;
     const uint16_t GROUP_OBJ = 0x04;
