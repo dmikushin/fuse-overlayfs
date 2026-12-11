@@ -614,7 +614,11 @@ struct RequestScope;
 class BackingId {
 public:
     BackingId() = default;
-    BackingId(int backing_id, int target_fd) : backing_id_(backing_id), target_fd_(target_fd) {}
+    // SESSION_FD: the /dev/fuse descriptor the id was registered on; fuser's
+    // Drop sends FUSE_DEV_IOC_BACKING_CLOSE on the channel it holds, and the
+    // adapter only has the fd the create happened on.
+    BackingId(int backing_id, int target_fd, int session_fd)
+        : backing_id_(backing_id), session_fd_(session_fd), target_fd_(target_fd) {}
     BackingId(BackingId &&other) noexcept;
     BackingId &operator=(BackingId &&other) noexcept;
     BackingId(const BackingId &) = delete;
@@ -633,6 +637,7 @@ public:
 private:
     void release();
     int backing_id_ = -1;
+    int session_fd_ = -1;
     // C++ deviation: fuser's FUSE_DEV_IOC_BACKING_OPEN keeps the target fd in
     // the kernel and the daemon keeps it open; fuse_passthrough_open does not
     // take ownership of the fd, so the adapter closes the duplicate it made.

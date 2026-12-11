@@ -55,11 +55,12 @@
 // flag constants). fuser ll/ioctl.rs declares the same struct and the same
 // _IOW('fuse', 1, struct fuse_backing_map) request.
 struct ovl_fuse_backing_map {
-    uint32_t fd;
+    int32_t fd;
     uint32_t flags;
     uint64_t padding;
 };
 #define OVL_FUSE_DEV_IOC_BACKING_OPEN _IOW(229, 1, struct ovl_fuse_backing_map)
+#define OVL_FUSE_DEV_IOC_BACKING_CLOSE _IOW(229, 2, uint32_t)
 static_assert(sizeof(ovl_fuse_backing_map) == 16, "fuse_backing_map is 16 bytes");
 static_assert(offsetof(ovl_fuse_backing_map, fd) == 0, "fuse_backing_map.fd first");
 
@@ -752,9 +753,11 @@ void ReplyDirectoryPlus::ok() {
 // ---------------------------------------------------------------------------
 
 BackingId::BackingId(BackingId &&other) noexcept
-    : backing_id_(other.backing_id_), target_fd_(other.target_fd_) {
+    : backing_id_(other.backing_id_), session_fd_(other.session_fd_),
+      target_fd_(other.target_fd_) {
     other.backing_id_ = -1;
     other.target_fd_ = -1;
+    other.session_fd_ = -1;
 }
 
 BackingId &BackingId::operator=(BackingId &&other) noexcept {
@@ -762,8 +765,10 @@ BackingId &BackingId::operator=(BackingId &&other) noexcept {
         release();
         backing_id_ = other.backing_id_;
         target_fd_ = other.target_fd_;
+        session_fd_ = other.session_fd_;
         other.backing_id_ = -1;
         other.target_fd_ = -1;
+        other.session_fd_ = -1;
     }
     return *this;
 }
@@ -771,11 +776,20 @@ BackingId &BackingId::operator=(BackingId &&other) noexcept {
 BackingId::~BackingId() { release(); }
 
 void BackingId::release() {
+    // fuser's Drop: FUSE_DEV_IOC_BACKING_CLOSE on the channel's fd, logging a
+    // failure (passthrough.rs Drop). The id is a u32 by value (_IOW of u32).
+    if (backing_id_ >= 0 && session_fd_ >= 0) {
+        uint32_t id = static_cast<uint32_t>(backing_id_);
+        if (::ioctl(session_fd_, OVL_FUSE_DEV_IOC_BACKING_CLOSE, &id) != 0) {
+            LOG_ERROR("Failed to close backing fd: {}", error_text(errno));
+        }
+    }
     if (target_fd_ >= 0) {
         ::close(target_fd_);
         target_fd_ = -1;
     }
     backing_id_ = -1;
+    session_fd_ = -1;
 }
 
 // fuser BackingId::create (passthrough.rs): FUSE_DEV_IOC_BACKING_OPEN on the
@@ -804,21 +818,19 @@ std::expected<BackingId, std::string> BackingId::create(fuse_req_t req, int fd) 
     }
     struct ovl_fuse_backing_map map;
     std::memset(&map, 0, sizeof(map));
-    map.fd = static_cast<uint32_t>(target);
+    map.fd = target;
     map.flags = 0;
-    int id = -1;
-    if (::ioctl(fuse_fd, OVL_FUSE_DEV_IOC_BACKING_OPEN, &map) != 0) {
-        const int err = errno != 0 ? errno : EINVAL;
+    // fuser's nix ioctl_write_ptr! returns the raw result and treats only a
+    // NEGATIVE value as failure (-errno); the positive result IS the backing
+    // id (passthrough.rs: `let id = ioctl(..)?; Ok(BackingId{id as u32})`).
+    // Measured (root strace): the kernel returns 1 with the map untouched.
+    const int ret = ::ioctl(fuse_fd, OVL_FUSE_DEV_IOC_BACKING_OPEN, &map);
+    if (ret < 0) {
+        const int err = errno != 0 ? errno : EIO;
         ::close(target);
         return std::unexpected(error_text(err));
     }
-    // The ioctl wrote the id into the fd field, as libfuse3 reads it back.
-    id = static_cast<int>(map.fd);
-    if (id <= 0) {
-        ::close(target);
-        return std::unexpected(error_text(EINVAL));
-    }
-    return BackingId(id, target);
+    return BackingId(ret, target, fuse_fd);
 }
 
 // ---------------------------------------------------------------------------
