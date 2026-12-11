@@ -9,7 +9,9 @@
 // filesystems reachable from the tests (tmpfs for TMPDIR=/tmp, bcachefs for
 // TMPDIR=~/scratch), because the two differ exactly where it matters:
 //   FICLONE      tmpfs EOPNOTSUPP(95),  bcachefs Ok
-//   FS_IOC_GETFLAGS  both Ok, value 0
+//   FS_IOC_GETFLAGS  both Ok; the flag word of a fresh file is 0 on both, and
+//                    FS_EXTENT_FL (0x80000) on ext4, so that value is asserted
+//                    only as "the file's flags", never as 0
 //   ioctl(fd, 0x1234)  both ENOTTY(25)      ioctl(-1, ...)  both EBADF(9)
 // The capability-dependent arm (whether FICLONE works) asserts whichever
 // outcome the filesystem gives, with the errno it is allowed to give.
@@ -155,28 +157,41 @@ TEST(SysIoExtra, test_ioctl_long) {
     TempFile file;
     ASSERT_GE(file.fd(), 0);
 
-    // FS_IOC_GETFLAGS fills in the inode flags; a fresh file has none, and the
-    // caller zeroes the value first exactly as the Rust ioctl path does
-    // (overlay.rs:5211 `let mut val: libc::c_long = 0`), because the reply is
-    // the whole c_long (`val.to_ne_bytes()`). Measured Ok with 0 on tmpfs and
-    // on bcachefs; a filesystem without the ioctl answers ENOTTY, the only
-    // other outcome allowed here.
+    // FS_IOC_GETFLAGS fills in the inode flags, and the caller zeroes the value
+    // first exactly as the Rust ioctl path does (overlay.rs:5211
+    // `let mut val: libc::c_long = 0`), because the reply is the whole c_long
+    // (`val.to_ne_bytes()`).
+    //
+    // The VALUE is the filesystem's i_flags, not a property of this wrapper: a
+    // fresh file reports 0 on tmpfs and on bcachefs (this machine), and
+    // FS_EXTENT_FL (0x80000, 524288) on ext4, which keeps EXT4_EXTENTS_FL in
+    // the i_flags of every inode it creates. GitHub Actions' ubuntu-latest
+    // failed with exactly 524288 (run 48869792432): its TMPDIR is on a
+    // filesystem that keeps the extents flag, as ext4 does, and "a fresh file
+    // has no flags" only held on the filesystems this test was written on.
+    // What holds everywhere is that the ioctl reports the file's flags and
+    // writes exactly the low 4 bytes of the c_long, and that is what is
+    // asserted here.
     long flags = 0;
     auto got = ovl::sys::ioctl_long(file.fd(), FS_IOC_GETFLAGS, &flags);
-    if (got.has_value()) {
-        ASSERT_EQ(flags, 0);
-    } else {
+    if (!got.has_value()) {
+        // A filesystem without the ioctl answers ENOTTY, the only other
+        // outcome allowed here.
         ASSERT_EQ(got.error().err, ENOTTY);
-    }
+    } else {
+        ASSERT_EQ(flags >> 32, 0L) << "GETFLAGS wrote past the 4-byte flag word";
+        const long fresh = flags;
 
-    // The kernel writes a 4-byte int into the low half of the c_long and leaves
-    // the high half alone -- measured: a caller value of -1 comes back as
-    // -4294967296 on tmpfs and on bcachefs. That is why the Rust call site
-    // zeroes the value before a GET: the flag word must be zero-extended.
-    long pattern = -1;
-    auto got_pattern = ovl::sys::ioctl_long(file.fd(), FS_IOC_GETFLAGS, &pattern);
-    if (got_pattern.has_value()) {
-        ASSERT_EQ(pattern, -(1L << 32));
+        // Only the low half is written: a caller value of -1 comes back as the
+        // flag word in the low half and -1 in the high half (measured:
+        // -4294967296 on tmpfs and on bcachefs, where the fresh flag word is 0;
+        // -4294443008 = -2^32 + 0x80000 on ext4, whose fresh flag word is
+        // 0x80000). That is why the Rust call site zeroes the value before a
+        // GET: the flag word must be zero-extended.
+        long pattern = -1;
+        auto got_pattern = ovl::sys::ioctl_long(file.fd(), FS_IOC_GETFLAGS, &pattern);
+        ASSERT_TRUE(got_pattern.has_value());
+        ASSERT_EQ(pattern, (fresh & 0xffffffffL) | ~0xffffffffL);
     }
 
     // An unknown command on a regular file is ENOTTY, measured on both
