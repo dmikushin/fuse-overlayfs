@@ -1,0 +1,6 @@
+# Tests that fail on the oracle in --ns mode for want of a privilege.
+# Measured 2026-12-11: none. The namespace maps inner uid 0 and the whole
+# subordinate range (0.0 -> our uid, 1..65535 -> subuids), so chown to uid 500
+# and 1000 works, and the daemon mounts as namespace root without fusermount3,
+# so the setuid problem under strace does not arise. Kept as a file so a mode
+# specific exemption has a home that run-parity.sh reads.
