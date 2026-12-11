@@ -138,7 +138,6 @@ struct KeepPlan {
     std::tuple<uint64_t, uint64_t, uint64_t, int64_t, int64_t> ident;
 
     // C++: Rust `#[derive(Debug)]` equality of the tuple members.
-    bool operator==(const KeepPlan&) const = default;
 };
 
 /// A trash entry made (and counted) whose operation may still fail: then
@@ -346,7 +345,7 @@ struct OverlayInner {
     NodeId root_id;
     int workdir_fd;
     bool ino_passthrough;
-    mapping::OverflowIds overflow;
+    OverflowIds overflow;
     uint64_t wd_counter;
     bool can_mknod;
     /// fsync copied-up files before they become visible (`config.fsync`).
@@ -355,25 +354,28 @@ struct OverlayInner {
     /// Compute the overlay-relative path for a node.
     std::string node_path(NodeId id) const;
 
-    /// Get a node by id, returning ENOENT on missing.
-    std::expected<OvlNode*, FsError> node(const NodeId& id);
+    /// Get a node by id, returning ENOENT on missing. `_mut` is the Rust
+    /// `get_mut` (the non-const side of the read/write lock).
     std::expected<const OvlNode*, FsError> node(const NodeId& id) const;
+    std::expected<OvlNode*, FsError> node_mut(const NodeId& id);
 
     /// Returns true if the node is missing from the arena.
     bool is_whiteout_or_missing(const NodeId& id) const;
 
-    /// Get a layer by index, returning ENOENT on out-of-bounds.
-    std::expected<OvlLayer*, FsError> layer(size_t idx);
+    /// Get a layer by index, returning ENOENT on out-of-bounds (`_mut`: the
+    /// write side).
     std::expected<const OvlLayer*, FsError> layer(size_t idx) const;
+    std::expected<OvlLayer*, FsError> layer_mut(size_t idx);
 
     /// Get a node and its associated layer, returning ENOENT if either is missing.
-    std::expected<std::pair<OvlNode*, OvlLayer*>, FsError> node_and_layer(NodeId id);
     std::expected<std::pair<const OvlNode*, const OvlLayer*>, FsError>
     node_and_layer(NodeId id) const;
+    std::expected<std::pair<OvlNode*, OvlLayer*>, FsError> node_and_layer_mut(NodeId id);
 
-    /// Get the upper (writable) layer, returning EROFS if not available.
-    std::expected<OvlLayer*, FsError> upper();
+    /// Get the upper (writable) layer, returning EROFS if not available
+    /// (`_mut`: the write side).
     std::expected<const OvlLayer*, FsError> upper() const;
+    std::expected<OvlLayer*, FsError> upper_mut();
 
     /// Resolve the parent directory for a file creation operation.
     /// Looks up the parent, copies it up if needed, and returns
@@ -502,8 +504,8 @@ struct OverlayInner {
 
     uint64_t next_wd_counter();
 
-    std::optional<OvlLayer*> upper_layer();
     std::optional<const OvlLayer*> upper_layer() const;
+    std::optional<OvlLayer*> upper_layer_mut();
 
     /// Whether the file behind `node_id` may be handed to the kernel as a
     /// FUSE passthrough backing.
@@ -552,7 +554,7 @@ public:
     void trash_wake(bool recheck);
 
     OverlayFs(OverlayConfig config, std::vector<OvlLayer> layers, int workdir_fd,
-              std::shared_ptr<std::once_flag> notifier, BusyLock busy);
+              std::shared_ptr<fuse::Notifier> notifier, BusyLock busy);
 
     // C++: Rust `self.inner`: RwLock<OverlayInner> is ovl::RwLock<OverlayInner>
     // (src/sync.hpp). `self.inner.read()` / `self.inner.write()` are
@@ -838,7 +840,14 @@ public:
     std::atomic<bool> passthrough_enabled{false};
     /// Notifier for sending cache invalidation requests to the kernel.
     /// Set after Session creation via OnceLock.
-    std::shared_ptr<std::once_flag> notifier;
+    ///
+    /// C++: Rust `Arc<OnceLock<fuser::Notifier>>`. A `std::once_flag` alone
+    /// cannot carry the value, so the slot is a `std::shared_ptr<Notifier>`
+    /// owned here and handed to main before the mount; main assigns the
+    /// session's Notifier into it once the session exists, and every request
+    /// reads it after that (Rust `self.notifier.get()` -> `self.notifier.get()`
+    /// on the optional pointer: null until set).
+    std::shared_ptr<fuse::Notifier> notifier;
     /// Bytes per entry (<ns>-<seq> directory) of the trash, oldest first;
     /// read from the trash directory at the first use.
     std::shared_ptr<TrashShared> trash_shared;
