@@ -18,6 +18,8 @@
 #include <cstdlib>
 #include <cstdlib>
 #include <cstring>
+#include <cstddef>
+#include <algorithm>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -165,6 +167,50 @@ std::expected<void, std::string> handshake(fuse_session *se, const void *adapter
         if (size <= 0) {
             std::free(buf.mem);
             return std::unexpected(os_error(size < 0 ? -size : EIO));
+        }
+        // fuser reads the kernel's capability word from struct fuse_init_in
+        // (request.rs 982-990: flags, and flags2 << 32 when FUSE_INIT_EXT is
+        // set); libfuse3 keeps no copy of it, and its conn->capable speaks
+        // FUSE_CAP_* numbers. The INIT request is in BUF before libfuse3
+        // processes it: header, then struct fuse_init_in.
+        {
+            struct fuse_in_header {
+                uint32_t len;
+                uint32_t opcode;
+                uint64_t unique;
+                uint64_t nodeid;
+                uint32_t uid;
+                uint32_t gid;
+                uint32_t pid;
+                uint32_t padding;
+            };
+            struct fuse_init_in {
+                uint32_t major;
+                uint32_t minor;
+                uint32_t max_readahead;
+                uint32_t flags;
+                uint32_t flags2;
+                uint32_t unused[11];
+            };
+            constexpr uint32_t kInitOpcode = 26; // FUSE_INIT, linux/fuse.h
+            constexpr uint64_t kInitExt = 1ULL << 30;
+            const size_t need = sizeof(fuse_in_header) + offsetof(fuse_init_in, flags2) +
+                                sizeof(uint32_t);
+            if (buf.size >= need && buf.mem != nullptr) {
+                fuse_in_header header;
+                std::memcpy(&header, buf.mem, sizeof(header));
+                if (header.opcode == kInitOpcode) {
+                    fuse_init_in init;
+                    std::memset(&init, 0, sizeof(init));
+                    std::memcpy(&init, static_cast<const char *>(buf.mem) + sizeof(header),
+                                std::min(buf.size - sizeof(header), sizeof(init)));
+                    uint64_t flags = init.flags;
+                    if ((flags & kInitExt) != 0) {
+                        flags |= static_cast<uint64_t>(init.flags2) << 32;
+                    }
+                    ::ovl::fuse::set_kernel_init_flags(flags);
+                }
+            }
         }
         ::fuse_session_process_buf(se, &buf);
         std::free(buf.mem);
