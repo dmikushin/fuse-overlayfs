@@ -16,12 +16,15 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <pthread.h>
 #include <thread>
+#include <vector>
 #include <utility>
 
 #include <unistd.h>
@@ -97,35 +100,73 @@ struct BackgroundSession::Guard::State {
 
 namespace {
 
-// The run() body of a Session::Impl, as fuser session.rs 243-330.
+// fuser session.rs 243-330: n_threads threads, each in its own
+// receive/dispatch loop, every one of them alive for the life of the loop.
+// libfuse3's fuse_session_loop_mt starts one worker and grows the pool on
+// demand (measured: 4 tasks at rest with 32 configured), while fuser spawns all
+// n_threads before serving; tests/test-fix-F8-threads.sh measures the count in
+// /proc/<pid>/task, and the Rust binary has them from the first second. The loop
+// here is libfuse3's own custom-loop API (fuse_session_receive_buf +
+// fuse_session_process_buf, what fuse_loop_mt does internally), so every
+// protocol byte still goes through libfuse3's dispatch into fuse.cpp.
 std::expected<void, std::string> run_impl(SessionImpl &impl) {
     const size_t n_threads = impl.config.n_threads.value_or(1);
+    // fuser session.rs 263: n_threads.checked_sub(1) fails at 0.
+    size_t extra_threads = 0;
     if (n_threads == 0) {
         return std::unexpected(std::string("n_threads"));
     }
-    // fuser session.rs 271-286: with clone_fd each loop thread gets its own
-    // /dev/fuse fd (FUSE_DEV_IOC_CLONE); libfuse3's loop config carries both
-    // the thread count and the same switch.
-    struct fuse_loop_config *loop_config = ::fuse_loop_cfg_create();
-    if (loop_config == nullptr) {
-        return std::unexpected(std::string("n_threads"));
+    extra_threads = n_threads - 1;
+
+    fuse_session *se = impl.se;
+    std::mutex error_lock;
+    int first_error = 0;
+    auto worker = [se, &error_lock, &first_error](size_t index) {
+        std::string name = "fuser-" + std::to_string(index);
+        (void)::pthread_setname_np(::pthread_self(), name.substr(0, 15).c_str());
+        struct fuse_buf buf;
+        std::memset(&buf, 0, sizeof(buf));
+        while (!::fuse_session_exited(se)) {
+            const int size = ::fuse_session_receive_buf(se, &buf);
+            if (size == 0) {
+                break;
+            }
+            if (size == -EINTR || size == -EAGAIN) {
+                continue;
+            }
+            if (size < 0) {
+                std::lock_guard<std::mutex> guard(error_lock);
+                if (first_error == 0) {
+                    first_error = -size;
+                }
+                break;
+            }
+            ::fuse_session_process_buf(se, &buf);
+        }
+        std::free(buf.mem);
+        buf.mem = nullptr;
+    };
+
+    // fuser session.rs 288-304: the first loop runs in the calling thread, the
+    // rest are spawned threads.
+    std::vector<std::thread> threads;
+    threads.reserve(extra_threads);
+    for (size_t i = 0; i < extra_threads; ++i) {
+        threads.emplace_back(worker, i + 1);
     }
-    ::fuse_loop_cfg_set_clone_fd(loop_config, impl.config.clone_fd ? 1 : 0);
-    ::fuse_loop_cfg_set_max_threads(loop_config, static_cast<unsigned int>(n_threads));
-    // fuser's threads never idle out (session.rs 288-304: n_threads threads
-    // for the life of the loop); libfuse3's default of 10 idle threads would
-    // spawn and join a thread per burst, so the pool is the thread count.
-    ::fuse_loop_cfg_set_idle_threads(loop_config, static_cast<unsigned int>(n_threads));
-    const int res = ::fuse_session_loop_mt(impl.se, loop_config);
+    worker(0);
+    // The kernel closed the connection: every other worker's receive returns 0
+    // at once.
+    for (std::thread &t : threads) {
+        t.join();
+    }
     // fuse_session_destroy after the loop (fuser: the Session's UmountOnDrop,
     // which fuse_session_destroy performs).
-    ::fuse_session_destroy(impl.se);
-    ::fuse_loop_cfg_destroy(loop_config);
+    ::fuse_session_destroy(se);
     impl.se = nullptr;
     impl.mounted = false;
-    if (res < 0) {
-        const int err = -res;
-        return std::unexpected(os_error(err));
+    if (first_error != 0) {
+        return std::unexpected(os_error(first_error));
     }
     return {};
 }
