@@ -91,6 +91,23 @@ set(OVL_JEMALLOC_TARGET "")
 if(OVL_SANITIZE)
     message(STATUS "fuse-overlayfs: sanitizers on, jemalloc not linked (ASan replaces malloc)")
 elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/jemalloc/CMakeLists.txt")
+    # Allocator configuration baked into the library (configure's
+    # --with-malloc-conf, i.e. jemalloc's config.malloc_conf); MALLOC_CONF in
+    # the environment still overrides it.
+    #
+    # narenas:1 -- jemalloc's default here is 4*CPU arenas (352), and a thread
+    # binds to a not-yet-used arena on its first allocation, which initialises
+    # it: measured 1.4 ms for that first malloc against 7-34 us once the arena
+    # exists (~/scratch/fuse-overlayfs/jemalloc/mb/threadfirst2.cpp, 8 threads,
+    # 1427 1432 1463 1469 1465 1879 us). The session thread allocates right
+    # after the mount is published and the 32 pool workers right after it, so
+    # those initialisations land exactly on the window
+    # tests/test-fix-F8-threads.sh samples. One arena is initialised once, by
+    # main, before the mount; the metadata it costs drops from 18.3 MB to
+    # 2.5 MB (jemalloc's own stats_print), which also shrinks the idle daemon's
+    # RSS. The daemon has at most n_threads + 2 of them (33 at -o threads=32),
+    # so 4*CPU arenas were never there to be used.
+    set(JEMALLOC_MALLOC_CONF "narenas:1")
     add_subdirectory(third_party/jemalloc EXCLUDE_FROM_ALL)
     set(OVL_JEMALLOC_TARGET jemalloc::jemalloc)
     message(STATUS "fuse-overlayfs: jemalloc from third_party/jemalloc")

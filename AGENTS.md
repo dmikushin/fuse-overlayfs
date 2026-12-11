@@ -47,6 +47,22 @@ tests/run-parity.sh --ns -j 8 --label build-ns build/fuse-overlayfs
 
 `make` keeps working: `make build`, `make unit-test`, `make headers`, `make parity`, `make parity-ns`, `make install`, `make clean`.
 
+## The allocator is jemalloc
+
+`third_party/jemalloc` is a submodule (the owner's fork with a CMake build) and
+is linked into the daemon and into every unit-test binary; `malloc`,
+`free`, `calloc`, `realloc`, `posix_memalign` and `operator new`/`delete` are
+jemalloc's, not glibc's. Do not add a second allocator path, a `malloc` wrapper
+or an `mmap` that stands in for an allocation: a 16 MiB allocation is cheap on
+this allocator precisely because the whole process uses it.
+
+The one exception is the `asan` preset: AddressSanitizer replaces `malloc`
+itself, so `OVL_SANITIZE` builds link no jemalloc (see CMakeLists.txt). That is
+a condition on the sanitizer flag, not a user-facing option.
+
+All of `src/` still goes through `src/sys/`; the allocator is not a new escape
+hatch for raw syscalls.
+
 ## No libfuse
 
 The daemon speaks the FUSE kernel protocol itself: the protocol layer under

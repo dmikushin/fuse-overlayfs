@@ -34,12 +34,38 @@ Also, please note that, when using `fuse-overlayfs` **from a user namespace**
 Building:
 =======================================================
 
-fuse-overlayfs is written in C++23. To build:
+fuse-overlayfs is written in C++23. Clone with the submodules, or fetch them
+afterwards — the daemon's allocator and the unit tests live in them:
+
+```
+git clone --recursive https://github.com/containers/fuse-overlayfs.git
+# or, in an existing checkout:
+git submodule update --init --recursive
+```
+
+Then:
 
 ```
 cmake --preset default
 cmake --build --preset default
 ```
+
+The allocator is [jemalloc](https://jemalloc.net/), built from the
+`third_party/jemalloc` submodule (an embeddable CMake build of it) and linked
+into the daemon and into every unit-test binary in place of glibc's `malloc`:
+on Linux the submodule's `JEMALLOC_PREFIX` is empty, so `malloc`, `free`,
+`calloc`, `realloc`, `posix_memalign` and `operator new`/`delete` are
+jemalloc's. It is there for the receive buffers: each FUSE worker thread holds
+one of `max_write + 4096` bytes (16 MiB + 4 KiB), and glibc serves 16 MiB by
+growing the thread's arena heap — a 64 MiB heap, an `mmap` of 128 MiB and an
+`mprotect` of 16.6 MiB, 400-500 µs of kernel work per buffer, which delayed the
+worker pool past the moment the mount becomes visible. jemalloc treats the same
+allocation as an ordinary one; measurements are in
+`~/scratch/fuse-overlayfs/fuser-port/reports/jemalloc.md`.
+
+A tree without the submodule still builds, against glibc's `malloc`; the
+`asan` preset always does, because AddressSanitizer replaces the allocator it
+is inspecting.
 
 The preset uses Ninja, builds in `build/`, and produces the binary at
 `build/fuse-overlayfs`. A C++23 compiler, CMake >= 3.25 and Ninja are required;

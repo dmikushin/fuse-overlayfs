@@ -4,6 +4,14 @@ FROM alpine:edge AS builder
 RUN apk add --no-cache cmake ninja g++ make linux-headers git
 WORKDIR /build
 COPY . /build/fuse-overlayfs
+# The allocator (third_party/jemalloc) and GoogleTest are submodules: the
+# context COPY above carries them only if the checkout was made with
+# `git clone --recursive` or after `git submodule update --init --recursive`.
+# Without them CMake builds against glibc's malloc -- a different binary with
+# the slow 16 MiB buffer path -- so their absence is an error here, not a
+# fallback.
+RUN test -f fuse-overlayfs/third_party/jemalloc/CMakeLists.txt || \
+    { echo "third_party/jemalloc is empty: clone with --recursive" >&2; exit 1; }
 RUN cd fuse-overlayfs && \
     cmake --preset default && \
     cmake --build --preset default --target fuse-overlayfs && \
