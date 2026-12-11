@@ -54,6 +54,7 @@ SHMROOT=${PARITY_SHM:-/dev/shm/parity-tmp}
 # resolved after the options are parsed.
 NEEDS_ROOT=${PARITY_NEEDS_ROOT:-}
 SERIAL_LIST=${PARITY_SERIAL:-$TESTS_DIR/parity/serial.txt}
+NO_NS_LIST=${PARITY_NO_NS:-$TESTS_DIR/parity/no-ns.txt}
 
 prog=$(basename -- "$0")
 
@@ -266,6 +267,18 @@ if [ -r "$SERIAL_LIST" ]; then
     done <"$SERIAL_LIST"
 fi
 
+# Tests that must run outside the --ns namespace: they build one of their own
+# with "unshare --map-auto -rm", and subordinate ids cannot be mapped a second
+# time from inside (tests/parity/no-ns.txt has the evidence).
+declare -A NONSN=()
+if [ -r "$NO_NS_LIST" ]; then
+    while IFS= read -r line; do
+        line=${line%%#*}
+        line=${line//[[:space:]]/}
+        [ -n "$line" ] && NONSN[$line]=1
+    done <"$NO_NS_LIST"
+fi
+
 # run_test NAME: run one test in its own TMPDIR and log file, append the result
 # line to $RESULTS. Runs as a background job of the scheduler below.
 run_test() {
@@ -283,8 +296,23 @@ run_test() {
     }
     ln -sf -- "$bin" "$tdir/bin/fuse-overlayfs"
 
-    if [ "$tmpdir_base" = "$TMPROOT/$label" ]; then
-        # real directory; in --ns mode a tmpfs is mounted over it below
+    if [ "$ns" = 1 ] && [ "$(id -u)" != 0 ] && [ -z "${NONSN[$name]:-}" ]; then
+        if [ ${#ns_map[@]} -gt 0 ]; then
+            wrap=(unshare "${ns_map[@]}" -mp --fork --propagation private)
+        else
+            wrap=(unshare -rmp --fork --propagation private)
+        fi
+    fi
+
+    if [ "$tmpdir_base" = "$TMPROOT/$label" ] && [ "${#wrap[@]}" -eq 0 ]; then
+        # This test runs without the namespace that would mount a tmpfs for it
+        # (plain mode, or a test of no-ns.txt under --ns): its TMPDIR is the
+        # tmpfs directory itself, and the parity-tmp path only links to it.
+        tmpt=$SHMROOT/$label/$name
+        mkdir -p -- "$tmpt"
+        ln -sfn -- "$tmpt" "$tdir/tmp"
+    elif [ "$tmpdir_base" = "$TMPROOT/$label" ]; then
+        # real directory; the tmpfs is mounted over it inside the namespace
         tmpt=$tdir/tmp
         mkdir -p -- "$tmpt"
     else
@@ -293,14 +321,6 @@ run_test() {
         tmpt=$tmpdir_base/$name
         mkdir -p -- "$tmpt"
         ln -sfn -- "$tmpt" "$tdir/tmp"
-    fi
-
-    if [ "$ns" = 1 ] && [ "$(id -u)" != 0 ]; then
-        if [ ${#ns_map[@]} -gt 0 ]; then
-            wrap=(unshare "${ns_map[@]}" -mp --fork --propagation private)
-        else
-            wrap=(unshare -rmp --fork --propagation private)
-        fi
     fi
 
     t0=$(date +%s%3N)
