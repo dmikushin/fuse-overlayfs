@@ -516,30 +516,36 @@ std::expected<void, std::string> Session::handshake() {
         // initialized.
         proto_version_ = v;
 
-        // Log capability status for debugging
-        for (unsigned bit = 0; bit < 64; ++bit) {
-            const InitFlags bitflags = InitFlags::from_bits_retain(uint64_t{1} << bit);
-            if (bitflags == InitFlags::FUSE_INIT_EXT_) {
-                continue;
-            }
-            // fuser: InitFlags::all().contains(bitflags) -- bitflags' all() is the
-            // union of the NAMED flags (the table below ends at FUSE_REQUEST_TIMEOUT,
-            // bit 42), so a bit above it is not "known" and logs nothing. Using
-            // from_bits_retain(~0) printed 21 lines fuser never logs (caps-diff).
-            const bool bitflag_is_known = bit < 43;
-            const bool kernel_supports = init.capabilities().contains(bitflags);
-            const bool we_requested = config->requested().contains(bitflags);
-            // let name = bitflags.iter_names().last() or format!("(1 << {bit})");
-            // the InitFlags Debug text prints the value as bitflags does.
-            const std::string name = detail_flag_name(bit);
-            if (we_requested && kernel_supports) {
-                LOG_DEBUG("capability {} enabled", name);
-            } else if (we_requested) {
-                LOG_DEBUG("capability {} not supported by kernel", name);
-            } else if (kernel_supports) {
-                LOG_DEBUG("capability {} not requested by client", name);
-            } else if (bitflag_is_known) {
-                LOG_DEBUG("capability {} not supported nor requested", name);
+        // Log capability status for debugging. C++: the whole loop is inside the
+        // level check because it builds a std::string per bit; measured, that cost
+        // ~2 ms between the mount becoming visible and the worker threads existing,
+        // which test-fix-F8-threads measures. fuser's log::debug! does the same
+        // check, so nothing is printed differently.
+        if (::ovl::log::enabled(::ovl::log::Level::Debug)) {
+            for (unsigned bit = 0; bit < 64; ++bit) {
+                const InitFlags bitflags = InitFlags::from_bits_retain(uint64_t{1} << bit);
+                if (bitflags == InitFlags::FUSE_INIT_EXT_) {
+                    continue;
+                }
+                // fuser: InitFlags::all().contains(bitflags) -- bitflags' all() is the
+                // union of the NAMED flags (the table ends at FUSE_REQUEST_TIMEOUT, bit
+                // 42), so a bit above it is not "known" and logs nothing. Using
+                // from_bits_retain(~0) printed 21 lines fuser never logs (caps-diff).
+                const bool bitflag_is_known = bit < 43;
+                const bool kernel_supports = init.capabilities().contains(bitflags);
+                const bool we_requested = config->requested().contains(bitflags);
+                // let name = bitflags.iter_names().last() or format!("(1 << {bit})");
+                // the InitFlags Debug text prints the value as bitflags does.
+                const std::string name = detail_flag_name(bit);
+                if (we_requested && kernel_supports) {
+                    LOG_DEBUG("capability {} enabled", name);
+                } else if (we_requested) {
+                    LOG_DEBUG("capability {} not supported by kernel", name);
+                } else if (kernel_supports) {
+                    LOG_DEBUG("capability {} not requested by client", name);
+                } else if (bitflag_is_known) {
+                    LOG_DEBUG("capability {} not supported nor requested", name);
+                }
             }
         }
 
