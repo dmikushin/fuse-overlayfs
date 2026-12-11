@@ -194,7 +194,7 @@ void OverlayFs::setxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
 void OverlayFs::getxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std::string_view name,
                          uint32_t size, fuse::ReplyXattr reply) {
     const uint64_t ino_u64 = static_cast<uint64_t>(ino);
-    LOG_DEBUG("getxattr(ino={}, name={}, size={})", ino_u64, dbg(name), size);
+    LOG_DEBUG("getxattr(ino={}, name={}, size={})", ino_u64, dbg_os(name), size);
     const auto name_str = os_str_to_str(name);
     if (!name_str) {
         reply.error(fuse::Errno::EINVAL_);
