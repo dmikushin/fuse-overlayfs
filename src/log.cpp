@@ -63,6 +63,19 @@ struct State {
     std::mutex config_mutex;
     std::vector<Directive> directives;
     std::atomic<std::shared_ptr<const Config>> config{nullptr};
+    /// `Config::max_level` as a plain atomic, the way Rust's log crate keeps
+    /// `log::max_level()` in a `static AtomicUsize`: the level check runs on
+    /// every LOG_* macro (a dozen times per FUSE request) and loading it must
+    /// not be a 16-byte atomic read-modify-write against a shared cache line.
+    /// MEASURED (perf, daemon under 32 concurrent clients): `current_config()`
+    /// was 2.9% of the daemon's user-space cycles and `enabled` a further 0.9%
+    /// -- `std::atomic<std::shared_ptr<T>>::load` compiles to a locked
+    /// cmpxchg16b loop, i.e. every level check serialised 33 threads on one
+    /// line. Same value, same visibility rule: `rebuild()` stores this before
+    /// the shared_ptr it mirrors. `unbuilt` means "no config yet" and sends the
+    /// reader down current_config() once, which builds it from RUST_LOG.
+    static constexpr int unbuilt = -1;
+    std::atomic<int> max_level{unbuilt};
 
     std::mutex sink_mutex;
     int sink = STDERR_FILENO;
@@ -81,7 +94,9 @@ void rebuild() {
         std::lock_guard<std::mutex> guard(s.config_mutex);
         copy = s.directives;
     }
-    s.config.store(std::make_shared<const Config>(build_config(copy)), std::memory_order_release);
+    const std::shared_ptr<const Config> cfg = std::make_shared<const Config>(build_config(copy));
+    s.max_level.store(static_cast<int>(cfg->max_level), std::memory_order_relaxed);
+    s.config.store(cfg, std::memory_order_release);
 }
 
 std::shared_ptr<const Config> current_config() {
@@ -284,7 +299,24 @@ void set_level(Level level) {
     rebuild();
 }
 
-Level level() { return current_config()->max_level; }
+namespace {
+
+/// The level any directive allows, as Rust's `log::max_level()`: one relaxed
+/// load unless the filter has never been built (first use, or after
+/// reset_for_test()), in which case current_config() builds it once.
+int max_level() {
+    State &s = state();
+    int value = s.max_level.load(std::memory_order_relaxed);
+    if (value == State::unbuilt) {
+        (void)current_config();
+        value = s.max_level.load(std::memory_order_relaxed);
+    }
+    return value;
+}
+
+} // namespace
+
+Level level() { return static_cast<Level>(max_level()); }
 
 bool enabled(Level level_value) {
     if (level_value == Level::Off) {
@@ -292,7 +324,7 @@ bool enabled(Level level_value) {
     }
     // Cheap pre-check with the highest level any directive allows; the
     // per-target decision is made in write().
-    return static_cast<int>(level_value) <= static_cast<int>(current_config()->max_level);
+    return static_cast<int>(level_value) <= max_level();
 }
 
 std::string target_for_file(const char *file) {

@@ -121,13 +121,31 @@ elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/jemalloc/CMakeLists.txt")
     #   fresh arena): 975-1098 us with narenas:2, 1154-1494 us with
     #   percpu_arena:phycpu.
     #
-    #   The cost of one arena is real and is not hidden here: 32 threads
-    #   creating 500 files each through one mount with -o threads=32 run at
-    #   1693-2226 ops/s on one arena against 2092-2621 ops/s on the default
-    #   count (10-19% slower), while 32 parallel 8 MiB readers and writers run
-    #   at 8.06-8.83 GB/s against 8.64-8.94 GB/s (page-cache bound, within
-    #   noise). reports/jemalloc.md section 9 has both tables.
-    set(JEMALLOC_MALLOC_CONF "narenas:1,oversize_threshold:33554432")
+    #   What one arena costs in throughput was re-measured interleaved on this
+    #   branch (reports/opt.md): the 10-19% the branch first reported does not
+    #   reproduce. The same create benchmark run twice under two labels gives
+    #   medians 1.8% apart with individual rounds 47% apart, and narenas:1
+    #   against narenas:352 comes out at 2615 against 2498 ops/s (6 rounds
+    #   each, interleaved) -- the benchmark is bound by its client and by the
+    #   filesystem, not by the allocator (79% of the daemon's CPU is kernel
+    #   file operations, and the daemon is half idle: 2300 ops/s with the
+    #   shell client against 6200 with a compiled one). In a pure parallel
+    #   malloc/free microbenchmark one arena is 1.8x FASTER than 352. The
+    #   setting stays because F8 needs it (measured above) and it costs
+    #   nothing measurable here.
+    # thp:never -- jemalloc asks for transparent huge pages on its own
+    #   mappings, and with THP [always] on this host every 2 MiB it touches
+    #   becomes resident: an idle daemon with -o threads=32 held 16.2 MB
+    #   against 11.2 MB with thp:never (median of 4 mounts each, measured with
+    #   idlerss.sh; the allocator's share of it is 6.3 MB of the 10 MB
+    #   anonymous mapping, 3 huge pages, for receive buffers nobody has written
+    #   to yet -- bench/alloc16.c shows 6312 kB anon for one untouched 16 MiB
+    #   malloc against 100 kB for the same program on glibc). No cost was
+    #   measured for it: 32 concurrent creates 6366 against 6018 ops/s
+    #   (interleaved, medians of 4 rounds, within the noise the same pair shows
+    #   twice in the other direction) and 32 parallel 8 MiB readers + writers
+    #   6919-7211 MB/s against 8000-8678 MB/s.
+    set(JEMALLOC_MALLOC_CONF "narenas:1,oversize_threshold:33554432,thp:never")
     add_subdirectory(third_party/jemalloc EXCLUDE_FROM_ALL)
     set(OVL_JEMALLOC_TARGET jemalloc::jemalloc)
     message(STATUS "fuse-overlayfs: jemalloc from third_party/jemalloc")
