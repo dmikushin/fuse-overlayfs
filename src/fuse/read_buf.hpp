@@ -68,7 +68,7 @@ public:
         return std::span<uint8_t>(buffer_.get(), FUSE_READ_BUF_SIZE).subspan(offset);
     }
 
-    // The buffer before its pages exist.
+    // The buffer over storage the pool loop made.
     //
     // C++ deviation (measured): a 16 MiB anonymous mapping faults in only when
     // touched, and the first touch costs ~0.2 ms of kernel work per 2 MiB
@@ -76,33 +76,15 @@ public:
     // pool loop's next pthread_create (OVL_SPAWN_TRACE: ~15 stalls of
     // 0.5-1.4 ms, pool complete 5-10 ms after the mount; the Rust oracle's ~2
     // MiB stacks and lazily faulted heap finish in ~2 ms). The pool loop
-    // therefore makes the memory, MOVES it to worker N's thread, and the
-    // thread WIRES a duplicate of worker N's /dev/fuse with it (channel.rs'
-    // Arc piece, one fcntl) so the read faults it in on the thread that is
-    // about to use it. Nothing about the bytes changes: they are unspecified
-    // until read(2) fills them.
-    class Mut {
-    public:
-        Mut() = default;
-        explicit Mut(std::unique_ptr<uint8_t[]> memory) : memory_(std::move(memory)) {}
-        Mut(Mut &&) noexcept = default;
-        Mut &operator=(Mut &&) noexcept = default;
-        Mut(const Mut &) = delete;
-        Mut &operator=(const Mut &) = delete;
-
-        // The storage ownership (what FuseReadBuf holds once wired).
-        std::unique_ptr<uint8_t[]> take() { return std::move(memory_); }
-        bool has_value() const { return memory_ != nullptr; }
-
-    private:
-        std::unique_ptr<uint8_t[]> memory_;
-    };
-
+    // therefore makes the memory on its own thread, MOVES the ownership into
+    // worker N's thread, and the worker builds its FuseReadBuf over it and
+    // faults the pages in itself before the first read: no fd, no syscall
+    // beyond the faults the read would cause anyway. Nothing about the bytes
+    // changes: they are unspecified until read(2) fills them.
     // A FuseReadBuf over EXISTING storage (no allocation): the pool loop makes
-    // the memory before the thread exists.
+    // the memory before the thread exists and the worker's loop takes it over.
     explicit FuseReadBuf(std::unique_ptr<uint8_t[]> memory) : buffer_(std::move(memory)) {}
-    // The move described above: the worker thread takes the pool loop's memory.
-    explicit FuseReadBuf(Mut pending) : buffer_(pending.take()) {}
+
     // The storage without the object, for the move described above.
     std::unique_ptr<uint8_t[]> into_storage() { return std::move(buffer_); }
 

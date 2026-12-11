@@ -236,7 +236,7 @@ struct SessionEventLoop {
     // member stores: a reference parameter cannot take a FilesystemHolder*,
     // and a reference member made the object unassignable for the fixture.
     SessionEventLoop(std::string name, Channel channel, FilesystemHolder *holder, SessionACL acl,
-                     uint32_t owner, FuseReadBuf::Mut receive_buffer = FuseReadBuf::Mut())
+                     uint32_t owner, FuseReadBuf receive_buffer = FuseReadBuf())
         : thread_name(std::move(name)), ch(std::move(channel)), filesystem(holder), allowed(acl),
           session_owner(owner), read_buf(std::move(receive_buffer)) {}
 
@@ -261,11 +261,11 @@ struct SessionEventLoop {
     // fuser allocates the receive buffer inside event_loop(); here the pool
     // loop allocates it before the thread exists (see Session::run) and the
     // loop only slices it.
-    FuseReadBuf::Mut read_buf;
+    FuseReadBuf read_buf;
 
     // fuser: SessionEventLoop::event_loop(): requests from the kernel until
     // the connection ends.
-    std::expected<void, std::string> event_loop(FuseReadBuf &owned);
+    std::expected<void, std::string> event_loop();
 
     // fuser: the loop's `ch` is also the session-level reply channel of
     // session.rs 374-378 and 533-535 (ReplyRaw::new(unique,
