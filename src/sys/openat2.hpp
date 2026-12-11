@@ -30,7 +30,12 @@ namespace ovl::sys {
 /// Cannot be constructed from a raw fd, only via `safe_openat()`.
 class SafeFd {
 public:
-    SafeFd() noexcept = default;
+    // C++: no default constructor: a SafeFd only ever holds a descriptor the kernel
+    // returned to safe_openat(). "Maybe none" is std::optional<SafeFd>, which holds no
+    // object at all, as Rust's Option<SafeFd> holds no SafeFd. Only safe_openat()
+    // constructs a SafeFd.
+    friend std::expected<SafeFd, FsError> safe_openat(int dirfd, std::string_view pathname,
+                                                      int flags, mode_t mode);
 
     int as_raw_fd() const noexcept { return fd_.as_raw_fd(); }
 
@@ -44,9 +49,6 @@ public:
     const SafeFd *get() const noexcept { return this; }
 
 private:
-    // Only safe_openat() constructs a SafeFd.
-    friend std::expected<SafeFd, FsError> safe_openat(int dirfd, std::string_view pathname,
-                                                      int flags, mode_t mode);
     explicit SafeFd(UniqueFd fd) noexcept : fd_(std::move(fd)) {}
 
     UniqueFd fd_;
