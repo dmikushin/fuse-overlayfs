@@ -114,14 +114,20 @@ uint64_t OverlayFs::removal_release(const OverlayInner &inner, NodeId node_id) c
 // overlay.rs 1060-1110: do_rm
 // ---------------------------------------------------------------------------
 
+// C++: gcc 16.2 reports a -Wmaybe-uninitialized false positive on do_rm's
+// `outcome` local, only when this TU is compiled at -O2 -g -DNDEBUG (it points
+// at <optional>:586, the engaged flag of the optional `outcome` holds) and only
+// when do_rm is built together with the rest of this file. The flag is set at
+// the declaration (Err(EAGAIN)) or by a full assignment before any read, so the
+// report is wrong. The pragma spans the whole body.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 void OverlayFs::do_rm(uint64_t parent, std::string_view name, bool is_dir, ReplyEmpty reply) {
     // A file the trash must copy is copied first, with no lock held
     // (trash_prestage); the removal then checks it is still that file,
     // and starts again when it is not.
     // let mut outcome = Err(libc::EAGAIN);
-    // C++: Rust `Err(libc::EAGAIN)`, the Option explicitly None, which is also
-    // what silences gcc's `-Wmaybe-uninitialized` false positive on this local.
-    std::expected<std::optional<uint64_t>, int> outcome(std::unexpect, EAGAIN);
+    std::expected<std::optional<uint64_t>, int> outcome = std::unexpected(EAGAIN);
     for (int round = 0; round < 8; ++round) {
         // let pre = if is_dir { None } else { match self.trash_prestage(parent, name) { .. } };
         std::optional<Staged> pre;
@@ -171,6 +177,7 @@ void OverlayFs::do_rm(uint64_t parent, std::string_view name, bool is_dir, Reply
     }
     trash_wake(false);
 }
+#pragma GCC diagnostic pop
 
 // ---------------------------------------------------------------------------
 // overlay.rs 1112-1231: do_rm_locked
@@ -313,7 +320,7 @@ OverlayFs::do_rm_locked(uint64_t parent, std::string_view name, bool is_dir,
 // overlay.rs 3384-3412: unlink, rmdir
 // ---------------------------------------------------------------------------
 
-void OverlayFs::unlink(const Request &_req, INodeNo parent, std::string_view name,
+void OverlayFs::unlink(const Request & /*req*/, INodeNo parent, std::string_view name,
                        ReplyEmpty reply) {
     if (protected_entry(static_cast<uint64_t>(parent), name)) {
         reply.error(Errno::EPERM_);
@@ -325,7 +332,7 @@ void OverlayFs::unlink(const Request &_req, INodeNo parent, std::string_view nam
     do_rm(parent_raw, name, false, std::move(reply));
 }
 
-void OverlayFs::rmdir(const Request &_req, INodeNo parent, std::string_view name,
+void OverlayFs::rmdir(const Request & /*req*/, INodeNo parent, std::string_view name,
                       ReplyEmpty reply) {
     if (protected_entry(static_cast<uint64_t>(parent), name)) {
         reply.error(Errno::EPERM_);
@@ -354,7 +361,7 @@ void OverlayFs::rmdir(const Request &_req, INodeNo parent, std::string_view name
         return;                                       \
     } while (0)
 
-void OverlayFs::rename(const Request &_req, INodeNo parent, std::string_view name,
+void OverlayFs::rename(const Request & /*req*/, INodeNo parent, std::string_view name,
                        INodeNo newparent, std::string_view newname, fuse::RenameFlags flags,
                        ReplyEmpty reply) {
     if (whiteout_name(newname)) {
