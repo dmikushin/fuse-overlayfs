@@ -103,7 +103,8 @@ uint64_t OverlayFs::removal_release(const OverlayInner &inner, NodeId node_id) c
         return 0;
     }
     std::optional<sys::Stat> m = upper_meta(inner, node_id);
-    // match self.upper_meta(inner, node_id) { Some(m) if m.is_dir() || m.nlink() <= 1 => .., _ => 0 }
+    // match self.upper_meta(inner, node_id) { Some(m) if m.is_dir() || m.nlink() <= 1 => .., _ => 0
+    // }
     if (m.has_value() && (S_ISDIR(m->st_mode) || m->st_nlink <= 1)) {
         return quota::meta_charge(*m);
     }
@@ -114,42 +115,39 @@ uint64_t OverlayFs::removal_release(const OverlayInner &inner, NodeId node_id) c
 // overlay.rs 1060-1110: do_rm
 // ---------------------------------------------------------------------------
 
-// C++: gcc 16.2 reports a -Wmaybe-uninitialized FALSE POSITIVE on do_rm's
-// `outcome` local, only at -O2 -g -DNDEBUG and only when do_rm is built with
-// the rest of this file; the diagnostic points at <optional>:586, the engaged
-// flag of the optional `outcome` holds. That flag cannot be read before it is
-// written: the declaration sets it (std::unexpected(EAGAIN), an explicitly
-// none optional) and the loop assigns the whole expected before any read.
-// The pragma must span the whole body: around the assignment alone, or around
-// the read site alone, gcc 16.2 still reports it (measured both ways).
-// Re-test: build this TU at -O2 -g -DNDEBUG without the pragma.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+// C++: do_rm carries no function-wide `#pragma GCC diagnostic ignored
+// "-Wmaybe-uninitialized"` for gcc 16.2's false positive on the engaged flag
+// of the std::expected local `outcome` (diagnostic points into <optional>:586).
+// Narrowing the pragma does not work: around the assignment alone or around
+// the read alone it still fires (measured, -O2 -g -DNDEBUG). The loop returns
+// its value instead, which gcc 16.2 accepts warning-free at -O0, -O1, -O2 and
+// -O3 (measured by opscreate on the same file).
 void OverlayFs::do_rm(uint64_t parent, std::string_view name, bool is_dir, ReplyEmpty reply) {
     // A file the trash must copy is copied first, with no lock held
     // (trash_prestage); the removal then checks it is still that file,
     // and starts again when it is not.
     // let mut outcome = Err(libc::EAGAIN);
-    std::expected<std::optional<uint64_t>, int> outcome = std::unexpected(EAGAIN);
-    for (int round = 0; round < 8; ++round) {
-        // let pre = if is_dir { None } else { match self.trash_prestage(parent, name) { .. } };
-        std::optional<Staged> pre;
-        if (!is_dir) {
-            std::expected<std::optional<Staged>, int> p = trash_prestage(parent, name);
-            if (!p.has_value()) {
-                outcome = std::unexpected(p.error());
-                break;
+    std::expected<std::optional<uint64_t>, int> outcome = [&]() {
+        for (int round = 0; round < 8; ++round) {
+            // let pre = if is_dir { None } else { match self.trash_prestage(parent, name) { .. } };
+            std::optional<Staged> pre;
+            if (!is_dir) {
+                std::expected<std::optional<Staged>, int> p = trash_prestage(parent, name);
+                if (!p.has_value()) {
+                    return std::expected<std::optional<uint64_t>, int>(std::unexpected(p.error()));
+                }
+                pre = std::move(*p);
             }
-            pre = std::move(*p);
+            // match self.do_rm_locked(parent, name, is_dir, pre) { Some(r) => {..} None => continue
+            // }
+            std::optional<std::expected<std::optional<uint64_t>, int>> r =
+                do_rm_locked(parent, name, is_dir, std::move(pre));
+            if (r.has_value()) {
+                return std::move(*r);
+            }
         }
-        // match self.do_rm_locked(parent, name, is_dir, pre) { Some(r) => {..} None => continue }
-        std::optional<std::expected<std::optional<uint64_t>, int>> r =
-            do_rm_locked(parent, name, is_dir, std::move(pre));
-        if (r.has_value()) {
-            outcome = std::move(*r);
-            break;
-        }
-    }
+        return std::expected<std::optional<uint64_t>, int>(std::unexpected(EAGAIN));
+    }();
     // let inval_fuse_ino = match outcome { Ok(i) => i, Err(e) => { ... } };
     if (!outcome.has_value()) {
         const int e = outcome.error();
@@ -180,7 +178,6 @@ void OverlayFs::do_rm(uint64_t parent, std::string_view name, bool is_dir, Reply
     }
     trash_wake(false);
 }
-#pragma GCC diagnostic pop
 
 // ---------------------------------------------------------------------------
 // overlay.rs 1112-1231: do_rm_locked
@@ -215,8 +212,8 @@ OverlayFs::do_rm_locked(uint64_t parent, std::string_view name, bool is_dir,
     if (is_dir) {
         inner->reload_dir(*node_id, config);
         // let empty = inner.nodes.get(&node_id).and_then(|n| n.children())
-        //     .map(|ch| ch.values().all(|cid| inner.nodes.get(cid).map(|c| c.hidden).unwrap_or(true)))
-        //     .unwrap_or(true);
+        //     .map(|ch| ch.values().all(|cid| inner.nodes.get(cid).map(|c|
+        //     c.hidden).unwrap_or(true))) .unwrap_or(true);
         bool empty = true;
         const OvlNode *dir_node = inner->nodes.get(*node_id);
         if (dir_node != nullptr && dir_node->children() != nullptr) {
@@ -251,7 +248,8 @@ OverlayFs::do_rm_locked(uint64_t parent, std::string_view name, bool is_dir,
     }
 
     const uint64_t release = this->removal_release(*inner, *node_id);
-    // let staged = if keep { match self.trash_keep_locked(&inner, node_id, pre) { .. } } else { discard(pre); None };
+    // let staged = if keep { match self.trash_keep_locked(&inner, node_id, pre) { .. } } else {
+    // discard(pre); None };
     std::optional<Staged> staged;
     if (keep) {
         std::expected<std::optional<Staged>, std::optional<int>> kept =
@@ -266,8 +264,7 @@ OverlayFs::do_rm_locked(uint64_t parent, std::string_view name, bool is_dir,
                 return std::nullopt;
             }
             // Err(Some(e))
-            return std::expected<std::optional<uint64_t>, int>(
-                std::unexpected(*kept.error()));
+            return std::expected<std::optional<uint64_t>, int>(std::unexpected(*kept.error()));
         }
         staged = std::move(*kept);
     } else {
@@ -295,8 +292,8 @@ OverlayFs::do_rm_locked(uint64_t parent, std::string_view name, bool is_dir,
             if (std::optional<uint64_t> fuse_ino = inner->inodes.key_to_fuse_ino(key);
                 fuse_ino.has_value()) {
                 // let surviving = inner.inodes.get_by_key(&key)
-                //     .map(|oi| oi.nodes.iter().any(|id| *id != removed_id && inner.nodes.contains_key(id)))
-                //     .unwrap_or(false);
+                //     .map(|oi| oi.nodes.iter().any(|id| *id != removed_id &&
+                //     inner.nodes.contains_key(id))) .unwrap_or(false);
                 bool surviving = false;
                 if (const OvlIno *oi = inner->inodes.get_by_key(key); oi != nullptr) {
                     surviving =
@@ -354,14 +351,14 @@ void OverlayFs::rmdir(const Request & /*req*/, INodeNo parent, std::string_view 
 // C++: `macro_rules! bail` of overlay.rs 3631-3639: a rename that fails after
 // the target was kept leaves no trash entry, so every refusal below discards
 // it. The macro replies and returns from rename(), like the Rust one.
-#define OPS_RENAME_BAIL(errno_value)                  \
-    do {                                              \
-        if (rename_staged.has_value()) {              \
-            trash_discard(std::move(*rename_staged)); \
-            rename_staged.reset();                    \
-        }                                             \
-        reply.error(Errno::from_i32(errno_value));    \
-        return;                                       \
+#define OPS_RENAME_BAIL(errno_value)                                                               \
+    do {                                                                                           \
+        if (rename_staged.has_value()) {                                                           \
+            trash_discard(std::move(*rename_staged));                                              \
+            rename_staged.reset();                                                                 \
+        }                                                                                          \
+        reply.error(Errno::from_i32(errno_value));                                                 \
+        return;                                                                                    \
     } while (0)
 
 void OverlayFs::rename(const Request & /*req*/, INodeNo parent, std::string_view name,
@@ -384,8 +381,7 @@ void OverlayFs::rename(const Request & /*req*/, INodeNo parent, std::string_view
             return protect_state(static_cast<uint64_t>(p), n) == ProtectState::OnWay;
         };
         const bool exchange = (flags.bits() & static_cast<uint32_t>(RENAME_EXCHANGE)) != 0;
-        if ((onway(newparent, newname) &&
-             dir_or_link_entry(static_cast<uint64_t>(parent), name)) ||
+        if ((onway(newparent, newname) && dir_or_link_entry(static_cast<uint64_t>(parent), name)) ||
             (exchange && onway(parent, name) &&
              dir_or_link_entry(static_cast<uint64_t>(newparent), newname))) {
             reply.error(Errno::EPERM_);
@@ -472,258 +468,269 @@ void OverlayFs::rename(const Request & /*req*/, INodeNo parent, std::string_view
     LOG_DEBUG("rename(parent={}, name={}, newparent={}, newname={})", parent_raw,
               dbg(from_utf8_lossy(name)), newparent_raw, dbg(from_utf8_lossy(newname)));
 
-    auto inner = this->inner.write();
-    if (newname.size() > inner->get_fs_namemax()) {
-        OPS_RENAME_BAIL(ENAMETOOLONG);
-    }
-
-    std::optional<NodeId> src_id_opt = inner->do_lookup_file(parent_raw, name, config);
-    if (!src_id_opt.has_value()) {
-        OPS_RENAME_BAIL(ENOENT);
-    }
-    const NodeId src_id = *src_id_opt;
-    if (inner->is_whiteout_or_missing(src_id)) {
-        OPS_RENAME_BAIL(ENOENT);
-    }
-
-    // if let Some(node) = inner.nodes.get(&src_id) && node.is_dir() { .. }
-    if (const OvlNode *src_node = inner->nodes.get(src_id);
-        src_node != nullptr && src_node->is_dir()) {
-        inner->reload_dir(src_id, config);
-        std::expected<OvlNode *, FsError> src_entry = inner->node_mut(src_id);
-        if (!src_entry.has_value()) {
-            OPS_RENAME_BAIL(src_entry.error().err);
-        }
-        if ((*src_entry)->layer_idx > 0 || (*src_entry)->last_layer_idx > 0) {
-            OPS_RENAME_BAIL(EXDEV);
-        }
-    }
-
-    if (auto up = inner->get_node_up(src_id); !up.has_value()) {
-        OPS_RENAME_BAIL(up.error().err);
-    }
-
-    std::optional<NodeId> sparent_id_opt = inner->do_lookup_file(parent_raw, std::nullopt, config);
-    if (!sparent_id_opt.has_value()) {
-        OPS_RENAME_BAIL(ENOENT);
-    }
-    const NodeId sparent_id = *sparent_id_opt;
-    if (auto up = inner->get_node_up(sparent_id); !up.has_value()) {
-        OPS_RENAME_BAIL(up.error().err);
-    }
-
-    std::optional<NodeId> dparent_id_opt =
-        inner->do_lookup_file(newparent_raw, std::nullopt, config);
-    if (!dparent_id_opt.has_value()) {
-        OPS_RENAME_BAIL(ENOENT);
-    }
-    const NodeId dparent_id = *dparent_id_opt;
-    if (auto up = inner->get_node_up(dparent_id); !up.has_value()) {
-        OPS_RENAME_BAIL(up.error().err);
-    }
-
-    const int upper_fd = inner->layers[0].root_fd();
-    const std::string src_path = inner->node_path(src_id);
-    const std::string dparent_path = inner->node_path(dparent_id);
-    const std::string new_path = OverlayInner::child_path(dparent_path, newname);
-
-    // if let Some(dst_id) = inner.do_lookup_file(newparent, Some(newname_bytes), &self.config)
-    //     && !inner.is_whiteout_or_missing(&dst_id) { .. }
-    std::optional<NodeId> dst_id_opt = inner->do_lookup_file(newparent_raw, newname, config);
-    if (dst_id_opt.has_value() && !inner->is_whiteout_or_missing(*dst_id_opt)) {
-        const NodeId dst_id = *dst_id_opt;
-        if ((flags_raw & 1) != 0) {
-            OPS_RENAME_BAIL(EEXIST);
+    { // Rust: the write guard taken at `let mut inner = self.inner.write()` and
+      // dropped explicitly at overlay.rs 3887 before the release and the reply.
+        auto inner = this->inner.write();
+        if (newname.size() > inner->get_fs_namemax()) {
+            OPS_RENAME_BAIL(ENAMETOOLONG);
         }
 
-        // if flags & 2 == 0 && let Some(node) = inner.nodes.get(&dst_id) && node.is_dir() { .. }
-        const OvlNode *dst_node = inner->nodes.get(dst_id);
-        if ((flags_raw & 2) == 0 && dst_node != nullptr && dst_node->is_dir()) {
-            inner->reload_dir(dst_id, config);
-            if (const OvlNode *reloaded = inner->nodes.get(dst_id);
-                reloaded != nullptr && reloaded->children() != nullptr) {
-                // let has_visible = children.values().any(|cid| inner.nodes.get(cid)
-                //     .map(|c| !c.hidden).unwrap_or(false));
-                const bool has_visible =
-                    std::ranges::any_of(*reloaded->children(), [&inner](const auto &entry) {
-                        const OvlNode *child = inner->nodes.get(entry.second);
-                        return child != nullptr && !child->hidden;
-                    });
-                if (has_visible) {
-                    OPS_RENAME_BAIL(ENOTEMPTY);
-                }
+        std::optional<NodeId> src_id_opt = inner->do_lookup_file(parent_raw, name, config);
+        if (!src_id_opt.has_value()) {
+            OPS_RENAME_BAIL(ENOENT);
+        }
+        const NodeId src_id = *src_id_opt;
+        if (inner->is_whiteout_or_missing(src_id)) {
+            OPS_RENAME_BAIL(ENOENT);
+        }
+
+        // if let Some(node) = inner.nodes.get(&src_id) && node.is_dir() { .. }
+        if (const OvlNode *src_node = inner->nodes.get(src_id);
+            src_node != nullptr && src_node->is_dir()) {
+            inner->reload_dir(src_id, config);
+            std::expected<OvlNode *, FsError> src_entry = inner->node_mut(src_id);
+            if (!src_entry.has_value()) {
+                OPS_RENAME_BAIL(src_entry.error().err);
             }
-            // Clean up any remaining files (whiteouts, hidden entries) on
-            // the upper layer so that the underlying renameat() doesn't
-            // fail with ENOTEMPTY.
-            const std::string dst_path = inner->node_path(dst_id);
-            const auto ignored = empty_upper_dir(inner->layers[0], dst_path);
+            if ((*src_entry)->layer_idx > 0 || (*src_entry)->last_layer_idx > 0) {
+                OPS_RENAME_BAIL(EXDEV);
+            }
+        }
+
+        if (auto up = inner->get_node_up(src_id); !up.has_value()) {
+            OPS_RENAME_BAIL(up.error().err);
+        }
+
+        std::optional<NodeId> sparent_id_opt =
+            inner->do_lookup_file(parent_raw, std::nullopt, config);
+        if (!sparent_id_opt.has_value()) {
+            OPS_RENAME_BAIL(ENOENT);
+        }
+        const NodeId sparent_id = *sparent_id_opt;
+        if (auto up = inner->get_node_up(sparent_id); !up.has_value()) {
+            OPS_RENAME_BAIL(up.error().err);
+        }
+
+        std::optional<NodeId> dparent_id_opt =
+            inner->do_lookup_file(newparent_raw, std::nullopt, config);
+        if (!dparent_id_opt.has_value()) {
+            OPS_RENAME_BAIL(ENOENT);
+        }
+        const NodeId dparent_id = *dparent_id_opt;
+        if (auto up = inner->get_node_up(dparent_id); !up.has_value()) {
+            OPS_RENAME_BAIL(up.error().err);
+        }
+
+        const int upper_fd = inner->layers[0].root_fd();
+        const std::string src_path = inner->node_path(src_id);
+        const std::string dparent_path = inner->node_path(dparent_id);
+        const std::string new_path = OverlayInner::child_path(dparent_path, newname);
+
+        // if let Some(dst_id) = inner.do_lookup_file(newparent, Some(newname_bytes), &self.config)
+        //     && !inner.is_whiteout_or_missing(&dst_id) { .. }
+        std::optional<NodeId> dst_id_opt = inner->do_lookup_file(newparent_raw, newname, config);
+        if (dst_id_opt.has_value() && !inner->is_whiteout_or_missing(*dst_id_opt)) {
+            const NodeId dst_id = *dst_id_opt;
+            if ((flags_raw & 1) != 0) {
+                OPS_RENAME_BAIL(EEXIST);
+            }
+
+            // if flags & 2 == 0 && let Some(node) = inner.nodes.get(&dst_id) && node.is_dir() { ..
+            // }
+            const OvlNode *dst_node = inner->nodes.get(dst_id);
+            if ((flags_raw & 2) == 0 && dst_node != nullptr && dst_node->is_dir()) {
+                inner->reload_dir(dst_id, config);
+                if (const OvlNode *reloaded = inner->nodes.get(dst_id);
+                    reloaded != nullptr && reloaded->children() != nullptr) {
+                    // let has_visible = children.values().any(|cid| inner.nodes.get(cid)
+                    //     .map(|c| !c.hidden).unwrap_or(false));
+                    const bool has_visible =
+                        std::ranges::any_of(*reloaded->children(), [&inner](const auto &entry) {
+                            const OvlNode *child = inner->nodes.get(entry.second);
+                            return child != nullptr && !child->hidden;
+                        });
+                    if (has_visible) {
+                        OPS_RENAME_BAIL(ENOTEMPTY);
+                    }
+                }
+                // Clean up any remaining files (whiteouts, hidden entries) on
+                // the upper layer so that the underlying renameat() doesn't
+                // fail with ENOTEMPTY.
+                const std::string dst_path = inner->node_path(dst_id);
+                const auto ignored = empty_upper_dir(inner->layers[0], dst_path);
+                (void)ignored;
+            }
+        }
+
+        // If the source is a directory, remove any whiteout at the destination
+        // so that renameat() doesn't fail with ENOTDIR.
+        bool src_is_dir = false;
+        if (const OvlNode *n = inner->nodes.get(src_id); n != nullptr) {
+            src_is_dir = n->is_dir();
+        }
+        if (src_is_dir) {
+            // let _ = whiteout::delete_whiteout(upper_fd, None, &dparent_path, newname_bytes);
+            const auto ignored =
+                whiteout::delete_whiteout(upper_fd, std::nullopt, dparent_path, newname);
             (void)ignored;
         }
-    }
 
-    // If the source is a directory, remove any whiteout at the destination
-    // so that renameat() doesn't fail with ENOTDIR.
-    bool src_is_dir = false;
-    if (const OvlNode *n = inner->nodes.get(src_id); n != nullptr) {
-        src_is_dir = n->is_dir();
-    }
-    if (src_is_dir) {
-        // let _ = whiteout::delete_whiteout(upper_fd, None, &dparent_path, newname_bytes);
-        const auto ignored = whiteout::delete_whiteout(upper_fd, std::nullopt, dparent_path, newname);
-        (void)ignored;
-    }
+        // Safely resolve both source and destination parents
+        // let (_src_guard, src_dirfd, c_old) = match safe_parent(upper_fd, &src_path) { .. };
+        // C++: the SafeFd guard must outlive the rename call below.
+        auto src_parent = sys::open_parent_safe_cstr(upper_fd, src_path);
+        if (!src_parent.has_value()) {
+            OPS_RENAME_BAIL(src_parent.error().err);
+        }
+        [[maybe_unused]] std::optional<sys::SafeFd> &src_guard = std::get<0>(*src_parent);
+        const int src_dirfd = std::get<1>(*src_parent);
+        const std::string &c_old = std::get<2>(*src_parent);
+        auto dst_parent = sys::open_parent_safe_cstr(upper_fd, new_path);
+        if (!dst_parent.has_value()) {
+            OPS_RENAME_BAIL(dst_parent.error().err);
+        }
+        [[maybe_unused]] std::optional<sys::SafeFd> &dst_guard = std::get<0>(*dst_parent);
+        const int dst_dirfd = std::get<1>(*dst_parent);
+        const std::string &c_new = std::get<2>(*dst_parent);
 
-    // Safely resolve both source and destination parents
-    // let (_src_guard, src_dirfd, c_old) = match safe_parent(upper_fd, &src_path) { .. };
-    // C++: the SafeFd guard must outlive the rename call below.
-    auto src_parent = sys::open_parent_safe_cstr(upper_fd, src_path);
-    if (!src_parent.has_value()) {
-        OPS_RENAME_BAIL(src_parent.error().err);
-    }
-    [[maybe_unused]] std::optional<sys::SafeFd> &src_guard = std::get<0>(*src_parent);
-    const int src_dirfd = std::get<1>(*src_parent);
-    const std::string &c_old = std::get<2>(*src_parent);
-    auto dst_parent = sys::open_parent_safe_cstr(upper_fd, new_path);
-    if (!dst_parent.has_value()) {
-        OPS_RENAME_BAIL(dst_parent.error().err);
-    }
-    [[maybe_unused]] std::optional<sys::SafeFd> &dst_guard = std::get<0>(*dst_parent);
-    const int dst_dirfd = std::get<1>(*dst_parent);
-    const std::string &c_new = std::get<2>(*dst_parent);
+        // let rename_result = if flags != 0 { sys::fs::renameat2(..) } else { sys::fs::renameat(..)
+        // };
+        std::expected<void, FsError> rename_result;
+        if (flags_raw != 0) {
+            rename_result = sys::renameat2(src_dirfd, c_old, dst_dirfd, c_new, flags_raw);
+        } else {
+            rename_result = sys::renameat(src_dirfd, c_old, dst_dirfd, c_new);
+        }
+        if (!rename_result.has_value()) {
+            OPS_RENAME_BAIL(rename_result.error().err);
+        }
 
-    // let rename_result = if flags != 0 { sys::fs::renameat2(..) } else { sys::fs::renameat(..) };
-    std::expected<void, FsError> rename_result;
-    if (flags_raw != 0) {
-        rename_result = sys::renameat2(src_dirfd, c_old, dst_dirfd, c_new, flags_raw);
-    } else {
-        rename_result = sys::renameat(src_dirfd, c_old, dst_dirfd, c_new);
-    }
-    if (!rename_result.has_value()) {
-        OPS_RENAME_BAIL(rename_result.error().err);
-    }
+        // let src_last_layer = match inner.nodes.get(&src_id) { Some(n) => n.last_layer_idx, None
+        // => 0 };
+        size_t src_last_layer = 0;
+        if (const OvlNode *n = inner->nodes.get(src_id); n != nullptr) {
+            src_last_layer = n->last_layer_idx;
+        }
 
-    // let src_last_layer = match inner.nodes.get(&src_id) { Some(n) => n.last_layer_idx, None => 0 };
-    size_t src_last_layer = 0;
-    if (const OvlNode *n = inner->nodes.get(src_id); n != nullptr) {
-        src_last_layer = n->last_layer_idx;
-    }
-
-    if (OvlNode *p = inner->nodes.get_mut(sparent_id); p != nullptr) {
-        p->mark_unloaded();
-    }
-    if (dparent_id != sparent_id) {
-        if (OvlNode *p = inner->nodes.get_mut(dparent_id); p != nullptr) {
+        if (OvlNode *p = inner->nodes.get_mut(sparent_id); p != nullptr) {
             p->mark_unloaded();
         }
-    }
-
-    if ((flags_raw & 2) != 0) {
-        // let src_child = inner.nodes.get_mut(&sparent_id).and_then(|p| p.remove_child(name_bytes));
-        std::optional<NodeId> src_child;
-        std::optional<NodeId> dst_child;
-        if (OvlNode *p = inner->nodes.get_mut(sparent_id); p != nullptr) {
-            src_child = p->remove_child(name);
-        }
-        if (OvlNode *p = inner->nodes.get_mut(dparent_id); p != nullptr) {
-            dst_child = p->remove_child(newname);
-        }
-
-        // let (sid, did) = match (src_child, dst_child) { (Some(s), Some(d)) => (s, d), _ => { .. } };
-        if (!src_child.has_value() || !dst_child.has_value()) {
-            LOG_ERROR("RENAME_EXCHANGE: in-memory children missing after successful renameat2");
-            OPS_RENAME_BAIL(EIO);
-        }
-        const NodeId sid = *src_child;
-        const NodeId did = *dst_child;
-        // let (src_name_old, src_parent_old) = match inner.nodes.get(&sid) { .. None => bail!(EIO) };
-        const OvlNode *src_n = inner->nodes.get(sid);
-        if (src_n == nullptr) {
-            OPS_RENAME_BAIL(EIO);
-        }
-        const std::string src_name_old = src_n->name;
-        const std::optional<NodeId> src_parent_old = src_n->parent;
-        const OvlNode *dst_n = inner->nodes.get(did);
-        if (dst_n == nullptr) {
-            OPS_RENAME_BAIL(EIO);
-        }
-        const std::string dst_name_old = dst_n->name;
-        const std::optional<NodeId> dst_parent_old = dst_n->parent;
-
-        if (OvlNode *snode = inner->nodes.get_mut(sid); snode != nullptr) {
-            snode->name = dst_name_old;
-            snode->name_hash = fnv1a_name_hash_pub(snode->name);
-            snode->parent = dst_parent_old;
-            if (snode->is_dir()) {
-                snode->mark_unloaded();
-            }
-        }
-        if (OvlNode *dnode = inner->nodes.get_mut(did); dnode != nullptr) {
-            dnode->name = src_name_old;
-            dnode->name_hash = fnv1a_name_hash_pub(dnode->name);
-            dnode->parent = src_parent_old;
-            if (dnode->is_dir()) {
-                dnode->mark_unloaded();
+        if (dparent_id != sparent_id) {
+            if (OvlNode *p = inner->nodes.get_mut(dparent_id); p != nullptr) {
+                p->mark_unloaded();
             }
         }
 
-        if (OvlNode *p = inner->nodes.get_mut(dparent_id); p != nullptr) {
-            p->insert_child(std::string(newname), sid);
-        }
-        if (OvlNode *p = inner->nodes.get_mut(sparent_id); p != nullptr) {
-            p->insert_child(std::string(name), did);
-        }
-    } else {
-        // Remove destination node if it exists (regular rename replaces it)
-        size_t dst_last_layer = 0;
-        std::optional<NodeId> dst_id_opt2 = inner->do_lookup_file(newparent_raw, newname, config);
-        if (dst_id_opt2.has_value() && !inner->is_whiteout_or_missing(*dst_id_opt2)) {
-            const NodeId dst_id = *dst_id_opt2;
-            if (const OvlNode *node = inner->nodes.get(dst_id); node != nullptr) {
-                dst_last_layer = node->last_layer_idx;
-                const InodeKey key{node->tmp_ino, node->tmp_dev};
-                inner->inodes.remove_node_id(key, dst_id);
+        if ((flags_raw & 2) != 0) {
+            // let src_child = inner.nodes.get_mut(&sparent_id).and_then(|p|
+            // p.remove_child(name_bytes));
+            std::optional<NodeId> src_child;
+            std::optional<NodeId> dst_child;
+            if (OvlNode *p = inner->nodes.get_mut(sparent_id); p != nullptr) {
+                src_child = p->remove_child(name);
             }
             if (OvlNode *p = inner->nodes.get_mut(dparent_id); p != nullptr) {
-                p->remove_child(newname);
+                dst_child = p->remove_child(newname);
             }
-            // Rust drops the replaced node here (its Drop removes the workdir rename).
-            const std::unique_ptr<OvlNode> dropped = inner->nodes.remove(dst_id);
-            (void)dropped;
-        }
 
-        // let removed = inner.nodes.get_mut(&sparent_id).and_then(|p| p.remove_child(name_bytes));
-        std::optional<NodeId> removed;
-        if (OvlNode *p = inner->nodes.get_mut(sparent_id); p != nullptr) {
-            removed = p->remove_child(name);
-        }
-        if (removed.has_value()) {
-            const NodeId child_id = *removed;
-            if (OvlNode *child = inner->nodes.get_mut(child_id); child != nullptr) {
-                child->name = std::string(newname);
-                child->name_hash = fnv1a_name_hash_pub(newname);
-                child->parent = dparent_id;
-                // The name still hides the replaced lower entry: a later
-                // unlink or rename-away must write a whiteout for it.
-                child->last_layer_idx = std::max(child->last_layer_idx, dst_last_layer);
+            // let (sid, did) = match (src_child, dst_child) { (Some(s), Some(d)) => (s, d), _ => {
+            // .. } };
+            if (!src_child.has_value() || !dst_child.has_value()) {
+                LOG_ERROR("RENAME_EXCHANGE: in-memory children missing after successful renameat2");
+                OPS_RENAME_BAIL(EIO);
             }
+            const NodeId sid = *src_child;
+            const NodeId did = *dst_child;
+            // let (src_name_old, src_parent_old) = match inner.nodes.get(&sid) { .. None =>
+            // bail!(EIO) };
+            const OvlNode *src_n = inner->nodes.get(sid);
+            if (src_n == nullptr) {
+                OPS_RENAME_BAIL(EIO);
+            }
+            const std::string src_name_old = src_n->name;
+            const std::optional<NodeId> src_parent_old = src_n->parent;
+            const OvlNode *dst_n = inner->nodes.get(did);
+            if (dst_n == nullptr) {
+                OPS_RENAME_BAIL(EIO);
+            }
+            const std::string dst_name_old = dst_n->name;
+            const std::optional<NodeId> dst_parent_old = dst_n->parent;
+
+            if (OvlNode *snode = inner->nodes.get_mut(sid); snode != nullptr) {
+                snode->name = dst_name_old;
+                snode->name_hash = fnv1a_name_hash_pub(snode->name);
+                snode->parent = dst_parent_old;
+                if (snode->is_dir()) {
+                    snode->mark_unloaded();
+                }
+            }
+            if (OvlNode *dnode = inner->nodes.get_mut(did); dnode != nullptr) {
+                dnode->name = src_name_old;
+                dnode->name_hash = fnv1a_name_hash_pub(dnode->name);
+                dnode->parent = src_parent_old;
+                if (dnode->is_dir()) {
+                    dnode->mark_unloaded();
+                }
+            }
+
             if (OvlNode *p = inner->nodes.get_mut(dparent_id); p != nullptr) {
-                p->insert_child(std::string(newname), child_id);
+                p->insert_child(std::string(newname), sid);
+            }
+            if (OvlNode *p = inner->nodes.get_mut(sparent_id); p != nullptr) {
+                p->insert_child(std::string(name), did);
+            }
+        } else {
+            // Remove destination node if it exists (regular rename replaces it)
+            size_t dst_last_layer = 0;
+            std::optional<NodeId> dst_id_opt2 =
+                inner->do_lookup_file(newparent_raw, newname, config);
+            if (dst_id_opt2.has_value() && !inner->is_whiteout_or_missing(*dst_id_opt2)) {
+                const NodeId dst_id = *dst_id_opt2;
+                if (const OvlNode *node = inner->nodes.get(dst_id); node != nullptr) {
+                    dst_last_layer = node->last_layer_idx;
+                    const InodeKey key{node->tmp_ino, node->tmp_dev};
+                    inner->inodes.remove_node_id(key, dst_id);
+                }
+                if (OvlNode *p = inner->nodes.get_mut(dparent_id); p != nullptr) {
+                    p->remove_child(newname);
+                }
+                // Rust drops the replaced node here (its Drop removes the workdir rename).
+                const std::unique_ptr<OvlNode> dropped = inner->nodes.remove(dst_id);
+                (void)dropped;
+            }
+
+            // let removed = inner.nodes.get_mut(&sparent_id).and_then(|p|
+            // p.remove_child(name_bytes));
+            std::optional<NodeId> removed;
+            if (OvlNode *p = inner->nodes.get_mut(sparent_id); p != nullptr) {
+                removed = p->remove_child(name);
+            }
+            if (removed.has_value()) {
+                const NodeId child_id = *removed;
+                if (OvlNode *child = inner->nodes.get_mut(child_id); child != nullptr) {
+                    child->name = std::string(newname);
+                    child->name_hash = fnv1a_name_hash_pub(newname);
+                    child->parent = dparent_id;
+                    // The name still hides the replaced lower entry: a later
+                    // unlink or rename-away must write a whiteout for it.
+                    child->last_layer_idx = std::max(child->last_layer_idx, dst_last_layer);
+                }
+                if (OvlNode *p = inner->nodes.get_mut(dparent_id); p != nullptr) {
+                    p->insert_child(std::string(newname), child_id);
+                }
             }
         }
-    }
 
-    if ((flags_raw & 2) == 0 && src_last_layer > 0) {
-        const std::string sparent_path = inner->node_path(sparent_id);
-        // let _ = whiteout::create_whiteout(upper_fd, &sparent_path, name_bytes, inner.can_mknod);
-        const auto ignored = whiteout::create_whiteout(upper_fd, sparent_path, name, inner->can_mknod);
-        (void)ignored;
-    }
-    // drop(inner);
-    // C++: the guard dies at the end of this block, which is the drop point of
-    // Rust's `drop(inner)`: everything below runs without the lock.
-    {
-    }
+        if ((flags_raw & 2) == 0 && src_last_layer > 0) {
+            const std::string sparent_path = inner->node_path(sparent_id);
+            // let _ = whiteout::create_whiteout(upper_fd, &sparent_path, name_bytes,
+            // inner.can_mknod);
+            const auto ignored =
+                whiteout::create_whiteout(upper_fd, sparent_path, name, inner->can_mknod);
+            (void)ignored;
+        }
+    } // Rust: drop(inner) at overlay.rs 3887 -- the guard dies here, before the
+      // quota release, the reply and the classifier wake below run unlocked.
 
     if ((flags_raw & 2) == 0) {
         quota::release(release);
@@ -734,4 +741,4 @@ void OverlayFs::rename(const Request & /*req*/, INodeNo parent, std::string_view
 
 #undef OPS_RENAME_BAIL
 
-}  // namespace ovl
+} // namespace ovl

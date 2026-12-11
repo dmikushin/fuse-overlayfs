@@ -30,6 +30,11 @@
 # then the /dev/shm path, because review-lib.sh compares $T against the
 # resolved paths in /proc/mounts).
 #
+# exit status: 0 no test FAILed, 1 at least one test FAILed, 2 the run could not
+# be made (bad usage, or no usable binary: missing, not executable, a shared
+# library missing, or a binary that hangs on --version). A missing binary is
+# never reported as failing tests.
+#
 # usage: tests/run-parity.sh [options] <binary>
 #   -j N            parallel tests, 1..16 (default 8)
 #   --label NAME    name of this binary's log directory (default: the binary's
@@ -134,7 +139,34 @@ fi
 
 [ -n "$binary" ] || die "no binary given (see --help)"
 bin=$(readlink -f -- "$binary" 2>/dev/null || true)
-[ -n "$bin" ] && [ -x "$bin" ] || die "not an executable binary: $binary"
+[ -n "$bin" ] && [ -x "$bin" ] || die "no usable binary, not an executable file: $binary"
+
+# A binary that cannot even load makes every test fail for the same reason,
+# which is not a parity result: say so and exit 2 instead of reporting 54
+# failures. Three checks, each with its own message.
+magic=$(head -c 4 -- "$bin" 2>/dev/null | od -An -c | tr -d ' \n')
+case $magic in
+'#!'*|\177ELF) ;;
+*) die "no usable binary, $bin is neither an ELF executable nor a script" ;;
+esac
+missing=$(ldd "$bin" 2>/dev/null | awk '/not found/ { printf "%s ", $1 }')
+[ -z "$missing" ] || die "no usable binary, shared libraries not found: $missing"
+# fuse-overlayfs answers --version (the oracle prints "fuse-overlayfs: version
+# 2.0.0"), so a binary that hangs on it cannot run the tests either. Its exit
+# status is not judged -- the port may not have reached main.rs yet -- only
+# whether it returns at all, and a hang is reported with the pid that was killed.
+"$bin" --version >/dev/null 2>&1 &
+probe=$!
+for _ in $(seq 40); do
+    kill -0 "$probe" 2>/dev/null || break
+    sleep 0.05
+done
+if kill -0 "$probe" 2>/dev/null; then
+    kill "$probe" 2>/dev/null
+    wait "$probe" 2>/dev/null
+    die "no usable binary, '$bin --version' (pid $probe, killed) did not return within 2 s"
+fi
+wait "$probe" 2>/dev/null || true
 
 if [ -z "$label" ]; then
     label=$(basename -- "$(dirname -- "$bin")")
@@ -159,6 +191,18 @@ mkdir -p -- "$LOGDIR" || die "cannot create $LOGDIR"
 mkdir -p -- "$TMPROOT/$label" || die "cannot create $TMPROOT/$label"
 RESULTS=$LOGDIR/.results
 : >"$RESULTS" || die "cannot write $RESULTS"
+
+# The tests call `fuse-overlayfs` from PATH, so prove that a PATH lookup now
+# resolves to the binary under test (this machine also has the distribution
+# binary in /usr/sbin) and record it; the per-test PATH below is built the same
+# way.
+probe_dir=$TMPROOT/$label/_path
+mkdir -p -- "$probe_dir" || die "cannot create $probe_dir"
+ln -sfn -- "$bin" "$probe_dir/fuse-overlayfs"
+path_resolves=$(PATH="$probe_dir:$PATH" command -v fuse-overlayfs)
+rm -rf -- "$probe_dir"
+[ "$path_resolves" = "$probe_dir/fuse-overlayfs" ] ||
+    die "PATH does not resolve fuse-overlayfs to the binary under test: '$path_resolves'"
 
 # subid_range FILE: "<start>:<count>" of our subordinate id range, empty when
 # the file has no line for us.
@@ -243,6 +287,7 @@ fi
     echo "started=$(date -Is)"
     echo "worktree=$TESTS_DIR"
     echo "tmpdir_base=$tmpdir_base"
+    echo "path_resolves=$path_resolves"
     echo "commit=$(git -C "$TESTS_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 } >"$LOGDIR/meta.txt"
 

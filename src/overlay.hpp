@@ -842,7 +842,9 @@ public:
     // unlocks at scope exit, like the Rust guard. The Rust field order is
     // config, inner, open_files, next_fh, ...; member order is construction
     // order, so it is kept.
-    ovl::RwLock<OverlayInner> inner;
+    // C++: mutable, because Rust's `&self` methods (protect_state, upper_size,
+    // ...) call RwLock::read(), which is non-const on our side.
+    mutable ovl::RwLock<OverlayInner> inner;
 
     /// Open file handles, separated from inner for concurrent I/O.
     mutable std::mutex open_files_mutex;
@@ -1063,6 +1065,10 @@ ProtectState protect_walk(const std::vector<std::string_view>& pat,
 /// wait for it. nullopt: the Rust Err(()), .git unreadable now: retried.
 std::optional<GitdirState> trash_gitdir(const std::vector<std::string>& layers,
                                         std::string_view mountpoint);
+
+/// Rust `Path::starts_with`: whether PATH has BASE as its leading component
+/// sequence (whole components only: "/m/wx" does not start with "/m/w").
+bool path_starts_with(std::string_view path, std::string_view base);
 
 /// Whether PATH, with its symlinks resolved, is MOUNT or below it, decided
 /// without ever looking anything up inside MOUNT: components are resolved
