@@ -1055,6 +1055,7 @@ uint64_t to_libfuse_caps(uint64_t kernel_bits) {
         uint64_t kernel;
         uint64_t libfuse;
     } const map[] = {
+        {InitFlags::FUSE_ASYNC_READ_.bits(), FUSE_CAP_ASYNC_READ},
         {InitFlags::FUSE_POSIX_LOCKS_.bits(), FUSE_CAP_POSIX_LOCKS},
         {InitFlags::FUSE_ATOMIC_O_TRUNC_.bits(), FUSE_CAP_ATOMIC_O_TRUNC},
         {InitFlags::FUSE_EXPORT_SUPPORT_.bits(), FUSE_CAP_EXPORT_SUPPORT},
@@ -1087,6 +1088,10 @@ uint64_t to_libfuse_caps(uint64_t kernel_bits) {
             out |= pair.libfuse;
         }
     }
+    // C++ deviation: FUSE_BIG_WRITES has no libfuse3 name and libfuse3 refuses
+    // it in want ("unknown connection 'want' flags: 0x00000020", measured
+    // again on 3.18 after this file was written), so it is not forwarded; its
+    // effect (writes over 4k) is granted by max_write as well.
     return out;
 }
 
@@ -1096,6 +1101,7 @@ uint64_t from_libfuse_caps(uint64_t libfuse_bits) {
         uint64_t kernel;
         uint64_t libfuse;
     } const map[] = {
+        {InitFlags::FUSE_ASYNC_READ_.bits(), FUSE_CAP_ASYNC_READ},
         {InitFlags::FUSE_POSIX_LOCKS_.bits(), FUSE_CAP_POSIX_LOCKS},
         {InitFlags::FUSE_ATOMIC_O_TRUNC_.bits(), FUSE_CAP_ATOMIC_O_TRUNC},
         {InitFlags::FUSE_EXPORT_SUPPORT_.bits(), FUSE_CAP_EXPORT_SUPPORT},
@@ -1128,6 +1134,8 @@ uint64_t from_libfuse_caps(uint64_t libfuse_bits) {
             out |= pair.kernel;
         }
     }
+    // FUSE_BIG_WRITES has no libfuse3 name and arrives as the kernel's bit.
+    out |= libfuse_bits & InitFlags::FUSE_BIG_WRITES_.bits();
     return out;
 }
 
