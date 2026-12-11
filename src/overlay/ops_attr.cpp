@@ -132,12 +132,11 @@ uint64_t saturating_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
 std::expected<void, int> OverlayFs::init(const Request & /*req*/, KernelConfig &config) {
     LOG_DEBUG("init");
 
-    (void)config.add_capabilities(InitFlags::FUSE_DONT_MASK | InitFlags::FUSE_SPLICE_READ |
-                                  InitFlags::FUSE_SPLICE_WRITE | InitFlags::FUSE_SPLICE_MOVE |
-                                  InitFlags::FUSE_PARALLEL_DIROPS |
-                                  InitFlags::FUSE_HANDLE_KILLPRIV |
-                                  InitFlags::FUSE_CACHE_SYMLINKS | InitFlags::FUSE_DO_READDIRPLUS |
-                                  InitFlags::FUSE_READDIRPLUS_AUTO);
+    (void)config.add_capabilities(
+        InitFlags::FUSE_DONT_MASK | InitFlags::FUSE_SPLICE_READ | InitFlags::FUSE_SPLICE_WRITE |
+        InitFlags::FUSE_SPLICE_MOVE | InitFlags::FUSE_PARALLEL_DIROPS |
+        InitFlags::FUSE_HANDLE_KILLPRIV | InitFlags::FUSE_CACHE_SYMLINKS |
+        InitFlags::FUSE_DO_READDIRPLUS | InitFlags::FUSE_READDIRPLUS_AUTO);
     // Passthrough and writeback cache are mutually exclusive in the kernel.
     // Prefer passthrough when available (direct kernel I/O, zero FUSE overhead).
     // C++: `this->` because the parameter `config` shadows the member, as in Rust.
@@ -179,7 +178,8 @@ std::expected<void, int> OverlayFs::init(const Request & /*req*/, KernelConfig &
         }
     }
     this->passthrough_enabled.store(passthrough, std::memory_order_relaxed);
-    node::STAT_PASSTHROUGH.store(passthrough, std::memory_order_relaxed);
+    // C++: node.rs `node::STAT_PASSTHROUGH` is ovl::STAT_PASSTHROUGH (node.hpp).
+    STAT_PASSTHROUGH.store(passthrough, std::memory_order_relaxed);
     LOG_INFO("FUSE passthrough: {}", passthrough ? "enabled" : "not supported by kernel");
     return {};
 }
@@ -197,7 +197,7 @@ void OverlayFs::lookup(const Request & /*req*/, INodeNo parent, std::string_view
     LOG_DEBUG("lookup(parent={}, name={})", parent_ino, from_utf8_lossy(name));
 
     if (name.starts_with(".wh.")) {
-        reply.error(Errno::ENOENT);
+        reply.error(Errno::ENOENT_);
         return;
     }
 
@@ -212,7 +212,7 @@ void OverlayFs::lookup(const Request & /*req*/, INodeNo parent, std::string_view
             // Fast-path whiteout check: name is known-deleted
             const OvlNode *p = inner->nodes.get(*parent_id);
             if (p != nullptr && p->is_whiteout(name)) {
-                reply.error(Errno::ENOENT);
+                reply.error(Errno::ENOENT_);
                 return;
             }
         }
@@ -223,7 +223,7 @@ void OverlayFs::lookup(const Request & /*req*/, INodeNo parent, std::string_view
             if (child_id) {
                 const OvlNode *node = inner->nodes.get(*child_id);
                 if (node == nullptr || node->hidden) {
-                    reply.error(Errno::ENOENT);
+                    reply.error(Errno::ENOENT_);
                     return;
                 }
                 const auto registered =
@@ -255,14 +255,14 @@ void OverlayFs::lookup(const Request & /*req*/, INodeNo parent, std::string_view
         inner->do_lookup_file(parent_ino, std::optional<std::string_view>(name), this->config);
     if (!looked_up) {
         LOG_DEBUG("lookup({}, {}) -> ENOENT (no node)", parent_ino, dbg(from_utf8_lossy(name)));
-        reply.error(Errno::ENOENT);
+        reply.error(Errno::ENOENT_);
         return;
     }
     const NodeId node_id = *looked_up;
 
     if (inner->is_whiteout_or_missing(node_id)) {
         LOG_DEBUG("lookup({}, {}) -> ENOENT (whiteout)", parent_ino, dbg(from_utf8_lossy(name)));
-        reply.error(Errno::ENOENT);
+        reply.error(Errno::ENOENT_);
         return;
     }
 
@@ -271,7 +271,7 @@ void OverlayFs::lookup(const Request & /*req*/, INodeNo parent, std::string_view
         const bool is_dir_node = n != nullptr && n->is_dir();
         if (!this->config.static_nlink && is_dir_node &&
             !inner->reload_dir(node_id, this->config)) {
-            reply.error(Errno::EIO);
+            reply.error(Errno::EIO_);
             return;
         }
     }
@@ -301,11 +301,11 @@ void OverlayFs::lookup(const Request & /*req*/, INodeNo parent, std::string_view
             oi.inodes.inc_lookup(registered->second);
             fuse_ino = registered->first;
         } else {
-            reply.error(Errno::ENOMEM);
+            reply.error(Errno::ENOMEM_);
             return;
         }
     } else {
-        fuse_ino = ino_u64(INodeNo::ROOT);
+        fuse_ino = INodeNo::ROOT;
     }
 
     const std::chrono::nanoseconds entry_ttl =
@@ -335,7 +335,7 @@ void OverlayFs::getattr(const Request & /*req*/, INodeNo ino, std::optional<File
     const uint64_t ino_val = ino_u64(ino);
     LOG_DEBUG("getattr(ino={})", ino_val);
 
-    if (ino_val == ino_u64(INodeNo::ROOT)) {
+    if (ino_val == INodeNo::ROOT) {
         // Need write lock for ensure_root_loaded, upgrade
         // C++: the Rust code took the read lock before this test and dropped it
         // here ("upgrade"); the branch is decided from INO alone, so the read
@@ -372,19 +372,21 @@ void OverlayFs::getattr(const Request & /*req*/, INodeNo ino, std::optional<File
 void OverlayFs::setattr(const Request & /*req*/, INodeNo ino, std::optional<uint32_t> mode,
                         std::optional<uint32_t> uid, std::optional<uint32_t> gid,
                         std::optional<uint64_t> size, std::optional<TimeOrNow> atime,
-                        std::optional<TimeOrNow> mtime, std::optional<SystemTimeLike> /*ctime*/,
-                        std::optional<FileHandle> fh, std::optional<SystemTimeLike> /*crtime*/,
-                        std::optional<SystemTimeLike> /*chgtime*/,
-                        std::optional<SystemTimeLike> /*bkuptime*/,
+                        std::optional<TimeOrNow> mtime,
+                        std::optional<std::chrono::system_clock::time_point> /*ctime*/,
+                        std::optional<FileHandle> fh,
+                        std::optional<std::chrono::system_clock::time_point> /*crtime*/,
+                        std::optional<std::chrono::system_clock::time_point> /*chgtime*/,
+                        std::optional<std::chrono::system_clock::time_point> /*bkuptime*/,
                         std::optional<BsdFileFlags> /*flags*/, ReplyAttr reply) {
     // The mount root's own mode and owner: a chmod 0 of the root made
     // the whole upper unreadable (the protected entries with it).
     if (!this->config.protect.empty() && ino_u64(ino) == 1 && (mode || uid || gid)) {
-        reply.error(Errno::EPERM);
+        reply.error(Errno::EPERM_);
         return;
     }
     if ((mode || uid || gid || size) && this->protected_inode(ino_u64(ino))) {
-        reply.error(Errno::EPERM);
+        reply.error(Errno::EPERM_);
         return;
     }
     const uint64_t ino_val = ino_u64(ino);
@@ -480,9 +482,8 @@ void OverlayFs::setattr(const Request & /*req*/, INodeNo ino, std::optional<uint
             // Safely resolve parent for path-based fallback
             auto parent = sys::open_parent_safe_cstr(layer->ds->root_fd(), path);
             if (parent) {
-                result =
-                    sys::utimensat(std::get<1>(*parent), std::get<2>(*parent), times,
-                                   AT_SYMLINK_NOFOLLOW);
+                result = sys::utimensat(std::get<1>(*parent), std::get<2>(*parent), times,
+                                        AT_SYMLINK_NOFOLLOW);
             } else {
                 result = std::unexpected(parent.error());
             }
@@ -528,14 +529,13 @@ void OverlayFs::setattr(const Request & /*req*/, INodeNo ino, std::optional<uint
                 if (utf8_valid(s)) {
                     cur = parse_override_fields(s, st);
                 } else {
-                    cur = {st.st_uid, st.st_gid,
-                           static_cast<uint32_t>(st.st_mode & 0o7777)};
+                    cur = {st.st_uid, st.st_gid, static_cast<uint32_t>(st.st_mode & 07777)};
                 }
             } else {
-                cur = {st.st_uid, st.st_gid, static_cast<uint32_t>(st.st_mode & 0o7777)};
+                cur = {st.st_uid, st.st_gid, static_cast<uint32_t>(st.st_mode & 07777)};
             }
         } else {
-            cur = {st.st_uid, st.st_gid, static_cast<uint32_t>(st.st_mode & 0o7777)};
+            cur = {st.st_uid, st.st_gid, static_cast<uint32_t>(st.st_mode & 07777)};
         }
         const uint32_t cur_uid = cur[0];
         const uint32_t cur_gid = cur[1];
@@ -543,15 +543,14 @@ void OverlayFs::setattr(const Request & /*req*/, INodeNo ino, std::optional<uint
 
         const uint32_t new_uid = uid ? inner->map_uid(*uid, this->config) : cur_uid;
         const uint32_t new_gid = gid ? inner->map_gid(*gid, this->config) : cur_gid;
-        const uint32_t new_mode = mode ? (*mode & 0o7777) : cur_mode;
+        const uint32_t new_mode = mode ? (*mode & 07777) : cur_mode;
 
         const std::string override_val = std::format("{}:{}:{:o}", new_uid, new_gid, new_mode);
         std::expected<void, FsError> result;
         if (fd >= 0) {
             result = sys::fsetxattr(fd, xattr_name, override_val, 0);
         } else {
-            const std::string full_path =
-                sys::proc_fd_path(inner->layers[0].ds->root_fd(), path);
+            const std::string full_path = sys::proc_fd_path(inner->layers[0].ds->root_fd(), path);
             result = sys::lsetxattr(full_path, xattr_name, override_val, 0);
         }
         if (!result) {
@@ -607,8 +606,8 @@ void OverlayFs::setattr(const Request & /*req*/, INodeNo ino, std::optional<uint
                 before = quota::allocated(*st);
             }
         }
-        auto ticket = quota::reserve(
-            saturating_sub(quota::size_charge(new_size), before.value_or(0)));
+        auto ticket =
+            quota::reserve(saturating_sub(quota::size_charge(new_size), before.value_or(0)));
         if (!ticket) {
             OVL_OPSATTR_BAIL(ticket.error());
         }
@@ -659,7 +658,7 @@ void OverlayFs::setattr(const Request & /*req*/, INodeNo ino, std::optional<uint
     if (auto attr = inner->do_getattr(*node_id, this->config)) {
         reply.attr(this->timeout(), *attr);
     } else {
-        reply.error(Errno::EIO);
+        reply.error(Errno::EIO_);
     }
 #undef OVL_OPSATTR_BAIL
 }
@@ -675,7 +674,7 @@ void OverlayFs::readlink(const Request & /*req*/, INodeNo ino, ReplyData reply) 
 
     const std::optional<NodeId> node_id = inner->lookup_node_id(ino_val);
     if (!node_id) {
-        reply.error(Errno::ENOENT);
+        reply.error(Errno::ENOENT_);
         return;
     }
     const std::string path = inner->node_path(*node_id);
