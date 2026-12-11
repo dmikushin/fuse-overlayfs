@@ -40,7 +40,10 @@ foreach(test_source IN LISTS OVL_UNIT_TESTS)
 
     add_executable(${test_target} "${test_source}")
     target_include_directories(${test_target} PRIVATE "${CMAKE_SOURCE_DIR}")
-    target_link_libraries(${test_target} PRIVATE ovl GTest::gtest GTest::gtest_main)
+    # fuseproto: the fuser-protocol stack, so a tests/unit/fuse_*_test.cpp can
+    # call it. A static library pulls only the objects a test references, so a
+    # test that never touches the stack is unaffected by what is in it.
+    target_link_libraries(${test_target} PRIVATE ovl fuseproto GTest::gtest GTest::gtest_main)
     set_target_properties(${test_target} PROPERTIES
                           RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     add_dependencies(unit_tests ${test_target})

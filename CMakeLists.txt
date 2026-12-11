@@ -1,10 +1,21 @@
 # Build for the C++ port of fuse-overlayfs.
 #
 # Layout produced by this file:
-#   ovl                 static library with every src/**/*.cpp except src/main.cpp
-#   fuse-overlayfs      the daemon: src/main.cpp + ovl
+#   ovl                 static library with every src/**/*.cpp except src/main.cpp and
+#                       the fuser-protocol stack under src/fuse/
+#   fuseproto           static library with the fuser-protocol stack: every
+#                       src/fuse/**/*.cpp except the libfuse3 adapter files
+#                       (src/fuse/fuse.cpp, src/fuse/fuse_session.cpp), which P3 deletes
+#   fuse-overlayfs      the daemon: src/main.cpp + ovl + fuseproto
 #   unit_tests          GoogleTest binary from tests/unit/*.cpp (see tests/unit/CMakeLists.txt)
 #   all_headers         gate P1: one TU that includes every src/**/*.hpp (not in `all`)
+#
+# Two libraries and not one, because the fuse stack is replacing libfuse3 in
+# place: while the libfuse3 adapter still exists, both it and the new stack
+# define ovl::fuse::Session and friends, so they cannot be linked together, and
+# a member of the new stack that does not compile yet must not break the daemon.
+# fuseproto therefore never links PkgConfig::FUSE3 — that is the mechanical
+# guarantee that no file of the new stack reaches for a <fuse3/...> header.
 #
 # Sources are globbed with CONFIGURE_DEPENDS, so a contributor adds a file by
 # creating it and re-running the build; this file never needs to be edited for
@@ -64,9 +75,30 @@ message(STATUS "fuse-overlayfs: libfuse3 ${FUSE3_VERSION}")
 # ovl: the ported library
 # ---------------------------------------------------------------------------
 
-file(GLOB_RECURSE OVL_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
-list(FILTER OVL_SOURCES EXCLUDE REGEX "/src/main\\.cpp$")
-list(SORT OVL_SOURCES)
+file(GLOB_RECURSE OVL_ALL_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+list(FILTER OVL_ALL_SOURCES EXCLUDE REGEX "/src/main\\.cpp$")
+list(SORT OVL_ALL_SOURCES)
+
+# The two libfuse3 adapter TUs. They are the ones P3 removes, together with the
+# pkg-config fuse3 lookup above; after that the whole of src/fuse/ is fuseproto.
+set(OVL_ADAPTER_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/fuse/fuse.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/fuse/fuse_session.cpp")
+
+set(OVL_FUSER_SOURCES ${OVL_ALL_SOURCES})
+list(FILTER OVL_FUSER_SOURCES INCLUDE REGEX "/src/fuse/")
+list(REMOVE_ITEM OVL_FUSER_SOURCES ${OVL_ADAPTER_SOURCES})
+
+set(OVL_SOURCES ${OVL_ALL_SOURCES})
+list(FILTER OVL_SOURCES EXCLUDE REGEX "/src/fuse/")
+# ... and back in go the two adapter TUs, which are still what the daemon's
+# src/main.cpp talks to. The EXISTS test makes this block a no-op once P3 has
+# deleted the files, so nothing has to be remembered then.
+foreach(_adapter IN LISTS OVL_ADAPTER_SOURCES)
+    if(EXISTS "${_adapter}")
+        list(APPEND OVL_SOURCES "${_adapter}")
+    endif()
+endforeach()
 
 set(OVL_LIB_SOURCES ${OVL_SOURCES})
 if(NOT OVL_LIB_SOURCES)
@@ -81,12 +113,33 @@ add_library(ovl STATIC ${OVL_LIB_SOURCES})
 target_include_directories(ovl PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(ovl PUBLIC PkgConfig::FUSE3 Threads::Threads)
 
+# fuseproto: the fuser-protocol stack. Grows one file at a time from P1; no
+# PkgConfig::FUSE3 on purpose (see the header comment). Empty until the first
+# ported source lands, and an INTERFACE library then, so that everything that
+# links it needs no conditionals.
+if(OVL_FUSER_SOURCES)
+    add_library(fuseproto STATIC ${OVL_FUSER_SOURCES})
+    target_include_directories(fuseproto PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(fuseproto PUBLIC Threads::Threads)
+    message(STATUS "fuse-overlayfs: fuseproto from ${OVL_FUSER_SOURCES}")
+else()
+    add_library(fuseproto INTERFACE)
+    target_include_directories(fuseproto INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    message(STATUS "fuse-overlayfs: no src/fuse sources yet, fuseproto is empty")
+endif()
+
 # ---------------------------------------------------------------------------
 # fuse-overlayfs: the daemon
 # ---------------------------------------------------------------------------
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
     add_executable(fuse-overlayfs "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+    # ovl only: the daemon still mounts through the libfuse3 adapter, and a
+    # fuseproto TU that does not compile yet must not be able to stop the
+    # daemon from linking, because parity and the end-to-end gate run it. P3
+    # adds fuseproto here in the same commit that deletes the adapter files —
+    # measured: with a deliberately broken src/fuse TU, `--target fuse-overlayfs`
+    # stays green and only the unit-test binaries lose their link.
     target_link_libraries(fuse-overlayfs PRIVATE ovl)
     set_target_properties(fuse-overlayfs PROPERTIES
                           RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
