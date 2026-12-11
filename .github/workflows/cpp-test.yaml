@@ -12,9 +12,16 @@ jobs:
         submodules: recursive
 
     - name: Install build dependencies
+      # libfuse3-dev and pkg-config are gone with libfuse: the daemon speaks the
+      # FUSE protocol itself and the tree compiles and links no <fuse3/...>
+      # header, no -lfuse3 and no pkg-config lookup. What the build needs is
+      # CMake >= 3.25, Ninja, a C++23 compiler (g++ 13 in ubuntu-latest) and,
+      # optionally, ccache (CMakeLists.txt uses it when it is on PATH). The
+      # fusermount3 binary the daemon shells out to is only needed by the
+      # integration job below, which installs the fuse3 package for it.
       run: |
         sudo apt-get update -q -y
-        sudo apt-get install -q -y cmake ninja-build g++ pkg-config libfuse3-dev ccache
+        sudo apt-get install -q -y cmake ninja-build g++ ccache
 
     - name: Configure
       run: cmake --preset default
@@ -75,7 +82,7 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update -q -y
-        sudo apt-get install -q -y attr fuse3 libfuse3-dev gcc make git python3 \
+        sudo apt-get install -q -y attr fuse3 gcc make git python3 \
           libdevmapper-dev btrfs-progs libbtrfs-dev go-md2man parallel wget pkg-config \
           g++ python3-setuptools podman e2fsprogs fuse2fs bats
 
