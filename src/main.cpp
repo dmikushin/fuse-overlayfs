@@ -59,8 +59,8 @@ namespace {
 std::expected<int, std::string> take_mount_lock(const std::string &path, uint32_t mode) {
     // Rust: OpenOptions::new().read(true).write(true).create(true).mode(mode)
     // .custom_flags(O_NOFOLLOW | O_CLOEXEC).open(path).map_err(|e| format!("open: {}", e))
-    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
-                          static_cast<mode_t>(mode));
+    const int fd =
+        ::open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, static_cast<mode_t>(mode));
     if (fd < 0) {
         return std::unexpected(std::format("open: {}", ovl::FsError::last()));
     }
@@ -306,10 +306,10 @@ int main(int argc, char **argv) {
     const int workdir_raw_fd = workdir_fd ? workdir_fd->as_raw_fd() : -1;
 
     // Initialize layers
-    auto layers =
-        ovl::init_layers(lowerdir, config.upperdir ? std::optional<std::string_view>(*config.upperdir)
-                                                   : std::nullopt,
-                         config.nfs_filehandles, config.xattr_permissions);
+    auto layers = ovl::layer::init_layers(
+        lowerdir,
+        config.upperdir ? std::optional<std::string_view>(*config.upperdir) : std::nullopt,
+        config.nfs_filehandles, config.xattr_permissions);
     if (!layers) {
         LOG_ERROR("{}", layers.error());
         std::exit(1);
@@ -429,8 +429,7 @@ int main(int argc, char **argv) {
     // without unmounting; it unmounts only a connection still alive.
     // Rust: if !wait_session(bg, fuse_fd) { std::process::exit(1); }
     auto res = wait_session_join(bg);
-    const bool gone =
-        fuse_fd && ovl::sys::fuse_connection_gone(fuse_fd->as_raw_fd());
+    const bool gone = fuse_fd && ovl::sys::fuse_connection_gone(fuse_fd->as_raw_fd());
     if (!res.has_value()) {
         LOG_ERROR("session error: {}", res.error());
     }
@@ -457,8 +456,7 @@ std::pair<std::vector<ovl::fuse::MountOption>, ovl::fuse::SessionACL>
 build_fuse_mount_options(const std::vector<std::string> &options) {
     using ovl::fuse::MountOption;
     using ovl::fuse::SessionACL;
-    std::vector<MountOption> fuse_options{
-        MountOption::FSName(std::string("fuse-overlayfs"))};
+    std::vector<MountOption> fuse_options{MountOption::FSName(std::string("fuse-overlayfs"))};
     SessionACL acl = SessionACL::Owner;
 
     for (const std::string &opt : options) {
@@ -504,7 +502,7 @@ build_fuse_mount_options(const std::vector<std::string> &options) {
 void set_limits() {
     // Rust: rustix getrlimit/setrlimit on RLIMIT_NOFILE: current = maximum =
     // the hard limit; a failure logs and continues.
-    struct rlimit rlim {};
+    struct rlimit rlim{};
     if (::getrlimit(RLIMIT_NOFILE, &rlim) != 0) {
         return;
     }
@@ -573,7 +571,7 @@ void setup_sigusr1() {
         LOG_WARN("cannot register SIGUSR1 handler: {}", ovl::FsError::last());
         return;
     }
-    struct sigaction sa {};
+    struct sigaction sa{};
     sa.sa_handler = sigusr1_handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
@@ -595,14 +593,12 @@ void setup_sigusr1() {
                 if (n <= 0) {
                     return;
                 }
-                const uint64_t inodes =
-                    ovl::STAT_INODES.load(std::memory_order_relaxed);
+                const uint64_t inodes = ovl::STAT_INODES.load(std::memory_order_relaxed);
                 const uint64_t nodes = ovl::STAT_NODES.load(std::memory_order_relaxed);
-                const bool passthrough =
-                    ovl::STAT_PASSTHROUGH.load(std::memory_order_relaxed);
-                std::string msg = "# INODES: " + std::to_string(inodes) + "\n# NODES: " +
-                                  std::to_string(nodes) + "\n# PASSTHROUGH: " +
-                                  (passthrough ? "enabled" : "disabled") + "\n";
+                const bool passthrough = ovl::STAT_PASSTHROUGH.load(std::memory_order_relaxed);
+                std::string msg =
+                    "# INODES: " + std::to_string(inodes) + "\n# NODES: " + std::to_string(nodes) +
+                    "\n# PASSTHROUGH: " + (passthrough ? "enabled" : "disabled") + "\n";
                 const size_t len = msg.size();
                 size_t off = 0;
                 while (off < len) {
