@@ -42,7 +42,7 @@ std::optional<std::pair<uint64_t, uint64_t>> OverlayInner::lookup_origin(
     }
 
     std::string buf(static_cast<size_t>(PATH_MAX), '\0');
-    auto len = this->layers[0].ds->getxattr(path, xattr::ORIGIN_XATTR, std::span<char>(buf));
+    auto len = this->layers[0].ds->getxattr(path, xattr::ORIGIN_XATTR, std::span<uint8_t>(reinterpret_cast<uint8_t *>(buf.data()), buf.size()));
     if (!len) {
         return std::nullopt;
     }
@@ -282,7 +282,7 @@ void OverlayInner::load_dir_impl(NodeId parent_id, std::string_view path,
             // A directory copied up from a lower layer keeps the inode
             // of its origin, as it had before the copy-up.
             if (!config.fast_ino_check && actual_is_dir && layer_idx == 0 &&
-                this->upper_layer() != nullptr) {
+                this->upper_layer().has_value()) {
                 if (auto origin = this->lookup_origin(node_path, last_layer_stop)) {
                     ino = origin->first;
                     dev = origin->second;
@@ -348,7 +348,7 @@ std::optional<NodeId> OverlayInner::do_lookup_file(uint64_t parent_ino,
 
 // Perform lazy lookup for a single entry across layers.
 std::optional<NodeId> OverlayInner::do_lazy_lookup(NodeId parent_id, std::string_view name,
-                                                   const OverlayConfig &config) {
+                                                   const OverlayConfig &) {
     std::string parent_path = this->node_path(parent_id);
     auto last_layer_idx_opt = this->dir_last_layer(parent_id);
     if (!last_layer_idx_opt) {
@@ -388,7 +388,7 @@ std::optional<NodeId> OverlayInner::do_lazy_lookup(NodeId parent_id, std::string
             }
             return std::nullopt;
         }
-        const struct stat &st = *stat_result;
+        const sys::Stat &st = *stat_result;
         if (found_node.has_value()) {
             found_node->tmp_ino = static_cast<uint64_t>(st.st_ino);
             found_node->tmp_dev = static_cast<uint64_t>(st.st_dev);
@@ -582,9 +582,9 @@ uint64_t OverlayInner::next_wd_counter() {
     return c;
 }
 
-const OvlLayer *OverlayInner::upper_layer() const {
+std::optional<const OvlLayer *> OverlayInner::upper_layer() const {
     if (this->layers.empty() || this->layers.front().low) {
-        return nullptr;
+        return std::nullopt;
     }
     return &this->layers.front();
 }
@@ -606,7 +606,7 @@ const OvlLayer *OverlayInner::upper_layer() const {
 // and nothing can ever replace the file behind it.  A mount without an
 // upper layer cannot copy up at all, so everything there qualifies.
 bool OverlayInner::may_passthrough(NodeId node_id) const {
-    if (this->upper_layer() == nullptr) {
+    if (!this->upper_layer().has_value()) {
         return true;
     }
     const OvlNode *n = this->nodes.get(node_id);
@@ -615,7 +615,7 @@ bool OverlayInner::may_passthrough(NodeId node_id) const {
 
 // Ensure a node is on the upper layer (copy-up if needed).
 std::expected<void, FsError> OverlayInner::get_node_up(NodeId node_id) {
-    if (this->upper_layer() == nullptr) {
+    if (!this->upper_layer().has_value()) {
         return std::unexpected(FsError{.err = EROFS});
     }
     const OvlNode *node = this->nodes.get(node_id);
@@ -632,7 +632,7 @@ std::expected<void, FsError> OverlayInner::get_node_up(NodeId node_id) {
             return {};
         }
     }
-    return copyup::copyup(this->layers, this->nodes, node_id, this->workdir_fd,
+    return copyup(this->layers, this->nodes, node_id, this->workdir_fd,
                           this->wd_counter, this->sync_copyup);
 }
 
@@ -673,16 +673,19 @@ std::expected<void, FsError> OverlayInner::hide_node(NodeId node_id, bool unlink
 
         // RENAME_NOREPLACE: an entry already in the workdir is never
         // replaced; claim_wd_name takes the next number on EEXIST.
-        const uint32_t RENAME_NOREPLACE = 1u << 0;
-        const uint32_t RENAME_WHITEOUT = 1u << 2;
+        // C++: glibc defines RENAME_NOREPLACE / RENAME_WHITEOUT as macros
+        // (<stdio.h> with __USE_GNU, <linux/fs.h>), so the Rust constants keep
+        // their values under a _FLAG suffix instead of their names.
+        const uint32_t RENAME_NOREPLACE_FLAG = 1u << 0;
+        const uint32_t RENAME_WHITEOUT_FLAG = 1u << 2;
         int wd_fd = this->workdir_fd;
         auto into_wd = [&](std::string_view c, uint32_t flags) {
-            return sys::renameat2(src_dirfd, c_name, wd_fd, c, RENAME_NOREPLACE | flags);
+            return sys::renameat2(src_dirfd, c_name, wd_fd, c, RENAME_NOREPLACE_FLAG | flags);
         };
         std::optional<std::string> renamed_with_whiteout;
         if (needs_whiteout && this->can_mknod) {
-            auto claimed = copyup::claim_wd_name<void>(this->wd_counter, [&](std::string_view c) {
-                return into_wd(c, RENAME_WHITEOUT);
+            auto claimed = claim_wd_name<void>(this->wd_counter, [&](std::string_view c) {
+                return into_wd(c, RENAME_WHITEOUT_FLAG);
             });
             if (claimed) {
                 renamed_with_whiteout = claimed->name;
@@ -701,7 +704,7 @@ std::expected<void, FsError> OverlayInner::hide_node(NodeId node_id, bool unlink
                     }
                 }
             }
-            auto claimed = copyup::claim_wd_name<void>(this->wd_counter, [&](std::string_view c) {
+            auto claimed = claim_wd_name<void>(this->wd_counter, [&](std::string_view c) {
                 return into_wd(c, 0);
             });
             if (!claimed) {
@@ -765,7 +768,7 @@ std::expected<NodeId, FsError> OverlayInner::resolve_node_for_write(uint64_t ino
 // Create a child node, insert into arena and parent, register in inode table.
 // Returns (child_id, fuse_ino) or error.
 std::optional<std::pair<NodeId, uint64_t>> OverlayInner::create_and_register_child(
-    NodeId parent_id, std::string_view name, const struct stat &st, bool is_dir) {
+    NodeId parent_id, std::string_view name, const sys::Stat &st, bool is_dir) {
     OvlNode child = OvlNode(std::string(name), 0, static_cast<uint64_t>(st.st_ino),
                                  static_cast<uint64_t>(st.st_dev), is_dir);
     child.parent = parent_id;
@@ -793,9 +796,6 @@ std::optional<std::pair<NodeId, uint64_t>> OverlayInner::create_and_register_chi
     parent->insert_child(std::string(name), child_id);
     return std::make_pair(child_id, fuse_ino);
 }
-
-const char *const ACL_ACCESS_XATTR = "system.posix_acl_access";
-const char *const ACL_DEFAULT_XATTR = "system.posix_acl_default";
 
 // posix_acl_create_masq of the kernel (fs/posix_acl.c) on the xattr form of
 // an ACL (u32 version 2, then entries u16 tag, u16 perm, u32 id, little
