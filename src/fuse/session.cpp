@@ -111,62 +111,68 @@ std::string response_errno(uint64_t unique, int errno_positive) {
 // `iter_names().last()` prints it -- the name of the flag with the highest set
 // bit, or None (the caller then writes "(1 << {bit})"). The table is fuser's
 // ll/flags/init_flags.rs: a bit InitFlags has no name for prints as a number.
+static const std::array<const char *, 48> kInitFlagNames = {
+    // fuser ll/flags/init_flags.rs, in bit order 0..42. A bit without a name here
+    // is not "known" to bitflags either, which is what the capability loop's
+    // `InitFlags::all().contains(bitflags)` test means.
+    "FUSE_ASYNC_READ",
+    "FUSE_POSIX_LOCKS",
+    "FUSE_FILE_OPS",
+    "FUSE_ATOMIC_O_TRUNC",
+    "FUSE_EXPORT_SUPPORT",
+    "FUSE_BIG_WRITES",
+    "FUSE_DONT_MASK",
+    "FUSE_SPLICE_WRITE",
+    "FUSE_SPLICE_MOVE",
+    "FUSE_SPLICE_READ",
+    "FUSE_FLOCK_LOCKS",
+    "FUSE_HAS_IOCTL_DIR",
+    "FUSE_AUTO_INVAL_DATA",
+    "FUSE_DO_READDIRPLUS",
+    "FUSE_READDIRPLUS_AUTO",
+    "FUSE_ASYNC_DIO",
+    "FUSE_WRITEBACK_CACHE",
+    "FUSE_NO_OPEN_SUPPORT",
+    "FUSE_PARALLEL_DIROPS",
+    "FUSE_HANDLE_KILLPRIV",
+    "FUSE_POSIX_ACL",
+    "FUSE_ABORT_ERROR",
+    "FUSE_MAX_PAGES",
+    "FUSE_CACHE_SYMLINKS",
+    "FUSE_NO_OPENDIR_SUPPORT",
+    "FUSE_EXPLICIT_INVAL_DATA",
+    "FUSE_MAP_ALIGNMENT",
+    "FUSE_SUBMOUNTS",
+    "FUSE_HANDLE_KILLPRIV_V2",
+    "FUSE_SETXATTR_EXT",
+    "FUSE_INIT_EXT",
+    "FUSE_INIT_RESERVED",
+    "FUSE_SECURITY_CTX",
+    "FUSE_HAS_INODE_DAX",
+    "FUSE_CREATE_SUPP_GROUP",
+    "FUSE_HAS_EXPIRE_ONLY",
+    "FUSE_DIRECT_IO_ALLOW_MMAP",
+    "FUSE_PASSTHROUGH",
+    "FUSE_NO_EXPORT_SUPPORT",
+    "FUSE_HAS_RESEND",
+    "FUSE_ALLOW_IDMAP",
+    "FUSE_OVER_IO_URING",
+    "FUSE_REQUEST_TIMEOUT",
+};
+
 std::string init_flag_name(unsigned bit) {
-    static const std::array<const char *, 48> names = {
-        "FUSE_ASYNC_READ",
-        "FUSE_POSIX_LOCKS",
-        "FUSE_FILE_OPS",
-        "FUSE_ATOMIC_O_TRUNC",
-        "FUSE_EXPORT_SUPPORT",
-        "FUSE_BIG_WRITES",
-        "FUSE_DONT_MASK",
-        "FUSE_SPLICE_WRITE",
-        "FUSE_SPLICE_MOVE",
-        "FUSE_SPLICE_READ",
-        "FUSE_FLOCK_LOCKS",
-        "FUSE_HAS_IOCTL_DIR",
-        "FUSE_AUTO_INVAL_DATA",
-        "FUSE_DO_READDIRPLUS",
-        "FUSE_READDIRPLUS_AUTO",
-        "FUSE_ASYNC_DIO",
-        "FUSE_WRITEBACK_CACHE",
-        "FUSE_NO_OPEN_SUPPORT",
-        "FUSE_PARALLEL_DIROPS",
-        "FUSE_HANDLE_KILLPRIV",
-        "FUSE_POSIX_ACL",
-        "FUSE_ABORT_ERROR",
-        "FUSE_MAX_PAGES",
-        "FUSE_CACHE_SYMLINKS",
-        "FUSE_NO_OPENDIR_SUPPORT",
-        "FUSE_EXPLICIT_INVAL_DATA",
-        "FUSE_MAP_ALIGNMENT",
-        "FUSE_SUBMOUNTS",
-        "FUSE_HANDLE_KILLPRIV_V2",
-        "FUSE_SETXATTR_EXT",
-        "FUSE_INIT_EXT", // skipped by the loop before this is called
-        "FUSE_INIT_RESERVED",
-        "FUSE_SECURITY_CTX",
-        "FUSE_HAS_INODE_DAX",
-        "FUSE_CREATE_SUPP_GROUP",
-        "FUSE_HAS_EXPIRE_ONLY",
-        "FUSE_DIRECT_IO_ALLOW_MMAP",
-        nullptr, // 37: no FUSE_* name in InitFlags
-        "FUSE_PASSTHROUGH",
-        "FUSE_NO_EXPORT_SUPPORT",
-        "FUSE_HAS_RESEND",
-        nullptr, // 41
-        nullptr, // 42
-        nullptr, // 43
-        "FUSE_ALLOW_IDMAP",
-        nullptr, // 45
-        "FUSE_OVER_IO_URING",
-        "FUSE_REQUEST_TIMEOUT",
-    };
-    if (bit < names.size() && names[bit] != nullptr) {
-        return names[bit];
+    if (bit < kInitFlagNames.size() && kInitFlagNames[bit] != nullptr) {
+        return kInitFlagNames[bit];
     }
     return "(1 << " + std::to_string(bit) + ")";
 }
+
+// fuser: `InitFlags::all().contains(bitflags)` in the capability loop. bitflags'
+// all() is the union of the NAMED constants, so a bit without a name is not
+// "known" -- measured: treating every bit as known made us print
+// "capability (1 << 41) not supported nor requested" for 17 bits fuser never
+// logs at all.
+bool init_flag_known(unsigned bit) { return bit < kInitFlagNames.size() && kInitFlagNames[bit] != nullptr; }
 
 } // namespace
 
@@ -512,9 +518,8 @@ std::expected<void, std::string> Session::handshake() {
             if (bitflags == InitFlags::FUSE_INIT_EXT_) {
                 continue;
             }
-            const bool bitflag_is_known =
-                // fuser: InitFlags::all() -- bitflags' all-bits set.
-                InitFlags::from_bits_retain(~uint64_t{0}).contains(bitflags);
+            // fuser: InitFlags::all().contains(bitflags) -- the NAMED flags only.
+            const bool bitflag_is_known = init_flag_known(bit);
             const bool kernel_supports = init.capabilities().contains(bitflags);
             const bool we_requested = config->requested().contains(bitflags);
             // let name = bitflags.iter_names().last() or format!("(1 << {bit})");
