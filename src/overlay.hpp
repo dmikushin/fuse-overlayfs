@@ -546,6 +546,23 @@ struct OverlayInner {
                                                                         bool is_dir);
 };
 
+/// The slot a [`fuse::Notifier`] is published through once the session
+/// exists (Rust `OnceLock<fuser::Notifier>`: written once in main, read by
+/// every request afterwards).
+struct NotifierSlot {
+    std::mutex m;
+    std::optional<fuse::Notifier> v; // guarded by m
+};
+
+/// Rust `notifier_lock.set(session.notifier())`: publish N into SLOT. A
+/// second call replaces the value (OnceLock::set would fail); main calls it
+/// once.
+void set_notifier(const std::shared_ptr<NotifierSlot>& slot, fuse::Notifier n);
+
+/// Rust `self.notifier.get()`: the published notifier, nullopt before
+/// set_notifier.
+std::optional<fuse::Notifier> notifier_get(const std::shared_ptr<NotifierSlot>& slot);
+
 /// The main overlay filesystem state.
 class OverlayFs : public Filesystem {
 public:
@@ -554,7 +571,7 @@ public:
     void trash_wake(bool recheck);
 
     OverlayFs(OverlayConfig config, std::vector<OvlLayer> layers, int workdir_fd,
-              std::shared_ptr<fuse::Notifier> notifier, BusyLock busy);
+              std::shared_ptr<NotifierSlot> notifier, BusyLock busy);
 
     // C++: Rust `self.inner`: RwLock<OverlayInner> is ovl::RwLock<OverlayInner>
     // (src/sync.hpp). `self.inner.read()` / `self.inner.write()` are
@@ -841,13 +858,11 @@ public:
     /// Notifier for sending cache invalidation requests to the kernel.
     /// Set after Session creation via OnceLock.
     ///
-    /// C++: Rust `Arc<OnceLock<fuser::Notifier>>`. A `std::once_flag` alone
-    /// cannot carry the value, so the slot is a `std::shared_ptr<Notifier>`
-    /// owned here and handed to main before the mount; main assigns the
-    /// session's Notifier into it once the session exists, and every request
-    /// reads it after that (Rust `self.notifier.get()` -> `self.notifier.get()`
-    /// on the optional pointer: null until set).
-    std::shared_ptr<fuse::Notifier> notifier;
+    /// C++: Rust `Arc<OnceLock<fuser::Notifier>>`. main builds the slot before
+    /// the mount, constructs OverlayFs with it and calls set_notifier() once
+    /// the session exists; requests read it through notifier_get() (Rust
+    /// `self.notifier.get()` -> nullopt until set).
+    std::shared_ptr<NotifierSlot> notifier;
     /// Bytes per entry (<ns>-<seq> directory) of the trash, oldest first;
     /// read from the trash directory at the first use.
     std::shared_ptr<TrashShared> trash_shared;
