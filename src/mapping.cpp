@@ -44,8 +44,8 @@ std::optional<uint32_t> read_proc_id(std::string_view path) {
     if (!file) {
         return std::nullopt;
     }
-    std::string text;
-    std::getline(file, text);
+    // Rust: `fs::read_to_string` reads the whole file, then `trim()`.
+    std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     if (file.bad()) {
         return std::nullopt;
     }
