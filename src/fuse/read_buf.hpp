@@ -14,8 +14,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
-#include <vector>
 
 #include "fuse/ll/fuse_abi.hpp"
 #include "sys/fuse_dev.hpp"
@@ -30,10 +30,19 @@ inline constexpr size_t FUSE_READ_BUF_SIZE = ::ovl::sys::MAX_WRITE_SIZE + 4096;
 class FuseReadBuf {
 public:
     // fuser: FuseReadBuf::new(): `vec![0; BUFFER_SIZE]`. "The actual buffer may
-    // be slightly larger to accommodate alignment requirements." — the vector
-    // holds FUSE_READ_BUF_SIZE bytes and as_mut() gives up to `align - 1` of them to
-    // alignment, exactly as the Rust slice split does.
-    FuseReadBuf() : buffer_(FUSE_READ_BUF_SIZE) {}
+    // be slightly larger to accommodate alignment requirements." — the storage
+    // holds FUSE_READ_BUF_SIZE bytes and as_mut() gives up to `align - 1` of
+    // them to alignment, exactly as the Rust slice split does.
+    //
+    // C++ deviation (measured, mnt): `vec![0; n]` is calloc, i.e. lazily zeroed
+    // pages, while std::vector<uint8_t>(n) value-initializes and the
+    // allocation then TOUCHES all 16 MiB: 4.8 ms of page faults before the
+    // first read, once per session AND once per worker (512 MiB of eager
+    // zeroing for threads=32), which put the workers after the mount the
+    // kernel makes visible (test-fix-F8-threads). make_unique_for_overwrite is
+    // the C++ spelling of calloc's promise: the bytes are unspecified until
+    // read(2) fills them, and nothing here reads them before that.
+    FuseReadBuf() : buffer_(std::make_unique_for_overwrite<uint8_t[]>(FUSE_READ_BUF_SIZE)) {}
 
     // A request buffer is up to 16 MiB + 4 KiB, one per loop thread for the
     // life of the session: copying it would be pointless and expensive.
@@ -51,15 +60,16 @@ public:
     // "Returns a mutable reference to the aligned portion of the buffer."
     std::span<uint8_t> as_mut() {
         constexpr size_t alignment = alignof(ll::fuse_in_header);
-        const size_t offset = alignment - (reinterpret_cast<uintptr_t>(buffer_.data()) % alignment);
+        const size_t offset =
+            alignment - (reinterpret_cast<uintptr_t>(buffer_.get()) % alignment);
         if (offset == alignment) {
-            return std::span<uint8_t>(buffer_);
+            return std::span<uint8_t>(buffer_.get(), FUSE_READ_BUF_SIZE);
         }
-        return std::span<uint8_t>(buffer_).subspan(offset);
+        return std::span<uint8_t>(buffer_.get(), FUSE_READ_BUF_SIZE).subspan(offset);
     }
 
 private:
-    std::vector<uint8_t> buffer_;
+    std::unique_ptr<uint8_t[]> buffer_;
 };
 
 } // namespace ovl::fuse

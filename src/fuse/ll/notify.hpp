@@ -13,11 +13,10 @@
 //                                           same SmallVec, as fuser's two
 //                                           aliases are the same type
 //   Result<T, TryFromIntError>              std::expected<T, int> (EOVERFLOW)
-//   pub struct PollHandle(pub u64)          ovl::fuse::PollHandle, defined by
-//                                           session in src/fuse/notify.hpp
-//                                           (notify.rs is that agent's file;
-//                                           ruling F2). Forward-declared here,
-//                                           complete only in notify.cpp
+//   pub struct PollHandle(pub u64)          ovl::fuse::PollHandle, one
+//                                           definition in fuse/poll_handle.hpp
+//                                           (notify.rs is session's file;
+//                                           rulings F2 and F3), included here
 //
 // Like the replies, a notification never sends itself: with_iovec() hands the
 // slices to the caller's lambda.
@@ -39,14 +38,12 @@
 #include "fuse/ll/mod.hpp"      // IosliceSink (owner: llreply)
 #include "fuse/ll/reply.hpp"    // ResponseBuf (owner: llreply)
 #include "fuse/ll/request.hpp"  // INodeNo (owner: llreq1)
+#include "fuse/poll_handle.hpp" // PollHandle, the one definition (owner: session)
 
-// fuser: notify.rs 13-14 `pub struct PollHandle(pub u64)`; ruling F2 keeps its one
-// home in session's src/fuse/notify.hpp. ll/request.hpp aliases the same name
-// into ll (`using ::ovl::fuse::PollHandle;`), so both spellings are one type.
-namespace ovl::fuse {
-struct PollHandle;
-} // namespace ovl::fuse
-
+// fuser: notify.rs 13-14 `pub struct PollHandle(pub u64)`: its one definition is
+// session's leaf header fuse/poll_handle.hpp (rulings F2 and F3), which also
+// aliases the name into ll (`using ::ovl::fuse::PollHandle;`), so both
+// spellings are one type.
 namespace ovl::fuse::ll {
 
 class Notification {

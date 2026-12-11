@@ -6,8 +6,6 @@
 
 #include "fuse/ll/notify.hpp"
 
-#include "fuse/notify.hpp" // ovl::fuse::PollHandle, the complete type (owner: session)
-
 namespace ovl::fuse::ll {
 
 namespace {

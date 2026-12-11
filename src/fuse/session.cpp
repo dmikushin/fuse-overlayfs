@@ -111,70 +111,67 @@ std::string response_errno(uint64_t unique, int errno_positive) {
 // `iter_names().last()` prints it -- the name of the flag with the highest set
 // bit, or None (the caller then writes "(1 << {bit})"). The table is fuser's
 // ll/flags/init_flags.rs: a bit InitFlags has no name for prints as a number.
-static const std::array<const char *, 48> kInitFlagNames = {
-    // fuser ll/flags/init_flags.rs, in bit order 0..42. A bit without a name here
-    // is not "known" to bitflags either, which is what the capability loop's
-    // `InitFlags::all().contains(bitflags)` test means.
-    "FUSE_ASYNC_READ",
-    "FUSE_POSIX_LOCKS",
-    "FUSE_FILE_OPS",
-    "FUSE_ATOMIC_O_TRUNC",
-    "FUSE_EXPORT_SUPPORT",
-    "FUSE_BIG_WRITES",
-    "FUSE_DONT_MASK",
-    "FUSE_SPLICE_WRITE",
-    "FUSE_SPLICE_MOVE",
-    "FUSE_SPLICE_READ",
-    "FUSE_FLOCK_LOCKS",
-    "FUSE_HAS_IOCTL_DIR",
-    "FUSE_AUTO_INVAL_DATA",
-    "FUSE_DO_READDIRPLUS",
-    "FUSE_READDIRPLUS_AUTO",
-    "FUSE_ASYNC_DIO",
-    "FUSE_WRITEBACK_CACHE",
-    "FUSE_NO_OPEN_SUPPORT",
-    "FUSE_PARALLEL_DIROPS",
-    "FUSE_HANDLE_KILLPRIV",
-    "FUSE_POSIX_ACL",
-    "FUSE_ABORT_ERROR",
-    "FUSE_MAX_PAGES",
-    "FUSE_CACHE_SYMLINKS",
-    "FUSE_NO_OPENDIR_SUPPORT",
-    "FUSE_EXPLICIT_INVAL_DATA",
-    "FUSE_MAP_ALIGNMENT",
-    "FUSE_SUBMOUNTS",
-    "FUSE_HANDLE_KILLPRIV_V2",
-    "FUSE_SETXATTR_EXT",
-    "FUSE_INIT_EXT",
-    "FUSE_INIT_RESERVED",
-    "FUSE_SECURITY_CTX",
-    "FUSE_HAS_INODE_DAX",
-    "FUSE_CREATE_SUPP_GROUP",
-    "FUSE_HAS_EXPIRE_ONLY",
-    "FUSE_DIRECT_IO_ALLOW_MMAP",
-    "FUSE_PASSTHROUGH",
-    "FUSE_NO_EXPORT_SUPPORT",
-    "FUSE_HAS_RESEND",
-    "FUSE_ALLOW_IDMAP",
-    "FUSE_OVER_IO_URING",
-    "FUSE_REQUEST_TIMEOUT",
-};
-
-std::string init_flag_name(unsigned bit) {
-    if (bit < kInitFlagNames.size() && kInitFlagNames[bit] != nullptr) {
-        return kInitFlagNames[bit];
+std::string detail_flag_name(unsigned bit) {
+    // fuser ll/flags/init_flags.rs, declaration order = bit order: the index
+    // of a name IS its bit (tests/unit/fuse_session_test.cpp checks every entry
+    // against the named constant of ll/flags.hpp, which is the ledger).
+    static const std::array<const char *, 43> names = {
+        "FUSE_ASYNC_READ",
+        "FUSE_POSIX_LOCKS",
+        "FUSE_FILE_OPS",
+        "FUSE_ATOMIC_O_TRUNC",
+        "FUSE_EXPORT_SUPPORT",
+        "FUSE_BIG_WRITES",
+        "FUSE_DONT_MASK",
+        "FUSE_SPLICE_WRITE",
+        "FUSE_SPLICE_MOVE",
+        "FUSE_SPLICE_READ",
+        "FUSE_FLOCK_LOCKS",
+        "FUSE_HAS_IOCTL_DIR",
+        "FUSE_AUTO_INVAL_DATA",
+        "FUSE_DO_READDIRPLUS",
+        "FUSE_READDIRPLUS_AUTO",
+        "FUSE_ASYNC_DIO",
+        "FUSE_WRITEBACK_CACHE",
+        "FUSE_NO_OPEN_SUPPORT",
+        "FUSE_PARALLEL_DIROPS",
+        "FUSE_HANDLE_KILLPRIV",
+        "FUSE_POSIX_ACL",
+        "FUSE_ABORT_ERROR",
+        "FUSE_MAX_PAGES",
+        "FUSE_CACHE_SYMLINKS",
+        "FUSE_NO_OPENDIR_SUPPORT",
+        "FUSE_EXPLICIT_INVAL_DATA",
+        "FUSE_MAP_ALIGNMENT",
+        "FUSE_SUBMOUNTS",
+        "FUSE_HANDLE_KILLPRIV_V2",
+        "FUSE_SETXATTR_EXT",
+        "FUSE_INIT_EXT",             // 30: skipped by the loop before this is called
+        "FUSE_INIT_RESERVED",        // 31
+        "FUSE_SECURITY_CTX",         // 32
+        "FUSE_HAS_INODE_DAX",        // 33
+        "FUSE_CREATE_SUPP_GROUP",    // 34
+        "FUSE_HAS_EXPIRE_ONLY",      // 35
+        "FUSE_DIRECT_IO_ALLOW_MMAP", // 36
+        "FUSE_PASSTHROUGH",          // 37
+        "FUSE_NO_EXPORT_SUPPORT",    // 38
+        "FUSE_HAS_RESEND",           // 39
+        "FUSE_ALLOW_IDMAP",          // 40
+        "FUSE_OVER_IO_URING",        // 41
+        "FUSE_REQUEST_TIMEOUT",      // 42
+    };
+    if (bit < names.size()) {
+        return names[bit];
     }
     return "(1 << " + std::to_string(bit) + ")";
 }
 
-// fuser: `InitFlags::all().contains(bitflags)` in the capability loop. bitflags'
-// all() is the union of the NAMED constants, so a bit without a name is not
-// "known" -- measured: treating every bit as known made us print
-// "capability (1 << 41) not supported nor requested" for 17 bits fuser never
-// logs at all.
-bool init_flag_known(unsigned bit) { return bit < kInitFlagNames.size() && kInitFlagNames[bit] != nullptr; }
-
 } // namespace
+
+// Test hook (tests/unit/fuse_session_test.cpp): the capability-log table is an
+// anonymous-namespace helper; this forwards to it so the unit test can check
+// every name against ll/flags.hpp's bit. Not used by the daemon.
+std::string init_flag_name(unsigned bit) { return detail_flag_name(bit); }
 
 // fuser session.rs 81-99: FilesystemHolder::destroy.
 void FilesystemHolder::destroy() {
@@ -277,6 +274,13 @@ std::expected<BackgroundSession, std::string> Session::spawn() {
     // The Session value moves into the thread; its UmountOnDrop unmounts when
     // run() returns, exactly as fuser's moved-in `self` does.
     auto state = std::make_shared<BackgroundSession::Guard::State>();
+    // Measured (test-fix-F8-threads): the kernel makes the mount visible as soon
+    // as fusermount3 has mounted it, and the workers exist only once run() has
+    // spawned them; a caller that reads requests in that window waits for
+    // thread creation and for the 16 MiB handshake/loop buffers. spawn() does
+    // not return until the loops are running, which does not move the mount,
+    // but it does let main.cpp's own post-spawn work (signal handler, quota
+    // thread) start after the workers instead of before them.
     try {
         state->thread = std::thread([session = std::move(*this), state]() mutable {
             const std::expected<void, std::string> res = session.run();
@@ -483,8 +487,8 @@ std::expected<void, std::string> Session::handshake() {
             send_bytes(session_channel_.sender(), response_errno(request->unique().v, EPROTO));
             // Err(Unsupported, format!("Unsupported FUSE ABI version {v}")) --
             // Rust's `{}` on Version is the derived Display, "7.6".
-            return std::unexpected("Unsupported FUSE ABI version " + std::to_string(v.major_) + "." +
-                                   std::to_string(v.minor_));
+            return std::unexpected("Unsupported FUSE ABI version " + std::to_string(v.major_) +
+                                   "." + std::to_string(v.minor_));
         }
 
         auto config = std::make_unique<KernelConfig>(init.capabilities(), init.max_readahead(), v);
@@ -518,13 +522,16 @@ std::expected<void, std::string> Session::handshake() {
             if (bitflags == InitFlags::FUSE_INIT_EXT_) {
                 continue;
             }
-            // fuser: InitFlags::all().contains(bitflags) -- the NAMED flags only.
-            const bool bitflag_is_known = init_flag_known(bit);
+            // fuser: InitFlags::all().contains(bitflags) -- bitflags' all() is the
+            // union of the NAMED flags (the table below ends at FUSE_REQUEST_TIMEOUT,
+            // bit 42), so a bit above it is not "known" and logs nothing. Using
+            // from_bits_retain(~0) printed 21 lines fuser never logs (caps-diff).
+            const bool bitflag_is_known = bit < 43;
             const bool kernel_supports = init.capabilities().contains(bitflags);
             const bool we_requested = config->requested().contains(bitflags);
             // let name = bitflags.iter_names().last() or format!("(1 << {bit})");
             // the InitFlags Debug text prints the value as bitflags does.
-            const std::string name = init_flag_name(bit);
+            const std::string name = detail_flag_name(bit);
             if (we_requested && kernel_supports) {
                 LOG_DEBUG("capability {} enabled", name);
             } else if (we_requested) {

@@ -89,7 +89,12 @@ void ResponseBuf::reserve(size_t additional) {
 }
 
 void ResponseBuf::extend_from_slice(std::string_view data) {
-    if (len_ + data.size() <= INLINE_DATA_THRESHOLD) {
+    // The destination is decided by on_heap_ FIRST: a buffer that reserve()
+    // already moved to the heap has len_ 0 with on_heap_ true, and a small
+    // append must join the heap, or it is written into the unused inline array
+    // and silently lost (measured: a directory entry whose 24-byte fuse_dirent
+    // header went missing that way).
+    if (!on_heap_ && len_ + data.size() <= INLINE_DATA_THRESHOLD) {
         std::memcpy(inline_.data() + len_, data.data(), data.size());
     } else {
         if (!on_heap_) {
@@ -108,7 +113,7 @@ void ResponseBuf::resize(size_t new_len, uint8_t value) {
         }
         return;
     }
-    if (new_len <= INLINE_DATA_THRESHOLD) {
+    if (!on_heap_ && new_len <= INLINE_DATA_THRESHOLD) {
         std::memset(inline_.data() + len_, value, new_len - len_);
     } else {
         if (!on_heap_) {
