@@ -95,19 +95,39 @@ elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/jemalloc/CMakeLists.txt")
     # --with-malloc-conf, i.e. jemalloc's config.malloc_conf); MALLOC_CONF in
     # the environment still overrides it.
     #
-    # narenas:1 -- jemalloc's default here is 4*CPU arenas (352), and a thread
-    # binds to a not-yet-used arena on its first allocation, which initialises
-    # it: measured 1.4 ms for that first malloc against 7-34 us once the arena
-    # exists (~/scratch/fuse-overlayfs/jemalloc/mb/threadfirst2.cpp, 8 threads,
-    # 1427 1432 1463 1469 1465 1879 us). The session thread allocates right
-    # after the mount is published and the 32 pool workers right after it, so
-    # those initialisations land exactly on the window
-    # tests/test-fix-F8-threads.sh samples. One arena is initialised once, by
-    # main, before the mount; the metadata it costs drops from 18.3 MB to
-    # 2.5 MB (jemalloc's own stats_print), which also shrinks the idle daemon's
-    # RSS. The daemon has at most n_threads + 2 of them (33 at -o threads=32),
-    # so 4*CPU arenas were never there to be used.
-    set(JEMALLOC_MALLOC_CONF "narenas:1")
+    # Two settings, each measured in the daemon's own startup phases
+    # (OVL_SPAWN_TRACE, reports/jemalloc.md section 4):
+    #
+    # oversize_threshold:33554432 -- jemalloc's default threshold is 8 MiB and
+    #   an allocation at or above it is served by the single global huge arena,
+    #   a fresh mmap and one lock per call. The daemon allocates one 16 MiB +
+    #   4 KiB receive buffer per loop thread, 32 of them at startup with
+    #   -o threads=32. Under the threshold they take an arena's normal
+    #   large-extent path. Measured (mb/alloc16.cpp, 32 threads allocating one
+    #   buffer each, pool_done_us, 5 runs):
+    #     8 MiB (default)  4237 4621 4713 3301 5431
+    #     32 MiB (this)    2977 3041 3615 4077 3516
+    #
+    # narenas:1 -- with jemalloc's default (4*CPU = 352 here) the thread that
+    #   first allocates binds to an unused arena and initialises it. The FUSE
+    #   session thread's first allocation is the first of the 32 channel clones
+    #   in Session::run, which happens right after the mount is published:
+    #   measured 933-1264 us for those clones with the default arena count
+    #   against 144-332 us with one arena (the arena having been initialised by
+    #   main long before the mount). mb/threadfirst2.cpp is the isolated form:
+    #   85-171 us average for a fresh thread's first malloc against 60-102 us
+    #   with a warm arena. narenas:2, 4, 8 and percpu_arena:phycpu were all
+    #   measured and do NOT remove it (the session thread still lands on a
+    #   fresh arena): 975-1098 us with narenas:2, 1154-1494 us with
+    #   percpu_arena:phycpu.
+    #
+    #   The cost of one arena is real and is not hidden here: 32 threads
+    #   creating 500 files each through one mount with -o threads=32 run at
+    #   1693-2226 ops/s on one arena against 2092-2621 ops/s on the default
+    #   count (10-19% slower), while 32 parallel 8 MiB readers and writers run
+    #   at 8.06-8.83 GB/s against 8.64-8.94 GB/s (page-cache bound, within
+    #   noise). reports/jemalloc.md section 9 has both tables.
+    set(JEMALLOC_MALLOC_CONF "narenas:1,oversize_threshold:33554432")
     add_subdirectory(third_party/jemalloc EXCLUDE_FROM_ALL)
     set(OVL_JEMALLOC_TARGET jemalloc::jemalloc)
     message(STATUS "fuse-overlayfs: jemalloc from third_party/jemalloc")
