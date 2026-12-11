@@ -1305,7 +1305,7 @@ std::string_view trim_rel(std::string_view path) {
 /// on the root) leaves it unchanged, exactly like Rust's PathBuf::pop.
 std::string lexical_normalize(std::string_view path) {
     std::vector<std::string> comps;
-    bool absolute = !path.empty() && path.front() == '/';
+    const bool absolute = !path.empty() && path.front() == '/';
     size_t i = 0;
     while (i < path.size()) {
         while (i < path.size() && path[i] == '/') {
@@ -1318,21 +1318,24 @@ std::string lexical_normalize(std::string_view path) {
         if (j == i) {
             break;
         }
-        std::string_view c = path.substr(i, j - i);
+        const std::string_view c = path.substr(i, j - i);
         i = j;
         if (c == ".") {
             continue;
         }
         if (c == "..") {
-            if (!comps.empty() && comps.back() != "..") {
+            // Rust PathBuf::pop(): removes the last component, and on an empty
+            // path (or the root) returns false and leaves the path as it is --
+            // ".." beyond the start disappears, it is never kept.
+            if (!comps.empty()) {
                 comps.pop_back();
-            } else if (!absolute) {
-                comps.emplace_back("..");
             }
             continue;
         }
         comps.emplace_back(c);
     }
+    // Rust PathBuf::new() is the empty path: with no components left the
+    // answer is "" for a relative path and "/" for an absolute one, never ".".
     std::string out;
     if (absolute) {
         out.push_back('/');
@@ -1342,11 +1345,6 @@ std::string lexical_normalize(std::string_view path) {
             out.push_back('/');
         }
         out.append(comps[k]);
-    }
-    if (out.empty()) {
-        out = ".";
-    } else if (!absolute && comps.empty()) {
-        out = ".";
     }
     return out;
 }
