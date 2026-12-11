@@ -221,10 +221,10 @@ std::expected<void, FsError> create_node_directory(const std::vector<OvlLayer> &
                                                    uint64_t &wd_counter) {
     const OvlNode *node = nodes.get(node_id);
     if (node == nullptr) {
-        return std::unexpected(FsError(ENOENT));
+        return std::unexpected(FsError{ENOENT});
     }
     if (layers.empty()) {
-        return std::unexpected(FsError(EROFS));
+        return std::unexpected(FsError{EROFS});
     }
     const OvlLayer &upper_ref = layers.front();
     if (node->layer_idx == 0 && !upper_ref.low) {
@@ -248,14 +248,14 @@ std::expected<void, FsError> create_node_directory(const std::vector<OvlLayer> &
     const std::string path = compute_path(nodes, node_id);
     node = nodes.get(node_id);
     if (node == nullptr) {
-        return std::unexpected(FsError(ENOENT));
+        return std::unexpected(FsError{ENOENT});
     }
     const size_t layer_idx = node->layer_idx;
     const std::optional<NodeId> parent_id = node->parent;
     const std::string node_name = node->name;
 
     if (layer_idx >= layers.size()) {
-        return std::unexpected(FsError(ENOENT));
+        return std::unexpected(FsError{ENOENT});
     }
     const OvlLayer &layer = layers[layer_idx];
     const OvlLayer &upper = layers.front();
@@ -390,11 +390,11 @@ std::expected<void, FsError> copyup(const std::vector<OvlLayer> &layers, NodeAre
                                     NodeId node_id, int workdir_fd, uint64_t &wd_counter,
                                     bool sync) {
     if (layers.empty()) {
-        return std::unexpected(FsError(EROFS));
+        return std::unexpected(FsError{EROFS});
     }
     const OvlLayer &upper = layers.front();
     if (upper.low) {
-        return std::unexpected(FsError(EROFS));
+        return std::unexpected(FsError{EROFS});
     }
 
     const int upper_fd = upper.ds->root_fd();
@@ -402,13 +402,13 @@ std::expected<void, FsError> copyup(const std::vector<OvlLayer> &layers, NodeAre
     const std::string path = compute_path(nodes, node_id);
     const OvlNode *node = nodes.get(node_id);
     if (node == nullptr) {
-        return std::unexpected(FsError(ENOENT));
+        return std::unexpected(FsError{ENOENT});
     }
     const size_t layer_idx = node->layer_idx;
     const std::optional<NodeId> parent_id = node->parent;
 
     if (layer_idx >= layers.size()) {
-        return std::unexpected(FsError(ENOENT));
+        return std::unexpected(FsError{ENOENT});
     }
     const OvlLayer &src_layer = layers[layer_idx];
 
@@ -535,8 +535,9 @@ std::expected<void, FsError> copyup(const std::vector<OvlLayer> &layers, NodeAre
 
     // Copy data
     const int64_t size = static_cast<int64_t>(st->st_size);
+    // Rust returns here with `?` and leaves the workdir entry in place; the
+    // unlink of the claimed name belongs to the fsync and rename failures only.
     if (auto written = copy_data(sfd->as_raw_fd(), dfd.as_raw_fd(), size); !written) {
-        (void)sys::unlinkat(workdir_fd, c_wd_name, 0);
         return std::unexpected(written.error());
     }
     uint64_t copied = 0;
