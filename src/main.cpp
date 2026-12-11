@@ -169,11 +169,17 @@ void check_writeable_proc();
 /// because a "gone" connection exits the process from inside it.
 std::expected<void, std::string> wait_session_join(ovl::fuse::BackgroundSession &bg);
 
-/// Rust: build_fuse_mount_options(options: &[String]) -> (Vec<MountOption>, SessionACL)
-std::pair<std::vector<ovl::fuse::MountOption>, ovl::fuse::SessionACL>
-build_fuse_mount_options(const std::vector<std::string> &options);
-
 } // namespace
+
+/// Rust: build_fuse_mount_options(options: &[String]) -> (Vec<MountOption>, SessionACL),
+/// a function of the crate root. C++: namespace ovl::main, exported (not in
+/// an anonymous namespace) so that the Rust #[test] that calls it can live in
+/// tests/unit/main_test.cpp, which links src/main.cpp's non-main functions
+/// (see that file).
+namespace ovl::main {
+std::pair<std::vector<fuse::MountOption>, fuse::SessionACL>
+build_fuse_mount_options(const std::vector<std::string> &options);
+} // namespace ovl::main
 
 int main(int argc, char **argv) {
     // Rust: the std runtime ignores SIGPIPE at process start (lang_start calls
@@ -328,7 +334,7 @@ int main(int argc, char **argv) {
     }
 
     // Build mount options and ACL for fuser from parsed config
-    auto [fuse_options, acl] = build_fuse_mount_options(config.fuse_options);
+    auto [fuse_options, acl] = ovl::main::build_fuse_mount_options(config.fuse_options);
 
     // SELinux context= is consumed by config parsing (not passed to FUSE),
     // matching the C code's fuse_opt_parse template behavior.
@@ -453,10 +459,14 @@ std::expected<void, std::string> wait_session_join(ovl::fuse::BackgroundSession 
     return bg.guard.join();
 }
 
-std::pair<std::vector<ovl::fuse::MountOption>, ovl::fuse::SessionACL>
+} // namespace
+
+namespace ovl::main {
+
+std::pair<std::vector<fuse::MountOption>, fuse::SessionACL>
 build_fuse_mount_options(const std::vector<std::string> &options) {
-    using ovl::fuse::MountOption;
-    using ovl::fuse::SessionACL;
+    using fuse::MountOption;
+    using fuse::SessionACL;
     std::vector<MountOption> fuse_options{MountOption::FSName(std::string("fuse-overlayfs"))};
     SessionACL acl = SessionACL::Owner;
 
@@ -499,6 +509,10 @@ build_fuse_mount_options(const std::vector<std::string> &options) {
     }
     return {fuse_options, acl};
 }
+
+} // namespace ovl::main
+
+namespace {
 
 void set_limits() {
     // Rust: rustix getrlimit/setrlimit on RLIMIT_NOFILE: current = maximum =
