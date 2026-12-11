@@ -1136,9 +1136,9 @@ KernelConfig kernel_config_impl(const struct fuse_conn_info *conn) {
 
 // The INIT reply: the flags the filesystem requested, and the limits it set
 // (fuser session.rs 429-473). Exported (fuse.hpp): the session applies it too.
-KernelConfig kernel_config_of(const struct fuse_conn_info *conn) { return kernel_config_impl(conn); }
-
 } // namespace
+
+KernelConfig kernel_config_of(const struct fuse_conn_info *conn) { return kernel_config_impl(conn); }
 
 void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg) {
     // add_capabilities refuses what the kernel does not offer, so requested is
