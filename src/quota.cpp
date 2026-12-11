@@ -245,11 +245,17 @@ uint64_t xattr_bytes(std::string_view path) {
         while (end < static_cast<size_t>(n) && buf[end] != 0) {
             ++end;
         }
+        // Rust's split advances the iterator; the C++ loop advances start by
+        // hand, before every branch that leaves the iteration (the UTF-8 skip
+        // included: a `continue` that did not move start rescan the same
+        // segment forever).
+        const size_t next = end + 1;
         if (end > start) {
             const std::string_view name(reinterpret_cast<const char *>(buf.data() + start),
                                         end - start);
             // Rust: let Ok(name) = std::str::from_utf8(name) else { continue };
             if (!is_valid_utf8(name)) {
+                start = next;
                 continue;
             }
             // An empty buffer asks for the value's size.
@@ -257,7 +263,7 @@ uint64_t xattr_bytes(std::string_view path) {
             const uint64_t value_len = v.has_value() ? static_cast<uint64_t>(*v) : 0;
             total = saturating_add(total, static_cast<uint64_t>(name.size()) + value_len);
         }
-        start = end + 1;
+        start = next;
     }
     return total;
 }
