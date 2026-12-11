@@ -32,8 +32,7 @@ TEST(Xattr, test_decode_xattr_name) {
     EXPECT_EQ(decode_xattr_name("user.myattr", StatOverrideMode::None),
               std::optional<std::string_view>("user.myattr"));
     // Internal xattr, hidden
-    EXPECT_EQ(decode_xattr_name("user.fuseoverlayfs.origin", StatOverrideMode::None),
-              std::nullopt);
+    EXPECT_EQ(decode_xattr_name("user.fuseoverlayfs.origin", StatOverrideMode::None), std::nullopt);
     // Encoded container xattr
     EXPECT_EQ(decode_xattr_name("user.containers.override_user.fuseoverlayfs.origin",
                                 StatOverrideMode::None),
@@ -45,8 +44,7 @@ TEST(Xattr, test_encode_xattr_name) {
     EXPECT_EQ(encode_xattr_name("user.myattr", StatOverrideMode::None),
               std::optional<std::string>("user.myattr"));
     // Internal name in non-containers mode, None
-    EXPECT_EQ(encode_xattr_name("user.fuseoverlayfs.origin", StatOverrideMode::None),
-              std::nullopt);
+    EXPECT_EQ(encode_xattr_name("user.fuseoverlayfs.origin", StatOverrideMode::None), std::nullopt);
     // Internal name in containers mode, encoded
     EXPECT_EQ(encode_xattr_name("user.fuseoverlayfs.origin", StatOverrideMode::Containers),
               std::optional<std::string>("user.containers.override_user.fuseoverlayfs.origin"));

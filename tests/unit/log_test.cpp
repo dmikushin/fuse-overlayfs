@@ -23,12 +23,12 @@ std::string without_timestamp(const std::string &line) {
     return line.substr(close);
 }
 
-}  // namespace
+} // namespace
 
 TEST(Log, test_prefix_format_has_no_indent) {
     // main.rs:115-118: writeln!(buf, "fuse-overlayfs: {}", record.args()).
-    EXPECT_EQ(ovl::log::format_record(ovl::log::Level::Warn, "fuse_overlayfs::layer",
-                                      "short read", ovl::log::Format::Prefix),
+    EXPECT_EQ(ovl::log::format_record(ovl::log::Level::Warn, "fuse_overlayfs::layer", "short read",
+                                      ovl::log::Format::Prefix),
               "fuse-overlayfs: short read\n");
     // A multi-line message keeps its newlines: the custom format applies no
     // indent (measured on the oracle: "fuse-overlayfs: a$  $  b$").
@@ -38,17 +38,16 @@ TEST(Log, test_prefix_format_has_no_indent) {
 }
 
 TEST(Log, test_env_logger_format_prefix) {
-    const std::string line = ovl::log::format_record(ovl::log::Level::Warn,
-                                                     "fuse_overlayfs::direct",
-                                                     "cannot resolve path /x",
-                                                     ovl::log::Format::EnvLogger);
+    const std::string line =
+        ovl::log::format_record(ovl::log::Level::Warn, "fuse_overlayfs::direct",
+                                "cannot resolve path /x", ovl::log::Format::EnvLogger);
     // "[<RFC3339> WARN  fuse_overlayfs::direct] cannot resolve path /x\n"
     EXPECT_EQ(without_timestamp(line), " WARN  fuse_overlayfs::direct] cannot resolve path /x\n");
     // The timestamp is RFC 3339 UTC at second precision, 20 bytes long
     // ("YYYY-MM-DDTHH:MM:SSZ").
     ASSERT_EQ(line.front(), '[');
-    const std::string ts = line.substr(1, 20);  // the timestamp itself
-    EXPECT_EQ(line[21], ' ');                   // then a single space before the level
+    const std::string ts = line.substr(1, 20); // the timestamp itself
+    EXPECT_EQ(line[21], ' ');                  // then a single space before the level
     EXPECT_EQ(ts[4], '-');
     EXPECT_EQ(ts[7], '-');
     EXPECT_EQ(ts[10], 'T');
@@ -75,9 +74,8 @@ TEST(Log, test_env_logger_level_padding) {
 TEST(Log, test_env_logger_indents_continuation_lines) {
     // env_logger's default format indents every line after the first by 4
     // spaces, including an empty one ("multi$    line$    message$").
-    const std::string line = ovl::log::format_record(ovl::log::Level::Debug,
-                                                     "fuse_overlayfs", "multi\nline\n",
-                                                     ovl::log::Format::EnvLogger);
+    const std::string line = ovl::log::format_record(ovl::log::Level::Debug, "fuse_overlayfs",
+                                                     "multi\nline\n", ovl::log::Format::EnvLogger);
     EXPECT_EQ(without_timestamp(line), " DEBUG fuse_overlayfs] multi\n    line\n    \n");
 }
 
