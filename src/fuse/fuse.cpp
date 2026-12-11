@@ -231,10 +231,14 @@ class ReplyCore {
     // The session, for anything that needs the connection after the reply.
     fuse_session *session() const { return session_; }
     // fuse_reply_err on the request: fuser's reply error() and ok() (code 0).
+    // libfuse3 takes the errno as a POSITIVE number (the kernel side negates
+    // it), so Errno::code() goes out, not Errno::raw() (fuser's sign, which
+    // fuser's own wire encoder negates again). Measured: raw() made every
+    // error reply "fuse: bad error value: 2" and the kernel answered ERANGE.
     void err(Errno err) {
         fuse_req_t r = take();
         if (r != nullptr) {
-            fuse_reply_err(r, err.raw());
+            fuse_reply_err(r, err.code());
         }
     }
 
