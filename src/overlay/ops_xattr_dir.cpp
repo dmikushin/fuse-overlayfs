@@ -38,7 +38,9 @@ namespace {
 
 // The bytes of a `Vec<u8>` as a string view (paths and names are raw bytes end
 // to end, PLAN.md section 2).
-std::string_view bytes(const std::vector<char> &v) { return std::string_view(v.data(), v.size()); }
+std::string_view bytes(const std::vector<uint8_t> &v) {
+    return std::string_view(reinterpret_cast<const char *>(v.data()), v.size());
+}
 
 // One element of the `Vec<_>` that readdirplus collects while it still holds
 // the directory lock: Rust's `(i, name, ino, mode, attr, node_id)` tuple.
@@ -225,8 +227,8 @@ void OverlayFs::getxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
     }
 
     if (size == 0) {
-        std::vector<char> buf(65536, 0);
-        auto s = layer.ds->getxattr(path, *encoded, std::span<char>(buf));
+        std::vector<uint8_t> buf(65536, 0);
+        auto s = layer.ds->getxattr(path, *encoded, std::span<uint8_t>(buf));
         if (s) {
             reply.size(static_cast<uint32_t>(*s));
         } else {
@@ -234,8 +236,8 @@ void OverlayFs::getxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std:
         }
     } else {
         const size_t alloc_size = std::min(static_cast<size_t>(size), static_cast<size_t>(65536));
-        std::vector<char> buf(alloc_size, 0);
-        auto s = layer.ds->getxattr(path, *encoded, std::span<char>(buf));
+        std::vector<uint8_t> buf(alloc_size, 0);
+        auto s = layer.ds->getxattr(path, *encoded, std::span<uint8_t>(buf));
         if (s) {
             buf.resize(*s);
             reply.data(bytes(buf));
@@ -267,9 +269,9 @@ void OverlayFs::listxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, uin
         return;
     }
     const OvlLayer &layer = *node_layer->second;
-    std::vector<char> buf(
+    std::vector<uint8_t> buf(
         size == 0 ? 65536 : std::min(static_cast<size_t>(size), static_cast<size_t>(65536)), 0);
-    auto s = layer.ds->listxattr(path, std::span<char>(buf));
+    auto s = layer.ds->listxattr(path, std::span<uint8_t>(buf));
     if (s) {
         buf.resize(*s);
         const std::string filtered =
