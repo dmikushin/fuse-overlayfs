@@ -155,9 +155,13 @@ TEST(Whiteout, test_set_fd_opaque_creates_the_sentinel) {
     EXPECT_TRUE(std::filesystem::exists(dir.child("d/.wh..wh..opq")));
 
     // Exactly one of the two namespaces holds the flag, with the value "y" of
-    // length 1: root gets trusted.overlay.opaque, a normal user gets
-    // user.overlay.opaque after trusted.* is refused with EPERM. Both were
-    // measured on this host (logs/whiteout-probe.txt in the port scratch tree).
+    // length 1. Which one is CAP_SYS_ADMIN's business, not the uid's: a normal
+    // user, and root inside a user namespace (where the host tmpfs is still
+    // owned by init_user_ns), get user.overlay.opaque after trusted.* answers
+    // EPERM; only host root in the initial namespace gets trusted.overlay.opaque.
+    // Measured as uid 1000 and under `unshare -r`; the host-root row predates
+    // ruling R5 (it needed sudo) and is labelled as such in reports/leaf.md.
+    // The invariant asserted here is the one that holds in every context.
     const auto read_xattr = [&](std::string_view name) {
         char value[8] = {0};
         return ovl::sys::fgetxattr(opened->as_raw_fd(), name, reinterpret_cast<uint8_t *>(value),
@@ -166,16 +170,10 @@ TEST(Whiteout, test_set_fd_opaque_creates_the_sentinel) {
     };
     const auto trusted = read_xattr(ovl::xattr::PRIVILEGED_OPAQUE_XATTR);
     const auto unprivileged = read_xattr(ovl::xattr::UNPRIVILEGED_OPAQUE_XATTR);
-    const bool root_set = trusted.has_value();
-    if (::geteuid() == 0) {
-        EXPECT_TRUE(root_set) << "root should set trusted.overlay.opaque";
-        EXPECT_FALSE(unprivileged.has_value());
-    } else {
-        EXPECT_FALSE(root_set) << "trusted.* needs CAP_SYS_ADMIN";
-        EXPECT_TRUE(unprivileged.has_value())
-            << "the EPERM fallback should set user.overlay.opaque";
-    }
-    EXPECT_EQ(root_set ? *trusted : *unprivileged, "y");
+    ASSERT_NE(trusted.has_value(), unprivileged.has_value())
+        << "exactly one namespace must carry the flag; trusted=" << trusted.has_value()
+        << " user=" << unprivileged.has_value() << " euid=" << ::geteuid();
+    EXPECT_EQ(trusted.has_value() ? *trusted : *unprivileged, "y");
 }
 
 TEST(Whiteout, test_delete_whiteout_rejects_names_with_nul) {
