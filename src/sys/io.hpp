@@ -75,6 +75,11 @@ std::expected<void, FsError> ficlone(int dest_fd, int src_fd);
 /// Returns the value on success; on failure returns FsError.
 std::expected<void, FsError> ioctl_long(int fd, unsigned long cmd, long *val);
 
+/// C++: not in sys/io.rs -- open the path O_RDONLY|O_CLOEXEC, fsync it, close
+/// it. trash.cpp needs the std::fs::File::open(dir).sync_all() sequence of the
+/// Rust trash code, and fsync is mine (owner sysb), so the wrapper lives here.
+std::expected<void, FsError> sync_dir(std::string_view path);
+
 /// Whether the FUSE connection behind the /dev/fuse descriptor FD has ended
 /// (the kernel reports POLLERR once the filesystem was unmounted or the
 /// connection aborted), checked without waiting.
