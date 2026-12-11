@@ -45,12 +45,15 @@ OverlayInner::lookup_origin(std::string_view path, std::optional<size_t> last_la
         return std::nullopt;
     }
 
-    std::string buf(static_cast<size_t>(PATH_MAX), '\0');
-    auto len = this->layers[0].ds->getxattr(path, xattr::ORIGIN_XATTR, std::span<char>(buf));
+    // Rust: `let mut buf = vec![0u8; libc::PATH_MAX as usize]`. The byte buffer
+    // is a vector<uint8_t> so the DataSource span needs no cast; the one cast
+    // is on the read side, where paths are char bytes (std::string_view).
+    std::vector<uint8_t> buf(static_cast<size_t>(PATH_MAX), 0);
+    auto len = this->layers[0].ds->getxattr(path, xattr::ORIGIN_XATTR, buf);
     if (!len) {
         return std::nullopt;
     }
-    std::string_view raw(buf.data(), *len);
+    std::string_view raw(reinterpret_cast<const char *>(buf.data()), *len);
     // buf[..len].split(|&b| b == 0).next(): the bytes before the first NUL.
     std::string_view origin = raw.substr(0, raw.find('\0'));
     if (origin.empty()) {
