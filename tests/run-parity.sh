@@ -425,6 +425,11 @@ run_test() {
         export FUSE_OVERLAYFS="$bin"
         export TMPDIR="$tmpt"
         export LC_ALL=C
+        # Marker of this test, inherited by every process it starts, daemons
+        # included, and readable in /proc/PID/environ while they live. A test
+        # may mount under /tmp (test-stress does), so its own directories do not
+        # name all of its leftovers; this does.
+        export FUSE_OVERLAYFS_PARITY_TEST="$label/$name"
         # test-stress gives itself one worker per CPU (tests/test-stress.sh:8,
         # NPROC=${NPROC:-$(nproc)}). This machine has 88 threads shared by 20
         # agents; measured, the suite at NPROC=88 was still in section 5 of 25+,
@@ -449,9 +454,57 @@ run_test() {
     ) >"$log" 2>&1 &
     tpid=$!
 
+    # reap_test: kill everything this test started, however it ended, then
+    # unmount what is left. A leftover daemon is not untidiness: the plain-mode
+    # daemon matcher is loose by design (tests/parity/serial.txt), so a daemon
+    # of an aborted run makes an unrelated test hang twelve minutes later --
+    # measured 2026-12-11, a test-stress daemon mounted under /tmp (its mktemp
+    # is not under our TMPDIR) survived an aborted run and test-max-upper then
+    # polled it until its timeout.
+    #
+    # Three independent identities, because no single one covers everything:
+    #   1. the session (setsid) -- covers everything that stayed in the group;
+    #   2. FUSE_OVERLAYFS_PARITY_TEST in /proc/PID/environ -- covers a daemon
+    #      that called setsid itself, wherever it mounted;
+    #   3. the test's own directory and TMPDIR in the command line -- covers a
+    #      daemon started before the marker existed.
+    # Then any FUSE mount that no live process references is dead and goes too.
+    reap_test() {
+        local pat pid
+        for pat in "$tdir" "$tmpt"; do
+            pid=$(pgrep -f -- "$pat" 2>/dev/null)
+            [ -n "$pid" ] && kill -TERM $pid 2>/dev/null
+        done
+        pid=$(grep -l --binary-files=text -F "FUSE_OVERLAYFS_PARITY_TEST=$label/$name" \
+            /proc/[0-9]*/environ 2>/dev/null | sed -e 's#^/proc/##' -e 's#/environ$##')
+        [ -n "$pid" ] && kill -TERM $pid 2>/dev/null
+        sleep 0.3
+        for pat in "$tdir" "$tmpt"; do
+            pid=$(pgrep -f -- "$pat" 2>/dev/null)
+            [ -n "$pid" ] && kill -KILL $pid 2>/dev/null
+        done
+        pid=$(grep -l --binary-files=text -F "FUSE_OVERLAYFS_PARITY_TEST=$label/$name" \
+            /proc/[0-9]*/environ 2>/dev/null | sed -e 's#^/proc/##' -e 's#/environ$##')
+        [ -n "$pid" ] && kill -KILL $pid 2>/dev/null
+        # Mounts under either path (the fuse2fs images of test-mmap live in the
+        # test's cwd, the overlay under its TMPDIR), plus any FUSE mount whose
+        # daemon is gone -- nobody can use it and it would fool a matcher.
+        for pat in "$tdir/" "$tmpt/"; do
+            while read -r mp; do
+                [ -n "$mp" ] || continue
+                fusermount3 -u "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+            done < <(awk -v p="$pat" '$2 ~ ("^" p) { print $2 }' /proc/mounts)
+        done
+        while read -r mp; do
+            [ -n "$mp" ] || continue
+            pgrep -f -- "$mp" >/dev/null 2>&1 && continue
+            fusermount3 -u "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+        done < <(awk '$3 ~ /^fuse/ { print $2 }' /proc/mounts)
+    }
+
     # A test that never finishes cannot be judged: after TIMEOUT seconds kill
-    # its session and the daemons it left (identified by this test's own path),
-    # unmount what it mounted, and report TIMEOUT, which is not a test failure.
+    # its session and everything it left, unmount what it mounted, and report
+    # TIMEOUT, which is not a test failure.
     timed_out=0
     if [ "$timeout" -gt 0 ]; then
         deadline=$(( $(date +%s) + timeout ))
@@ -471,33 +524,19 @@ run_test() {
         done
         kill -KILL -- "-$tpid" 2>/dev/null
         wait "$tpid" 2>/dev/null
-        # A daemon that called setsid itself left the test's group. It carries
-        # this test's own directories in its command line (the test's directory
-        # and its TMPDIR -- the mount paths are under the latter), so pgrep -f
-        # on those absolute paths finds exactly this test's leftovers, never
-        # another test's and never by binary name.
-        for pat in "$tdir" "$tmpt"; do
-            pids=$(pgrep -f -- "$pat" 2>/dev/null)
-            [ -n "$pids" ] && kill -TERM $pids 2>/dev/null
-        done
-        sleep 0.3
-        for pat in "$tdir" "$tmpt"; do
-            pids=$(pgrep -f -- "$pat" 2>/dev/null)
-            [ -n "$pids" ] && kill -KILL $pids 2>/dev/null
-        done
-        # Mounts under either path (the fuse2fs images of test-mmap live in the
-        # test's cwd, the overlay under its TMPDIR).
-        for pat in "$tdir/" "$tmpt/"; do
-            while read -r mp; do
-                [ -n "$mp" ] || continue
-                fusermount3 -u "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
-            done < <(awk -v p="$pat" '$2 ~ ("^" p) { print $2 }' /proc/mounts)
-        done
+        reap_test
         echo "parity: $name TIMEOUT after ${timeout}s, session $tpid killed, log $log" >>"$LOGDIR/timeouts.txt"
         rc=143
     else
         wait "$tpid"
         rc=$?
+        # A test that failed may have left a daemon behind even though it did
+        # not time out (its own cleanup was refused). Reap only then: a passing
+        # test's daemons must not be touched, and the sweep would also see its
+        # siblings' daemons in a parallel run.
+        if [ "$rc" -ne 0 ]; then
+            reap_test
+        fi
     fi
     t1=$(date +%s%3N)
     ms=$((t1 - t0))
