@@ -22,6 +22,7 @@
 #include "fuse/session.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <exception>
 #include <optional>
@@ -33,6 +34,7 @@
 #include <vector>
 
 #include <cerrno>
+#include <cstdlib>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -450,6 +452,13 @@ std::expected<void, std::string> Session::run() {
     // pool existed. The threads are therefore created with an explicit
     // PTHREAD_STACK_MIN-rounded 2 MiB stack, the Rust default, on the same
     // pthread_create path.
+    // fuser session.rs 288-304 in the Rust order, with one measuring aid: with
+    // OVL_SPAWN_TRACE set, one line per created worker -- index, microseconds
+    // since the pool loop started, microseconds the create itself took --
+    // which is what separates "grows with i" (already-running loops) from
+    // "flat and large" (the wrapper). Off by default, nothing else changes.
+    const bool trace_spawn = ::getenv("OVL_SPAWN_TRACE") != nullptr;
+    const auto spawn_start = std::chrono::steady_clock::now();
     std::vector<Worker> threads;
     threads.reserve(n_threads);
     std::vector<std::expected<void, std::string>> loop_results(channels.size());
@@ -459,11 +468,19 @@ std::expected<void, std::string> Session::run() {
         // ch, allowed, session_owner } -- filesystem.clone() is the Arc of the
         // FilesystemHolder; here every loop shares the same holder.
         auto event_loop = std::make_shared<SessionEventLoop>(
-            "fuser-" + std::to_string(i), channels[i], filesystem_, allowed, session_owner);
+            "fuser-" + std::to_string(i), channels[i], &filesystem_, allowed, session_owner);
+        const auto create_start = std::chrono::steady_clock::now();
         auto worker =
             Worker::spawn(event_loop->thread_name, [event_loop, &result = loop_results[i]]() {
                 result = event_loop->event_loop();
             });
+        if (trace_spawn) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto at = std::chrono::duration_cast<std::chrono::microseconds>(now - spawn_start);
+            const auto cost =
+                std::chrono::duration_cast<std::chrono::microseconds>(now - create_start);
+            LOG_INFO("spawn worker={} at_us={} create_us={}", i, at.count(), cost.count());
+        }
         if (!worker.has_value()) {
             spawn_error = message("event loop thread panicked");
             break;

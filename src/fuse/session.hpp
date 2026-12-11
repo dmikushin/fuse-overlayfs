@@ -231,9 +231,13 @@ private:
 // fuser session.rs 511-553: one event loop thread's state (session.rs defines
 // it after Session and SessionUnmounter; so does this header).
 struct SessionEventLoop {
-    SessionEventLoop(std::string name, Channel channel, FilesystemHolder &holder, SessionACL acl,
+    // fuser: SessionEventLoop { thread_name, filesystem: filesystem.clone(), ch,
+    // allowed, session_owner }. The holder is borrowed through the POINTER the
+    // member stores: a reference parameter cannot take a FilesystemHolder*,
+    // and a reference member made the object unassignable for the fixture.
+    SessionEventLoop(std::string name, Channel channel, FilesystemHolder *holder, SessionACL acl,
                      uint32_t owner)
-        : thread_name(std::move(name)), ch(std::move(channel)), filesystem(&holder), allowed(acl),
+        : thread_name(std::move(name)), ch(std::move(channel)), filesystem(holder), allowed(acl),
           session_owner(owner) {}
 
     // Cache thread name for faster `debug!`.

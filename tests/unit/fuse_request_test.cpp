@@ -169,7 +169,7 @@ std::vector<uint8_t> lookup_packet(uint64_t unique, uint64_t nodeid, uint32_t ui
 class EventLoop {
 public:
     EventLoop(KernelConnection &conn, Filesystem &fs, SessionACL acl, uint32_t owner)
-        : holder_(FilesystemHolder(&fs)), loop_("test", conn.channel(), holder_, acl, owner) {}
+        : holder_(FilesystemHolder(&fs)), loop_("test", conn.channel(), &holder_, acl, owner) {}
     SessionEventLoop &get() { return loop_; }
 
 private:
