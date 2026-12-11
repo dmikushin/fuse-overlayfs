@@ -11,21 +11,43 @@
 
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #include "overlay/trash.cpp"
 
 namespace ovl {
 namespace {
 
-std::string scratch(const std::string &name) {
-    const std::string d = "/home/marcusmae/scratch/fuse-overlayfs/cpp-port/logs/trash-tests/" + name +
-                          "-" + std::to_string(::getpid());
-    (void)sys::stdfs::remove_dir_all(d);
-    if (!sys::stdfs::create_dir_all(d)) {
-        ADD_FAILURE() << "mkdir " << d;
+// A scratch directory under TMPDIR, removed with everything below it: the same
+// pattern as tests/unit/copyup_test.cpp's TempDir. It used to be a fixed path
+// under the developer's ~/scratch, which is why the three tests that use it
+// failed on every GitHub Actions runner (measured: run 48869792432 on
+// ubuntu-latest, "mkdir /home/marcusmae/scratch/...") while passing here.
+class ScratchDir {
+public:
+    explicit ScratchDir(const char *name) {
+        const char *base = std::getenv("TMPDIR");
+        std::string pattern = std::string(base != nullptr && *base != '\0' ? base : "/tmp") +
+                              "/ovl-trash-" + name + "-XXXXXX";
+        std::vector<char> buf(pattern.begin(), pattern.end());
+        buf.push_back('\0');
+        if (::mkdtemp(buf.data()) != nullptr) {
+            path_ = buf.data();
+        }
     }
-    return d;
-}
+    ~ScratchDir() {
+        if (!path_.empty()) {
+            (void)sys::stdfs::remove_dir_all(path_);
+        }
+    }
+    ScratchDir(const ScratchDir &) = delete;
+    ScratchDir &operator=(const ScratchDir &) = delete;
+
+    const std::string &path() const { return path_; }
+
+private:
+    std::string path_;
+};
 
 TrashEntry entry(std::uint64_t bytes, std::optional<TrashClass> class_) {
     return TrashEntry{.bytes = bytes, .rel = "f", .class_ = class_};
@@ -36,7 +58,9 @@ TrashEntry entry(std::uint64_t bytes, std::optional<TrashClass> class_) {
 /// F-1: room is made from entries whose content is in git, oldest
 /// first; precious and unclassified entries are never evicted.
 TEST(OverlayTrash, make_room_evicts_in_git_oldest_first_only) {
-    const std::string d = scratch("room");
+    ScratchDir dir("room");
+    ASSERT_FALSE(dir.path().empty()) << "mkdtemp failed";
+    const std::string &d = dir.path();
     TrashEntries e;
     e["00000000000000000001-1"] = entry(100, TrashClass::Precious);
     e["00000000000000000002-2"] = entry(100, std::nullopt);
@@ -57,7 +81,6 @@ TEST(OverlayTrash, make_room_evicts_in_git_oldest_first_only) {
     ASSERT_EQ(std::make_tuple(h.fixed_count(), h.fixed_bytes(), h.in_git.first),
               std::make_tuple(2u, 200u, 0u));
     ASSERT_EQ(h.short_by(150, 300), 50u);
-    (void)sys::stdfs::remove_dir_all(d);
 }
 
 /// Evict-on-fit: whether a new entry fits once every in-git entry is
@@ -90,7 +113,9 @@ TEST(OverlayTrash, fits_after_eviction_counts_only_fixed_entries) {
 /// (sequence, then name) and stops as soon as the need fits, leaving the
 /// newer in-git entries and every precious/unclassified one.
 TEST(OverlayTrash, make_room_stops_once_the_need_fits) {
-    const std::string d = scratch("room2");
+    ScratchDir dir("room2");
+    ASSERT_FALSE(dir.path().empty()) << "mkdtemp failed";
+    const std::string &d = dir.path();
     TrashEntries e;
     e["00000000000000000001-1"] = entry(100, TrashClass::InGit);
     e["00000000000000000002-2"] = entry(100, TrashClass::InGit);
@@ -103,33 +128,32 @@ TEST(OverlayTrash, make_room_stops_once_the_need_fits) {
     ASSERT_TRUE(e.contains("00000000000000000002-2"));
     ASSERT_TRUE(e.contains("00000000000000000003-3"));
     ASSERT_TRUE(e.contains("00000000000000000004-4"));
-    (void)sys::stdfs::remove_dir_all(d);
 }
 
 /// Defect 1: copying a FIFO never opens it for reading (that blocks
 /// until a writer comes): the copy refuses anything not regular.
 TEST(OverlayTrash, copy_regular_never_blocks_on_a_fifo) {
-    const std::string d = scratch("fifo");
+    ScratchDir dir("fifo");
+    ASSERT_FALSE(dir.path().empty()) << "mkdtemp failed";
+    const std::string &d = dir.path();
     const std::string p = d + "/p";
     ASSERT_EQ(::mkfifo(p.c_str(), 0644), 0);
     auto m = sys::fstatat(AT_FDCWD, p, AT_SYMLINK_NOFOLLOW);
     ASSERT_TRUE(m.has_value());
     ASSERT_TRUE(S_ISFIFO(m->st_mode));
     // Rust (m.dev(), m.ino(), 0, 0, 0).
-    const KeepPlan plan_ident_unused = KeepPlan{"", "", KeepKind::Copy, 0,
-                                                {m->st_dev, m->st_ino, 0, 0, 0}};
+    const KeepPlan plan_ident_unused =
+        KeepPlan{"", "", KeepKind::Copy, 0, {m->st_dev, m->st_ino, 0, 0, 0}};
     const auto &ident = plan_ident_unused.ident;
     auto r = trash_copy_regular(p, d + "/q", ident, true);
     ASSERT_FALSE(r.has_value());
     ASSERT_EQ(r.error().err, EAGAIN);
     ASSERT_FALSE(sys::stdfs::path_exists(d + "/q"));
-    (void)sys::stdfs::remove_dir_all(d);
 }
 
 // C++: gitdir_inside_mount_lexically (overlay.rs 6841-6850) is trashgit's test, in their file and
 // mapped to them by the inventory; it is not repeated here (and its path prefix must be compared
 // component-wise, ovl::path_starts_with, not std::string::starts_with).
-
 
 // C++: protect_match/protect_walk tests are trashgit's (overlay.rs 6036-6080 is their range).
 
