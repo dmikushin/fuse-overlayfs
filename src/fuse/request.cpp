@@ -95,9 +95,9 @@ RequestWithSender::dispatch_req(const SessionEventLoop &se) const {
         filesystem->getattr(request_header(), request.nodeid(), x->file_handle(),
                             reply<ReplyAttr>());
     } else if (const auto *x = std::get_if<ll::SetAttr>(&op.payload)) {
-        filesystem->setattr(request_header(), request.nodeid(), x->mode_to_set(), x->uid(),
-                            x->gid(), x->size(), x->atime(), x->mtime(), x->ctime(),
-                            x->file_handle(), x->crtime(), x->chgtime(), x->bkuptime(), x->flags(),
+        filesystem->setattr(request_header(), request.nodeid(), x->mode(), x->uid(), x->gid(),
+                            x->size(), x->atime(), x->mtime(), x->ctime(), x->file_handle(),
+                            x->crtime(), x->chgtime(), x->bkuptime(), x->flags(),
                             reply<ReplyAttr>());
     } else if (std::holds_alternative<ll::ReadLink>(op.payload)) {
         filesystem->readlink(request_header(), request.nodeid(), reply<ReplyData>());

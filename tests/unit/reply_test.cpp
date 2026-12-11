@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <string>
 #include <thread>
@@ -372,6 +373,18 @@ TEST(FuserReply, reply_xattr_data) {
     std::move(reply).data(std::string_view("\x11\x22\x33\x44", 4));
     EXPECT_TRUE(s.box->called) << "reply wrote nothing";
     EXPECT_TRUE(s.box->matched) << "bytes differ from fuser";
+}
+
+// fuser reply.rs 333-336 + 62-71: open_backing's error is fuser's io::Error, and
+// the overlay logs it with {} ("passthrough disabled at runtime: ..."). An errno
+// int would print "95"; Rust prints the strerror text with the number.
+TEST(FuserReply, open_backing_error_displays_like_rust_io_error) {
+    auto s = sink_with({});
+    auto reply = ReplyOpen::new_(0xdeadbeef, s.sender());
+    const auto backing = reply.open_backing(-1); // Assert arm: unreachable in Rust
+    ASSERT_FALSE(backing.has_value());
+    EXPECT_EQ(std::format("{}", backing.error()), "Operation not supported (os error 95)")
+        << "the overlay logs this value; an int error prints \"95\"";
 }
 
 // fuser reply.rs async_reply: a reply sent from another thread signals a

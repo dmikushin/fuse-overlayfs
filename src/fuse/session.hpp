@@ -85,8 +85,29 @@ struct FilesystemHolder {
     FilesystemHolder() = default; // the None state: nothing to destroy
     FilesystemHolder(Filesystem &filesystem) : fs(&filesystem) {} // fuser: Some(FS)
     explicit FilesystemHolder(Filesystem *filesystem) : fs(filesystem) {}
-    // fuser: FilesystemHolder::destroy()
+    // C++ deviation (measured defect, mnt's log): a user-declared destructor
+    // suppresses the implicit move operations, so every Session value that was
+    // moved (Session::new_'s `return session;` into std::expected) COPIED the
+    // holder and the temporary's destructor called destroy() before init(),
+    // and again at every exit. Rust's FilesystemHolder lives once inside
+    // Arc<FilesystemHolder> and its Drop destroys once. Copies are therefore
+    // deleted; a move transfers the pointer and leaves the source empty, so
+    // exactly one holder ever destroys the filesystem -- Session::run's
+    // explicit destroy() is the one fuser makes (session.rs 321-327).
+    FilesystemHolder(const FilesystemHolder &) = delete;
+    FilesystemHolder &operator=(const FilesystemHolder &) = delete;
+    FilesystemHolder(FilesystemHolder &&other) noexcept : fs(std::exchange(other.fs, nullptr)) {}
+    FilesystemHolder &operator=(FilesystemHolder &&other) noexcept {
+        if (this != &other) {
+            destroy();
+            fs = std::exchange(other.fs, nullptr);
+        }
+        return *this;
+    }
+    // fuser: FilesystemHolder::destroy(): `if let Some(mut fs) = self.fs.take()
+    // { fs.destroy() }`, i.e. the Option is taken before the call.
     void destroy();
+    // fuser: impl Drop for FilesystemHolder { self.destroy() }
     ~FilesystemHolder() { destroy(); }
 };
 

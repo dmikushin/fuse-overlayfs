@@ -49,6 +49,17 @@ public:
     // request and sends back the returned reply to the kernel"
     void dispatch(const SessionEventLoop &se) const;
 
+    // fuser session.rs 533-539: the event loop answers FUSE_DESTROY itself, before
+    // dispatch ("if let Ok(Operation::Destroy(_)) = req.request.operation() {
+    // req.reply::<ReplyEmpty>().ok(); return Ok(()) }"), because a dispatch that
+    // saw Destroy would answer EIO. Two members rather than a public reply<T>(),
+    // so the reply type stays dispatch's business.
+    bool is_destroy() const {
+        const std::expected<ll::Operation, ll::RequestError> op = request.operation();
+        return op.has_value() && std::holds_alternative<ll::Destroy>(op->payload);
+    }
+    void reply_destroy_ok() const { reply<ReplyEmpty>().ok(); }
+
     // fuser: pub(crate) request: ll::AnyRequest<'a>
     ll::AnyRequest request;
 

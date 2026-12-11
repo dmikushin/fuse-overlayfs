@@ -113,21 +113,26 @@ std::expected<void, int> ReplySender::send(std::span<const struct ::iovec> data)
     return {}; // unreachable; every Kind is handled above. No abort (AGENTS.md).
 }
 
-std::expected<BackingId, int> ReplySender::open_backing(int fd) const {
-    // fuser: ReplySender::open_backing (reply.rs 63-71).
+std::expected<BackingId, FsError> ReplySender::open_backing(int fd) const {
+    // fuser: ReplySender::open_backing (reply.rs 63-71). The error stays an
+    // FsError (fuser's io::Error), because its Display is what the caller logs.
     switch (kind_) {
     case Kind::Channel: {
+        if (!channel_.has_value()) {
+            return std::unexpected(FsError::from_errno(EBADF));
+        }
         auto r = channel_->open_backing(fd);
-        if (!r)
-            return std::unexpected(r.error().err);
+        if (!r) {
+            return std::unexpected(r.error());
+        }
         return std::move(*r);
     }
     case Kind::Assert:
     case Kind::Sync:
         // fuser: unreachable!() for the test senders; never abort here.
-        return std::unexpected(ENOTSUP);
+        return std::unexpected(FsError::from_errno(ENOTSUP));
     }
-    return std::unexpected(ENOTSUP);
+    return std::unexpected(FsError::from_errno(ENOTSUP));
 }
 
 // ---------------------------------------------------------------------------
@@ -155,10 +160,10 @@ void ReplyRaw::error(ll::Errno err) {
     send_ll_mut(ResponseErrno(err));
 }
 
-std::expected<BackingId, int> ReplyRaw::open_backing(int fd) const {
+std::expected<BackingId, FsError> ReplyRaw::open_backing(int fd) const {
     // fuser: self.sender.as_ref().unwrap().open_backing(fd) (reply.rs 335, 474).
     if (!sender_.has_value()) {
-        return std::unexpected(ENOTSUP);
+        return std::unexpected(FsError::from_errno(ENOTSUP));
     }
     return sender_->open_backing(fd);
 }
@@ -209,7 +214,7 @@ void ReplyOpen::opened(FileHandle fh, FopenFlags flags) {
     std::move(reply_).send_ll(ResponseStruct<ll::fuse_open_out>::new_open(fh, flags, 0));
 }
 // fuser ReplyOpen::open_backing (reply.rs 333-336).
-std::expected<BackingId, int> ReplyOpen::open_backing(int fd) const {
+std::expected<BackingId, FsError> ReplyOpen::open_backing(int fd) const {
     return reply_.open_backing(fd);
 }
 // fuser ReplyOpen::opened_passthrough (reply.rs 340-348): flags | FOPEN_PASSTHROUGH,
@@ -247,7 +252,7 @@ void ReplyCreate::created(const Duration &ttl, const FileAttr &attr, Generation 
 }
 void ReplyCreate::error(ll::Errno err) { std::move(reply_).error(err); }
 // fuser ReplyCreate::open_backing (reply.rs 473-475).
-std::expected<BackingId, int> ReplyCreate::open_backing(int fd) const {
+std::expected<BackingId, FsError> ReplyCreate::open_backing(int fd) const {
     return reply_.open_backing(fd);
 }
 // fuser ReplyCreate::created_passthrough (reply.rs 479-496).

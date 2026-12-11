@@ -149,7 +149,11 @@ public:
     // fuser: ReplySender::open_backing(BorrowedFd) -> io::Result<BackingId>
     // (reply.rs 62-71). The Assert/Sync arms are unreachable!() in Rust; here
     // they return ENOTSUP (the daemon must not abort).
-    std::expected<BackingId, int> open_backing(int fd) const;
+    // Err is FsError, not an int: fuser's io::Error Displays as
+    // "<strerror> (os error N)", and the overlay logs this value with `{}`
+    // ("passthrough disabled at runtime: ..."), so an int would print "1"
+    // instead of "Operation not permitted (os error 1)".
+    std::expected<BackingId, FsError> open_backing(int fd) const;
 
     Kind kind() const { return kind_; }
 
@@ -234,7 +238,7 @@ public:
     bool has_sender() const { return sender_.has_value(); }
 
     // fuser: sender.as_ref().unwrap().open_backing(fd) (reply.rs 335, 474).
-    std::expected<BackingId, int> open_backing(int fd) const;
+    std::expected<BackingId, FsError> open_backing(int fd) const;
 
 private:
     // fuser: error!("Failed to send FUSE reply: {err}") (reply.rs 125-127),
@@ -377,7 +381,7 @@ public:
     // Reply to a request with the given open result (reply.rs 323-327)
     void opened(ll::FileHandle fh, ll::FopenFlags flags);
     // Registers a fd for passthrough, returning a BackingId (reply.rs 333-336)
-    std::expected<BackingId, int> open_backing(int fd) const;
+    std::expected<BackingId, FsError> open_backing(int fd) const;
     // Reply to a request with an opened backing id (reply.rs 340-348)
     void opened_passthrough(ll::FileHandle fh, ll::FopenFlags flags, const BackingId &backing_id);
     void error(ll::Errno err);
@@ -463,7 +467,7 @@ public:
                  ll::FileHandle fh, ll::FopenFlags flags);
     void error(ll::Errno err);
     // Registers a fd for passthrough (reply.rs 473-475)
-    std::expected<BackingId, int> open_backing(int fd) const;
+    std::expected<BackingId, FsError> open_backing(int fd) const;
     // Reply to a request with an opened backing id (reply.rs 479-496)
     void created_passthrough(const ll::Duration &ttl, const FileAttr &attr,
                              ll::Generation generation, ll::FileHandle fh, ll::FopenFlags flags,

@@ -195,7 +195,7 @@ std::optional<FileHandle> GetAttr::file_handle() const {
 
 FattrFlags SetAttr::valid() const { return FattrFlags::from_bits_retain(arg.valid); }
 
-std::optional<uint32_t> SetAttr::mode_to_set() const {
+std::optional<uint32_t> SetAttr::mode() const {
     if (valid().contains(FattrFlags::FATTR_MODE)) {
         return arg.mode;
     }
@@ -274,7 +274,7 @@ std::optional<BsdFileFlags> SetAttr::flags() const { return std::nullopt; }
 // fuser: impl Display for SetAttr (ll/request.rs 488-509), byte for byte.
 std::string SetAttr::format() const {
     // fuser: `{:?}` of an Option<u32>/Option<u64>: "Some(644)" / "None".
-    return "SETATTR mode: " + debug_opt_u32(mode_to_set()) + ", uid: " + debug_opt_u32(uid()) +
+    return "SETATTR mode: " + debug_opt_u32(mode()) + ", uid: " + debug_opt_u32(uid()) +
            ", gid: " + debug_opt_u32(gid()) + ", size: " + debug_opt_u64(size()) +
            ", atime: " + debug_opt_time_or_now(atime()) +
            ", mtime: " + debug_opt_time_or_now(mtime()) + ", ctime: " + debug_opt_system_time(ctime()) +

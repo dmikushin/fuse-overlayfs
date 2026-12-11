@@ -34,13 +34,12 @@
 // Ruling F1 (coordinator, PLAN2 section 7): this header defines in ovl::fuse::ll exactly the
 // types of fuser's ll/request.rs, INodeNo / FileHandle / LockOwner / RequestId / Lock
 // included; fuse.hpp re-exports them with using-declarations and drops its adapter copies.
-// It therefore does NOT include fuse.hpp. The flag types the accessors of the second half
-// return (ReleaseFlags, FsyncFlags, PollFlags, PollEvents) and the private request flags
-// (FattrFlags, GetattrFlags, ReadFlags) belong to ll/flags/*.rs and poll_events.rs, are not in
-// fuse.hpp, and are declared here as ll:: (see "ll flag types used by the request
-// accessors" below). The lib.rs flag types the first half's accessors return (OpenFlags,
-// WriteFlags, IoctlFlags, AccessFlags, CopyFileRangeFlags, RenameFlags, BsdFileFlags) stay in
-// fuse.hpp: they are `crate::` types in Rust too, used by Filesystem.
+// It therefore does NOT include fuse.hpp, and it DECLARES no flag set. Every flag set the
+// accessors return is abi's and lives in ll, whatever module it was in Rust (ruling F1):
+// FattrFlags, GetattrFlags, ReadFlags, ReleaseFlags, FsyncFlags, PollFlags, AccessFlags,
+// RenameFlags, BsdFileFlags in ll/flags.hpp, OpenFlags in ll/open_flags.hpp, PollEvents in
+// ll/poll_events.hpp -- all included below, so every TU that includes this header sees one
+// definition of each name. fuse.hpp re-exports them for the crate root, as lib.rs does.
 
 #ifndef OVL_FUSE_LL_REQUEST_HPP
 #define OVL_FUSE_LL_REQUEST_HPP
@@ -60,7 +59,10 @@
 // references to them and op::parse (request_b.cpp) needs the complete types, and this header
 // is also the single place both halves of request.* get abi from (fuser: `use
 // crate::ll::fuse_abi as abi;`, so `fuse_in_header` below means `abi::fuse_in_header`).
-#include "fuse/ll/flags.hpp"     // FattrFlags, GetattrFlags, ReadFlags (owner: abi)
+#include "fuse/ll/flags.hpp" // FattrFlags, GetattrFlags, ReadFlags, and the crate-root flag
+//                               sets (AccessFlags, RenameFlags, BsdFileFlags, ...) that the
+//                               accessors return: abi owns them all, in ll (ruling F1), so
+//                               every TU that includes this header sees the same definitions.
 #include "fuse/ll/fuse_abi.hpp"   // the wire structs and FUSE_OPCODE (owner: abi)
 #include "fuse/ll/mod.hpp"        // Errno, TimeOrNow (owner: llreply)
 #include "fuse/ll/open_flags.hpp"   // OpenFlags (owner: abi)
@@ -488,10 +490,10 @@ struct SetAttr {
 
     // fuser: fn valid(&self) -> FattrFlags (private in Rust)
     FattrFlags valid() const;
-    // fuser: fn mode(&self) -> Option<u32>. C++ deviation: the member is mode_to_set(),
-    // because the struct reads the same name from two sources -- the accessor fn mode() and
-    // the field `mode` (Rust fuse_setattr_in.mode) -- and one member name cannot be both.
-    std::optional<uint32_t> mode_to_set() const;
+    // fuser: fn mode(&self) -> Option<u32>. The accessor and abi::fuse_setattr_in's field
+    // `mode` are members of different structs, so both keep the Rust name and nothing shadows
+    // anything: `x.mode()` reads the request's, `x.arg.mode` the wire field.
+    std::optional<uint32_t> mode() const;
     // fuser: fn uid(&self) -> Option<u32>
     std::optional<uint32_t> uid() const;
     // fuser: fn gid(&self) -> Option<u32>
