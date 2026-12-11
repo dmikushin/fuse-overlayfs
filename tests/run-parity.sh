@@ -227,6 +227,18 @@ maxjobs=$(nproc)
 # measured 2026-12-11, an old and a new run of label "build" interleaved result
 # lines. The lock lives beside the log directory, not in it (the directory is
 # wiped below), and is held by this shell until it exits.
+#
+# The descriptor is not close-on-exec, and bash cannot make it so: a redirection
+# opened by `exec {fd}>file` keeps FD_CLOEXEC clear (measured in bash 5.3.15:
+# /proc/self/fd/$fd/info shows flags 0o100002 = O_RDWR|O_LARGEFILE, and `sh -c
+# 'ls -l /proc/self/fd'` lists the lock file inside the child), and util-linux
+# flock does not close it either (`flock file sh -c ...` leaves it visible in
+# the child), so a wrapper does not help. Instead the descriptor is closed in
+# the child that starts a test (run_test below) before anything is exec'd from
+# it; that is what stops a daemon from inheriting the lock. Measured
+# 2026-12-11: a killed run left daemons holding the lock and the next run of
+# the same label refused to start with "another run with label ... is in
+# progress".
 mkdir -p -- "$LOGROOT" || die "cannot create $LOGROOT"
 LOCKFILE=$LOGROOT/.$label.lock
 exec {lockfd}>"$LOCKFILE" || die "cannot create lock $LOCKFILE"
@@ -377,6 +389,13 @@ fi
 # run_test NAME: run one test in its own TMPDIR and log file, append the result
 # line to $RESULTS. Runs as a background job of the scheduler below.
 run_test() {
+    # Close this run's label lock first, before anything is exec'd from this
+    # worker: run_test runs as a background subshell, so without this the whole
+    # test tree -- the test script and every daemon it starts -- inherits the
+    # descriptor (see the note at the lock above). Measured 2026-12-11: with the
+    # inherited descriptor a killed run left the daemon holding the lock and the
+    # next run of the label refused to start.
+    exec {lockfd}>&-
     local name=$1
     local tdir=$TMPROOT/$label/$name
     local tmpt
