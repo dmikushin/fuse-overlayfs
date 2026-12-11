@@ -1175,12 +1175,26 @@ KernelConfig kernel_config_of(const struct fuse_conn_info *conn) { return kernel
 void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg) {
     // add_capabilities refuses what the kernel does not offer, so requested is
     // a subset of the kernel's capabilities.
-    // fuser writes the whole requested set into want_ext (session.rs 469).
-    // Through libfuse3 it goes in libfuse3's bit numbers, and only the
-    // capabilities libfuse3 has a name for: an unnamed bit (FUSE_BIG_WRITES,
-    // 1 << 5) made libfuse3 answer "unknown connection 'want' flags: 0x20" and
-    // the mount failed with EPROTO (measured, 3.18). BIG_WRITES only told the
-    // kernel it may send writes over 4k, which max_write grants as well.
+    //
+    // fuser writes the whole set into want_ext (session.rs 469); libfuse3 turns
+    // want_ext into fuse_init_out.flags, for the capabilities it names itself
+    // (3.18.2 fuse_lowlevel.c _do_init). An unnamed bit is refused
+    // (want_flags_valid: want & ~capable_ext -> EPROTO; measured: BIG_WRITES in
+    // want -> "unknown connection 'want' flags: 0x20", no mount).
+    //
+    // fuser's reply still differs in four fields, each traced in that same
+    // function to a libfuse3 decision no conn-> field can override:
+    //   minor 45 vs 40: outarg.minor = FUSE_KERNEL_MINOR_VERSION, libfuse3's
+    //     compiled-in 45; fuser answers with its own 40.
+    //   flags & 0x380 (SPLICE_WRITE/MOVE/READ): set from se->op.write_buf and
+    //     se->io->splice_* (LL_SET_DEFAULT) at the top of _do_init, before
+    //     init() runs; our table has neither.
+    //   max_write 1 MiB vs 16 MiB and max_pages 256 vs 4096: _do_init does
+    //     max_write = MIN(conn->max_write, bufsize - FUSE_BUFFER_HEADER_SIZE)
+    //     with bufsize still the 1 MiB default, because buf_reallocable is
+    //     only set by fuse_session_receive_buf_internal (not exported) and by
+    //     the kernel's own FUSE_MAX_PAGES request flag; max_pages follows
+    //     max_write.
     conn->want_ext = to_libfuse_caps(cfg.requested().bits());
     conn->max_readahead = cfg.max_readahead();
     conn->max_write = cfg.max_write();
@@ -1189,7 +1203,12 @@ void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg) {
     const int64_t gran =
         std::chrono::duration_cast<std::chrono::nanoseconds>(cfg.time_gran()).count();
     conn->time_gran = static_cast<uint32_t>(gran > 0 ? gran : 1);
-    conn->max_backing_stack_depth = cfg.max_stack_depth();
+    // libfuse3 sends max_stack_depth + 1 ("outarg.max_stack_depth includes the
+    // fuse stack layer, so it is one more than max_backing_stack_depth"): with
+    // 2 the kernel received 3 and refused passthrough (> FILESYSTEM_MAX_STACK_DEPTH
+    // 2), so BACKING_OPEN answered EPERM even as uid 0. fuser sends 2.
+    conn->max_backing_stack_depth =
+        cfg.max_stack_depth() > 0 ? cfg.max_stack_depth() - 1 : 0;
 }
 
 static const char *init_flag_name(uint64_t bit) {
