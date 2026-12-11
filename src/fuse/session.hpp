@@ -233,19 +233,25 @@ private:
 struct SessionEventLoop {
     SessionEventLoop(std::string name, Channel channel, FilesystemHolder &holder, SessionACL acl,
                      uint32_t owner)
-        : thread_name(std::move(name)), ch(std::move(channel)), filesystem(holder), allowed(acl),
+        : thread_name(std::move(name)), ch(std::move(channel)), filesystem(&holder), allowed(acl),
           session_owner(owner) {}
 
     // Cache thread name for faster `debug!`.
     std::string thread_name;
     Channel ch;
-    // fuser: `filesystem: Arc<FilesystemHolder<FS>>` -- a SHARED reference,
-    // not an owner. C++ deviation (measured defect): a FilesystemHolder here
-    // meant one holder per worker, and each worker's destructor called
-    // destroy() (9 calls at unmount against the oracle's 1). The loop borrows
-    // the session's holder; only Session::run() (fuser: the Arc's last Drop and
-    // session.rs 321-327) destroys the filesystem, exactly once.
-    FilesystemHolder &filesystem;
+    // fuser: `filesystem: Arc<FilesystemHolder<FS>>` -- a SHARED reference.
+    // C++ deviation (measured defect): with `filesystem` a SessionEventLoop,
+    // each loop owned a FilesystemHolder and each worker's destructor called
+    // destroy() (9 calls at unmount against the oracle's 1).
+    //
+    // C++: a NON-OWNING POINTER, not FilesystemHolder&: the loop borrows the
+    // session's one holder (only Session::run(), fuser session.rs 321-327,
+    // destroys the filesystem, exactly once), and a pointer keeps the loop
+    // assignable, which dispatch's request-test fixture needs (it fills the
+    // fields one by one; with a reference, assigning the field wrote through
+    // the reference and 8 of its 10 tests segfaulted -- measured by review2).
+    // request.cpp reads it as `se.filesystem` (nullptr or a valid holder).
+    FilesystemHolder *filesystem = nullptr;
     SessionACL allowed = SessionACL::Owner;
     uint32_t session_owner = 0;
 
@@ -258,21 +264,10 @@ struct SessionEventLoop {
     // ReplySender::Channel(..))); it is public above, and request.cpp /
     // session.cpp reach it as se.ch.sender(). No extra member.
 
-    // C++: a default state for the test fixtures that fill the fields one by
-    // one (tests/unit/fuse_request_test.cpp); `filesystem` then refers to a
-    // holder that is empty and never destroyed -- no Header assert in
-    // production code (AGENTS.md), the fixture always assigns the reference's
-    // referent first.
-    struct NoHolder {};
-    SessionEventLoop()
-        : SessionEventLoop(std::string(), Channel(), SessionEventLoop::empty_holder(),
-                           SessionACL::Owner, 0) {}
-
-private:
-    static FilesystemHolder &empty_holder() {
-        static FilesystemHolder holder;
-        return holder;
-    }
+    // fuser: SessionEventLoop is built with all five fields at once; the
+    // default state exists for the fixtures that fill them one by one
+    // (tests/unit/fuse_request_test.cpp) and means "no filesystem".
+    SessionEventLoop() = default;
 };
 
 // fuser session.rs 555-591: "The background session data structure", returned by

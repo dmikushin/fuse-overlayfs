@@ -168,16 +168,15 @@ std::vector<uint8_t> lookup_packet(uint64_t unique, uint64_t nodeid, uint32_t ui
 // session.hpp borrows it (FilesystemHolder calls destroy() at scope end).
 class EventLoop {
 public:
-    EventLoop(KernelConnection &conn, Filesystem &fs, SessionACL acl, uint32_t owner) {
-        loop_.thread_name = "test";
-        loop_.ch = conn.channel();
-        loop_.filesystem = FilesystemHolder(&fs);
-        loop_.allowed = acl;
-        loop_.session_owner = owner;
-    }
+    EventLoop(KernelConnection &conn, Filesystem &fs, SessionACL acl, uint32_t owner)
+        : holder_(FilesystemHolder(&fs)), loop_("test", conn.channel(), holder_, acl, owner) {}
     SessionEventLoop &get() { return loop_; }
 
 private:
+    // The session lends the loop its holder (SessionEventLoop::filesystem is a
+    // pointer); holder_ is declared first so it outlives loop_, and the loop
+    // never assigns through it.
+    FilesystemHolder holder_;
     SessionEventLoop loop_;
 };
 
@@ -320,7 +319,7 @@ TEST(FuseRequest, dispatch_without_a_filesystem_answers_eio) {
     KernelConnection conn;
     RecordingFilesystem fs;
     EventLoop loop(conn, fs, SessionACL::All, 0);
-    loop.get().filesystem.fs = nullptr;
+    loop.get().filesystem->fs = nullptr;
 
     const std::vector<uint8_t> bytes = lookup_packet(0x31, 1, 1000, "x");
     auto req = parse(conn, bytes);

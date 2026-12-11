@@ -80,7 +80,10 @@ RequestWithSender::dispatch_req(const SessionEventLoop &se) const {
         }
     }
 
-    Filesystem *filesystem = se.filesystem.fs;
+    // fuser: `let Some(filesystem) = &se.filesystem.fs else { .. }`; here the
+    // session lends the loop its one holder by pointer (session.hpp: the loop
+    // borrows, Session::run destroys exactly once).
+    Filesystem *filesystem = (se.filesystem != nullptr) ? se.filesystem->fs : nullptr;
     if (filesystem == nullptr) {
         // This is handled before dispatch call.
         LOG_ERROR("bug: filesystem must be initialized in dispatch_req");
