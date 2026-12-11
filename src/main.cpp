@@ -223,8 +223,12 @@ int main(int argc, char **argv) {
         for (const std::string &d : ovl::parse_lowerdir(*config.lowerdir)) {
             auto a = make_absolute(d);
             // Rust: std::path::absolute(d).ok().and_then(|a| a.to_str().map(str::to_string))
-            // .unwrap_or_else(|| d.clone())
-            dirs.push_back(a && a->find('\0') == std::string::npos ? *a : d);
+            // .unwrap_or_else(|| d.clone()): to_str fails on bytes that are
+            // not UTF-8, and then the RELATIVE d is kept -- which after the
+            // daemonizing fork (chdir /) resolves from /, the very defect
+            // 2010ff3 fixed for the UTF-8 case. Kept for fidelity: an earlier
+            // made-absolute value would be the only difference.
+            dirs.push_back(a && ovl::is_valid_utf8(*a) ? *a : d);
         }
         *config.lowerdir = escape_and_join(dirs);
     }
@@ -234,7 +238,7 @@ int main(int argc, char **argv) {
         // { *s = a.to_string(); } } -- an error keeps S.
         if (p->has_value()) {
             auto a = make_absolute(**p);
-            if (a && a->find('\0') == std::string::npos) {
+            if (a && ovl::is_valid_utf8(*a)) {
                 *p = std::move(*a);
             }
         }
