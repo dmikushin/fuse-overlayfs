@@ -82,7 +82,12 @@ private:
     /// Rust: `pub struct Ticket(u64)` -- the field is reachable inside the
     /// module only; C++: a private constructor, reached by Ticket::of().
     Ticket(uint64_t bytes) noexcept : bytes_(bytes) {}
-    void drop() noexcept { detail::ticket_drop(bytes_); }
+    void drop() noexcept {
+        if (active_) {
+            active_ = false;
+            detail::ticket_drop(bytes_);
+        }
+    }
     uint64_t bytes_;
     bool active_ = true;
 };
@@ -116,7 +121,12 @@ public:
 
 private:
     explicit Held(uint64_t bytes) noexcept : bytes_(bytes) {}
-    void drop() noexcept { detail::held_drop(bytes_); }
+    void drop() noexcept {
+        if (active_) {
+            active_ = false;
+            detail::held_drop(bytes_);
+        }
+    }
     uint64_t bytes_;
     bool active_ = true;
 };

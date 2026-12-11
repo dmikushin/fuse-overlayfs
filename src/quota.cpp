@@ -248,6 +248,10 @@ uint64_t xattr_bytes(std::string_view path) {
         if (end > start) {
             const std::string_view name(reinterpret_cast<const char *>(buf.data() + start),
                                         end - start);
+            // Rust: let Ok(name) = std::str::from_utf8(name) else { continue };
+            if (!is_valid_utf8(name)) {
+                continue;
+            }
             // An empty buffer asks for the value's size.
             auto v = sys::lgetxattr(path, name, static_cast<uint8_t *>(nullptr), 0);
             const uint64_t value_len = v.has_value() ? static_cast<uint64_t>(*v) : 0;
