@@ -444,8 +444,8 @@ void OverlayFs::readdirplus(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino
                 const bool is_lower = node->layer_idx < inner->layers.size()
                                           ? inner->layers[node->layer_idx].low
                                           : false;
-                // C++: `register` is a reserved word in C++; node declares
-                // InodeTable::register_ with the Rust signature.
+                // C++: `register` is a reserved word in C++; node names the
+                // same function InodeTable::register_node.
                 auto reg = inner->inodes.register_node(inner->nodes, *e.node_id, tmp_ino, tmp_dev,
                                                        nmode, is_lower);
                 if (reg) {
