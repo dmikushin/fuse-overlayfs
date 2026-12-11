@@ -367,7 +367,8 @@ private:
 };
 OVL_FUSE_FLAGS_OPERATORS(RenameFlags, uint32_t)
 
-// fuser: AccessFlags (access_flags.rs, i32 bitflags). F_OK is the empty set.
+// fuser: AccessFlags (access_flags.rs, i32 bitflags). F_OK_ is the empty set
+// (<unistd.h> defines F_OK // fuser: AccessFlags (access_flags.rs, i32 bitflags). F_OK is the empty set. co. as macros, hence the trailing underscore).
 class AccessFlags {
 public:
     constexpr AccessFlags() = default;
@@ -387,7 +388,7 @@ public:
         bits_ &= other.bits_;
         return *this;
     }
-    static const AccessFlags F_OK, X_OK, W_OK, R_OK;
+    static const AccessFlags F_OK_, X_OK_, W_OK_, R_OK_;
 
 private:
     uint32_t bits_ = 0;
@@ -608,7 +609,7 @@ private:
     fuse_session *se_ = nullptr;
     int kernel_fd_ = -1;
     int backing_id_ = -1;
-    // C++ deviation: fuser's FUSE_DEV_IOC_BACKING_OPEN keeвs the target fd in
+    // C++ deviation: fuser's FUSE_DEV_IOC_BACKING_OPEN keeps the target fd in
     // the kernel and the daemon keeps it open; fuse_passthrough_open does not
     // take ownership of the fd, so the adapter closes the duplicate it made.
     int target_fd_ = -1;
@@ -1283,10 +1284,10 @@ const inline RenameFlags RenameFlags::RENAME_NOREPLACE_{1U << 0};
 const inline RenameFlags RenameFlags::RENAME_EXCHANGE_{1U << 1};
 const inline RenameFlags RenameFlags::RENAME_WHITEOUT_{1U << 2};
 
-const inline AccessFlags AccessFlags::F_OK{0};
-const inline AccessFlags AccessFlags::X_OK{1};
-const inline AccessFlags AccessFlags::W_OK{2};
-const inline AccessFlags AccessFlags::R_OK{4};
+const inline AccessFlags AccessFlags::F_OK_{0};
+const inline AccessFlags AccessFlags::X_OK_{1};
+const inline AccessFlags AccessFlags::W_OK_{2};
+const inline AccessFlags AccessFlags::R_OK_{4};
 
 const inline InitFlags InitFlags::FUSE_ASYNC_READ{1ULL << 0};
 const inline InitFlags InitFlags::FUSE_POSIX_LOCKS{1ULL << 1};
