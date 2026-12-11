@@ -233,13 +233,17 @@ TEST(sys_fs_extra, mknodat_makes_char_device_whiteout) {
     // both. So 0:0 is asserted to work (that is the case overlay uses), EPERM is
     // tolerated only in an environment whose kernel refuses even the whiteout, and any
     // other errno fails.
-    auto r = ovl::sys::mknodat(dirfd.as_raw_fd(), "w", S_IFCHR | 0000, ::makedev(0, 0));
+    // C++: makedev/major/minor are FUNCTIONS in glibc but MACROS in musl's
+    // <sys/sysmacros.h>, and `::major(x)` then expands to `::((...))`, which does not
+    // parse ("expected id-expression before '(' token", measured in alpine:edge). The
+    // unqualified call is the only spelling that works on both C libraries.
+    auto r = ovl::sys::mknodat(dirfd.as_raw_fd(), "w", S_IFCHR | 0000, makedev(0, 0));
     if (r.has_value()) {
         auto st = ovl::sys::fstatat(dirfd.as_raw_fd(), "w", AT_SYMLINK_NOFOLLOW);
         ASSERT_TRUE(st.has_value());
         ASSERT_EQ(st->st_mode & S_IFMT, S_IFCHR);
-        ASSERT_EQ(::major(st->st_rdev), 0u);
-        ASSERT_EQ(::minor(st->st_rdev), 0u);
+        ASSERT_EQ(major(st->st_rdev), 0u);
+        ASSERT_EQ(minor(st->st_rdev), 0u);
     } else {
         ASSERT_EQ(r.error().err, EPERM) << std::strerror(r.error().err);
     }
