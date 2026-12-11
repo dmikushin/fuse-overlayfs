@@ -135,50 +135,6 @@ std::optional<std::string_view> strip_prefix(std::string_view s, std::string_vie
 
 namespace {
 
-/// Rust `std::str::from_utf8(s).is_ok()`: strict UTF-8, rejecting overlong
-/// forms, surrogates and code points above U+10FFFF.
-bool is_valid_utf8(std::string_view s) {
-    size_t i = 0;
-    while (i < s.size()) {
-        const unsigned char b = static_cast<unsigned char>(s[i]);
-        if (b < 0x80) {
-            ++i;
-            continue;
-        }
-        size_t need = 0;
-        uint32_t cp = 0;
-        if (b >= 0xC2 && b <= 0xDF) {
-            need = 1;
-            cp = b & 0x1F;
-        } else if (b >= 0xE0 && b <= 0xEF) {
-            need = 2;
-            cp = b & 0x0F;
-        } else if (b >= 0xF0 && b <= 0xF4) {
-            need = 3;
-            cp = b & 0x07;
-        } else {
-            return false;
-        }
-        if (i + need >= s.size()) {
-            return false;
-        }
-        for (size_t k = 1; k <= need; ++k) {
-            const unsigned char c = static_cast<unsigned char>(s[i + k]);
-            if ((c & 0xC0) != 0x80) {
-                return false;
-            }
-            cp = (cp << 6) | (c & 0x3F);
-        }
-        // Reject overlong forms, surrogates and out-of-range values.
-        if ((need == 2 && cp < 0x800) || (need == 3 && cp < 0x10000) || cp > 0x10FFFF ||
-            (cp >= 0xD800 && cp <= 0xDFFF)) {
-            return false;
-        }
-        i += need + 1;
-    }
-    return true;
-}
-
 } // namespace
 } // namespace
 
