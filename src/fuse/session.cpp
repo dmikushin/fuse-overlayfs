@@ -35,6 +35,8 @@
 
 #include <cerrno>
 #include <cstdlib>
+
+#include <malloc.h>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -334,20 +336,22 @@ std::expected<BackgroundSession, std::string> Session::spawn() {
 // (session.rs 308-319: thread.join()).
 class Worker {
 public:
+    // pthread_attr with Rust's stack size: created once per process (the
+    // attributes are immutable afterwards) instead of per thread.
+    static const pthread_attr_t &attributes() {
+        static const pthread_attr_t *attr = [] {
+            auto *a = new pthread_attr_t;
+            pthread_attr_init(a);
+            pthread_attr_setstacksize(a, RUST_DEFAULT_THREAD_STACK);
+            return a;
+        }();
+        return *attr;
+    }
+
     static std::expected<Worker, int> spawn(const std::string &name, std::function<void()> body) {
         auto *state = new State{std::move(body), name};
-        pthread_attr_t attr;
-        if (::pthread_attr_init(&attr) != 0) {
-            delete state;
-            return std::unexpected(EAGAIN);
-        }
-        const size_t stack = RUST_DEFAULT_THREAD_STACK;
-        int err = ::pthread_attr_setstacksize(&attr, stack);
         pthread_t handle;
-        if (err == 0) {
-            err = ::pthread_create(&handle, &attr, &Worker::run, state);
-        }
-        ::pthread_attr_destroy(&attr);
+        const int err = ::pthread_create(&handle, &attributes(), &Worker::run, state);
         if (err != 0) {
             delete state;
             return std::unexpected(err);
@@ -406,6 +410,20 @@ private:
 
 // fuser session.rs 237-330: Session::run.
 std::expected<void, std::string> Session::run() {
+    // C++ deviation (measured, F8): glibc gives every thread its own malloc
+    // arena on its first allocation (64 MiB reserved via mmap + mprotect,
+    // plus the bookkeeping), and 32 workers' first allocations therefore raced
+    // the pool loop: OVL_SPAWN_TRACE showed the pool complete at 5.6 ms with
+    // the default arena limit and at 1.4 ms with MALLOC_ARENA_MAX=1, the rest
+    // of the loop being a flat ~40 us per create. Rust's allocator has no
+    // per-thread arenas at all. The daemon's allocations happen on a handful
+    // of threads with little cross-thread free traffic, so the shared arena's
+    // contention cost is far below the arena creation it replaces; the limit
+    // is raised to ONE arena for the life of the process, before any worker
+    // exists. A user-set MALLOC_ARENA_MAX is respected (the function fails on
+    // an existing value, which is then kept).
+    (void)::mallopt(M_ARENA_MAX, 1);
+
     // `let Session { filesystem, ch, mount: _do_not_umount_yet, allowed,
     // session_owner, proto_version: _, config } = self;` -- the fields stay in
     // *this; mount_ is `_do_not_umount_yet` and unmounts when the whole value
@@ -462,21 +480,35 @@ std::expected<void, std::string> Session::run() {
     std::vector<Worker> threads;
     threads.reserve(n_threads);
     std::vector<std::expected<void, std::string>> loop_results(channels.size());
+    // See FuseReadBuf::Mut: the pool loop allocates each worker's 16 MiB
+    // receive buffer here, on this thread, before that worker exists.
+    const auto preallocated_buffer = [](size_t /*index*/) {
+        return FuseReadBuf::Mut(std::make_unique_for_overwrite<uint8_t[]>(FUSE_READ_BUF_SIZE));
+    };
     std::optional<std::string> spawn_error;
     for (size_t i = 0; i < channels.size(); ++i) {
         // Rust: SessionEventLoop { thread_name, filesystem: filesystem.clone(),
         // ch, allowed, session_owner } -- filesystem.clone() is the Arc of the
         // FilesystemHolder; here every loop shares the same holder.
-        auto event_loop = std::make_shared<SessionEventLoop>(
-            "fuser-" + std::to_string(i), channels[i], &filesystem_, allowed, session_owner);
-        const auto create_start = std::chrono::steady_clock::now();
+        auto event_loop = std::make_shared<SessionEventLoop>("fuser-" + std::to_string(i),
+                                                             channels[i], &filesystem_, allowed,
+                                                             session_owner, preallocated_buffer(i));
+        const auto create_start = trace_spawn ? std::chrono::steady_clock::now()
+                                              : std::chrono::steady_clock::time_point();
         auto worker =
             Worker::spawn(event_loop->thread_name, [event_loop, &result = loop_results[i]]() {
-                result = event_loop->event_loop();
+                // fuser: the loop thread allocates its own receive buffer
+                // (FuseReadBuf::new(); Rust's allocator has no per-thread arena
+                // to create). The 16 MiB comes from the pool loop, which wired
+                // it on this thread before the thread existed (Session::run):
+                // channel.rs' Arc piece, one fcntl per worker.
+                FuseReadBuf buffer_holder(std::move(event_loop->read_buf));
+                result = event_loop->event_loop(buffer_holder);
             });
         if (trace_spawn) {
             const auto now = std::chrono::steady_clock::now();
-            const auto at = std::chrono::duration_cast<std::chrono::microseconds>(now - spawn_start);
+            const auto at =
+                std::chrono::duration_cast<std::chrono::microseconds>(now - spawn_start);
             const auto cost =
                 std::chrono::duration_cast<std::chrono::microseconds>(now - create_start);
             LOG_INFO("spawn worker={} at_us={} create_us={}", i, at.count(), cost.count());
@@ -690,12 +722,12 @@ std::expected<void, std::string> SessionUnmounter::unmount() {
 }
 
 // fuser session.rs 520-552: SessionEventLoop::event_loop.
-std::expected<void, std::string> SessionEventLoop::event_loop() {
-    // Buffer for receiving requests from the kernel. Only one is allocated and
-    // it is reused immediately after dispatching to conserve memory and
-    // allocations.
-    FuseReadBuf buffer_holder;
-    std::span<uint8_t> buffer = buffer_holder.as_mut();
+std::expected<void, std::string> SessionEventLoop::event_loop(FuseReadBuf &owned) {
+    // Buffer for receiving requests from the kernel. Only one is allocated (by
+    // the pool loop, see Session::run) and it is reused immediately after
+    // dispatching to conserve memory and allocations. fuser: FuseReadBuf::new()
+    // in this thread.
+    std::span<uint8_t> buffer = owned.as_mut();
     for (;;) {
         // Read the next request from the given channel to kernel driver.
         // The kernel driver makes sure that we get exactly one request per read.
