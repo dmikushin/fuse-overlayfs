@@ -351,8 +351,8 @@ public:
     // Everything a worker needs, placed by the POOL LOOP in its own storage
     // (see Session::run). The one thing the worker does make for itself is its
     // receive buffer, as in fuser (read_buf.rs: FuseReadBuf::new() is the
-    // first statement of event_loop) -- see FuseReadBuf for why that allocation
-    // must be a mapping and not operator new.
+    // first statement of event_loop) -- see FuseReadBuf: jemalloc is the
+    // allocator, and 16 MiB from it is a plain operator new.
     struct Startup {
         std::string name;
         Channel ch;
@@ -423,16 +423,17 @@ private:
 // fuser session.rs 237-330: Session::run.
 std::expected<void, std::string> Session::run() {
     // Nothing below touches the allocator per worker: the receive buffers are
-    // mappings made by the workers themselves (FuseReadBuf). That is what keeps
-    // this loop flat. Measured on aaf71f6 (which allocated them here, with
-    // operator new): `spawn worker=N ... alloc_us=` was 8 us for two of every
-    // three buffers and 400-490 us for the third -- glibc serves 16 MiB chunks
-    // from the pool thread's arena heap, a 64 MiB heap holds three of them, and
-    // each new heap is an mmap of 128 MiB PROT_NONE plus the mprotect of the
-    // fresh 16.6 MiB window -- so the pool loop itself spent ~4.6 ms in malloc
-    // and finished 9.3-11.4 ms after exec, where the Rust oracle finishes at
-    // 4.0-4.3 ms. The 0.42 ms "gap after every third create" this loop used to
-    // show was that malloc, not the create (create_us stayed 30-60 us).
+    // allocated by the workers themselves (FuseReadBuf, in Worker::run), as in
+    // fuser, and jemalloc serves 16 MiB without a detour through a thread
+    // arena. Under aaf71f6, where glibc malloc met this loop, neither the
+    // placement nor the allocator was free: allocating each buffer HERE was
+    // measured with `spawn worker=N ... alloc_us=`: 8 us for two of every three
+    // buffers and 400-490 us for the third -- glibc serves 16 MiB chunks from
+    // the pool thread's arena heap, a 64 MiB heap holds three of them, and each
+    // new heap is an mmap of 128 MiB PROT_NONE plus the mprotect of the fresh
+    // 16.6 MiB window -- so the loop spent ~4.6 ms in malloc and the pool
+    // finished 9.3-11.4 ms after exec against the Rust oracle's 4.0-4.3 ms.
+    // (perf.md section 1 is the full measurement.)
 
     // `let Session { filesystem, ch, mount: _do_not_umount_yet, allowed,
     // session_owner, proto_version: _, config } = self;` -- the fields stay in
@@ -727,7 +728,7 @@ std::expected<void, std::string> SessionUnmounter::unmount() {
 // fuser session.rs 520-552: SessionEventLoop::event_loop.
 std::expected<void, std::string> SessionEventLoop::event_loop() {
     // Buffer for receiving requests from the kernel. Only one is allocated (by
-    // the pool loop, see Session::run) and it is reused immediately after
+    // this thread, see Worker::run) and it is reused immediately after
     // dispatching to conserve memory and allocations. fuser: FuseReadBuf::new()
     // in this thread.
     std::span<uint8_t> buffer = read_buf.as_mut();
