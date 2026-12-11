@@ -345,7 +345,7 @@ struct OverlayInner {
     NodeId root_id;
     int workdir_fd;
     bool ino_passthrough;
-    OverflowIds overflow;
+    mapping::OverflowIds overflow;
     uint64_t wd_counter;
     bool can_mknod;
     /// fsync copied-up files before they become visible (`config.fsync`).
