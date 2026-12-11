@@ -51,6 +51,10 @@
 #endif
 
 struct fuse_session;
+struct fuse_req;
+// libfuse3: fuse_req_t (fuse_lowlevel.h); declared here so that the header does
+// not need <fuse_lowlevel.h>.
+using fuse_req_t = struct fuse_req *;
 
 namespace ovl::fuse {
 
@@ -169,12 +173,16 @@ struct TimeOrNow {
     TimeOrNow(NowTag) {}                               // NOLINT, the same value
     TimeOrNow(std::chrono::system_clock::time_point t) // NOLINT: SpecificTime(t)
         : kind_(Kind::SpecificTime), time_(t) {}
+    // fuser: TimeOrNow::SpecificTime(t), spelled TimeOrNow{TimeOrNow::SpecificTime, t}
+    TimeOrNow(NowTag, std::chrono::system_clock::time_point t)
+        : kind_(Kind::SpecificTime), time_(t) {}
 
     bool is_now() const { return kind_ == Kind::Now; }
     std::chrono::system_clock::time_point time() const { return time_; }
 
     static const TimeOrNow Now;
-    static constexpr NowTag SpecificTime = NowTag{};
+    // fuser: TimeOrNow::SpecificTime(t), the constructor selector.
+    static const NowTag SpecificTime;
 
 private:
     enum class Kind { SpecificTime, Now };
@@ -301,8 +309,10 @@ public:
         bits_ &= other.bits_;
         return *this;
     }
-    static const IoctlFlags FUSE_IOCTL_COMPAT, FUSE_IOCTL_UNRESTRICTED, FUSE_IOCTL_RETRY,
-        FUSE_IOCTL_32BIT, FUSE_IOCTL_DIR, FUSE_IOCTL_COMPAT_X32;
+    // C++ deviation: <linux/fuse.h> and <fuse3/fuse_common.h> define these as
+    // macros, so every name carries the trailing underscore like Errno.
+    static const IoctlFlags FUSE_IOCTL_COMPAT_, FUSE_IOCTL_UNRESTRICTED_, FUSE_IOCTL_RETRY_,
+        FUSE_IOCTL_32BIT_, FUSE_IOCTL_DIR_, FUSE_IOCTL_COMPAT_X32_;
 
 private:
     uint32_t bits_ = 0;
@@ -395,7 +405,9 @@ private:
 };
 OVL_FUSE_FLAGS_OPERATORS(AccessFlags, uint32_t)
 
-// fuser: InitFlags (ll/flags/init_flags.rs), u64. macOS-only names
+// fuser: InitFlags (ll/flags/init_flags.rs), u64. C++ deviation: <linux/fuse.h>
+// defines every FUSE_* capability as a macro, so each constant carries the
+// trailing underscore (InitFlags::FUSE_DONT_MASK_). macOS-only names
 // (FUSE_ALLOCATE etc.) are not defined: this port is Linux.
 class InitFlags {
 public:
@@ -414,17 +426,7 @@ public:
         bits_ &= other.bits_;
         return *this;
     }
-    static const InitFlags FUSE_ASYNC_READ, FUSE_POSIX_LOCKS, FUSE_FILE_OPS, FUSE_ATOMIC_O_TRUNC,
-        FUSE_EXPORT_SUPPORT, FUSE_BIG_WRITES, FUSE_DONT_MASK, FUSE_SPLICE_WRITE, FUSE_SPLICE_MOVE,
-        FUSE_SPLICE_READ, FUSE_FLOCK_LOCKS, FUSE_HAS_IOCTL_DIR, FUSE_AUTO_INVAL_DATA,
-        FUSE_DO_READDIRPLUS, FUSE_READDIRPLUS_AUTO, FUSE_ASYNC_DIO, FUSE_WRITEBACK_CACHE,
-        FUSE_NO_OPEN_SUPPORT, FUSE_PARALLEL_DIROPS, FUSE_HANDLE_KILLPRIV, FUSE_POSIX_ACL,
-        FUSE_ABORT_ERROR, FUSE_MAX_PAGES, FUSE_CACHE_SYMLINKS, FUSE_NO_OPENDIR_SUPPORT,
-        FUSE_EXPLICIT_INVAL_DATA, FUSE_MAP_ALIGNMENT, FUSE_SUBMOUNTS, FUSE_HANDLE_KILLPRIV_V2,
-        FUSE_SETXATTR_EXT, FUSE_INIT_EXT, FUSE_INIT_RESERVED, FUSE_SECURITY_CTX, FUSE_HAS_INODE_DAX,
-        FUSE_CREATE_SUPP_GROUP, FUSE_HAS_EXPIRE_ONLY, FUSE_DIRECT_IO_ALLOW_MMAP, FUSE_PASSTHROUGH,
-        FUSE_NO_EXPORT_SUPPORT, FUSE_HAS_RESEND, FUSE_ALLOW_IDMAP, FUSE_OVER_IO_URING,
-        FUSE_REQUEST_TIMEOUT;
+    static const InitFlags FUSE_ASYNC_READ_, FUSE_POSIX_LOCKS_, FUSE_FILE_OPS_, FUSE_ATOMIC_O_TRUNC_, FUSE_EXPORT_SUPPORT_, FUSE_BIG_WRITES_, FUSE_DONT_MASK_, FUSE_SPLICE_WRITE_, FUSE_SPLICE_MOVE_, FUSE_SPLICE_READ_, FUSE_FLOCK_LOCKS_, FUSE_HAS_IOCTL_DIR_, FUSE_AUTO_INVAL_DATA_, FUSE_DO_READDIRPLUS_, FUSE_READDIRPLUS_AUTO_, FUSE_ASYNC_DIO_, FUSE_WRITEBACK_CACHE_, FUSE_NO_OPEN_SUPPORT_, FUSE_PARALLEL_DIROPS_, FUSE_HANDLE_KILLPRIV_, FUSE_POSIX_ACL_, FUSE_ABORT_ERROR_, FUSE_MAX_PAGES_, FUSE_CACHE_SYMLINKS_, FUSE_NO_OPENDIR_SUPPORT_, FUSE_EXPLICIT_INVAL_DATA_, FUSE_MAP_ALIGNMENT_, FUSE_SUBMOUNTS_, FUSE_HANDLE_KILLPRIV_V2_, FUSE_SETXATTR_EXT_, FUSE_INIT_EXT_, FUSE_INIT_RESERVED_, FUSE_SECURITY_CTX_, FUSE_HAS_INODE_DAX_, FUSE_CREATE_SUPP_GROUP_, FUSE_HAS_EXPIRE_ONLY_, FUSE_DIRECT_IO_ALLOW_MMAP_, FUSE_PASSTHROUGH_, FUSE_NO_EXPORT_SUPPORT_, FUSE_HAS_RESEND_, FUSE_ALLOW_IDMAP_, FUSE_OVER_IO_URING_, FUSE_REQUEST_TIMEOUT_;
 
 private:
     uint64_t bits_ = 0;
@@ -576,6 +578,11 @@ private:
     uint32_t pid_ = 0;
 };
 
+// The request context the reply objects read after the fuse_req_t they hold:
+// the readdir reply buffer size (fuse_readdir's `size`), which fuser's reply
+// objects take as a constructor argument. Defined in fuse.cpp.
+struct RequestScope;
+
 // ---------------------------------------------------------------------------
 // Replies (fuser: reply.rs)
 // ---------------------------------------------------------------------------
@@ -594,8 +601,7 @@ private:
 class BackingId {
 public:
     BackingId() = default;
-    BackingId(fuse_session *se, int kernel_fd, int backing_id, int target_fd)
-        : se_(se), kernel_fd_(kernel_fd), backing_id_(backing_id), target_fd_(target_fd) {}
+    BackingId(int backing_id, int target_fd) : backing_id_(backing_id), target_fd_(target_fd) {}
     BackingId(BackingId &&other) noexcept;
     BackingId &operator=(BackingId &&other) noexcept;
     BackingId(const BackingId &) = delete;
@@ -605,9 +611,14 @@ public:
     // fuser: BackingId::backing_id, the value written into fuse_open_out.
     int backing_id() const { return backing_id_; }
 
+    // fuser: BackingId::create (passthrough.rs), used by the reply objects:
+    // registers FD with the kernel through the request's /dev/fuse connection
+    // (libfuse3: fuse_passthrough_open(req, fd)). Err: the text of the failing
+    // ioctl, as fuser's io::Error Displays it.
+    static std::expected<BackingId, std::string> create(fuse_req_t req, int fd);
+
 private:
-    fuse_session *se_ = nullptr;
-    int kernel_fd_ = -1;
+    void release();
     int backing_id_ = -1;
     // C++ deviation: fuser's FUSE_DEV_IOC_BACKING_OPEN keeps the target fd in
     // the kernel and the daemon keeps it open; fuse_passthrough_open does not
@@ -615,7 +626,7 @@ private:
     int target_fd_ = -1;
 };
 
-class ReplyCore; // fuse.cpp: one fuse_req_t, answered once
+class ReplyCore;  // fuse.cpp: one fuse_req_t, answered once
 
 #define OVL_FUSE_REPLY_TYPES(X)                                                                    \
     X(ReplyEmpty)                                                                                  \
@@ -635,7 +646,7 @@ class ReplyCore; // fuse.cpp: one fuse_req_t, answered once
 // fuser: ReplyEmpty
 class ReplyEmpty {
 public:
-    explicit ReplyEmpty(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyEmpty(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyEmpty(ReplyEmpty &&) noexcept = default;
     ReplyEmpty &operator=(ReplyEmpty &&) noexcept = default;
     ReplyEmpty(const ReplyEmpty &) = delete;
@@ -655,7 +666,7 @@ protected:
 // fuser: ReplyData
 class ReplyData {
 public:
-    explicit ReplyData(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyData(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyData(ReplyData &&) noexcept = default;
     ReplyData &operator=(ReplyData &&) noexcept = default;
     ReplyData(const ReplyData &) = delete;
@@ -676,7 +687,7 @@ private:
 // fuser: ReplyEntry
 class ReplyEntry {
 public:
-    explicit ReplyEntry(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyEntry(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyEntry(ReplyEntry &&) noexcept = default;
     ReplyEntry &operator=(ReplyEntry &&) noexcept = default;
     ReplyEntry(const ReplyEntry &) = delete;
@@ -696,7 +707,7 @@ private:
 // fuser: ReplyAttr
 class ReplyAttr {
 public:
-    explicit ReplyAttr(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyAttr(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyAttr(ReplyAttr &&) noexcept = default;
     ReplyAttr &operator=(ReplyAttr &&) noexcept = default;
     ReplyAttr(const ReplyAttr &) = delete;
@@ -715,7 +726,7 @@ private:
 // fuser: ReplyOpen
 class ReplyOpen {
 public:
-    explicit ReplyOpen(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyOpen(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyOpen(ReplyOpen &&) noexcept = default;
     ReplyOpen &operator=(ReplyOpen &&) noexcept = default;
     ReplyOpen(const ReplyOpen &) = delete;
@@ -741,7 +752,7 @@ private:
 // fuser: ReplyWrite
 class ReplyWrite {
 public:
-    explicit ReplyWrite(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyWrite(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyWrite(ReplyWrite &&) noexcept = default;
     ReplyWrite &operator=(ReplyWrite &&) noexcept = default;
     ReplyWrite(const ReplyWrite &) = delete;
@@ -760,7 +771,7 @@ private:
 // fuser: ReplyStatfs
 class ReplyStatfs {
 public:
-    explicit ReplyStatfs(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyStatfs(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyStatfs(ReplyStatfs &&) noexcept = default;
     ReplyStatfs &operator=(ReplyStatfs &&) noexcept = default;
     ReplyStatfs(const ReplyStatfs &) = delete;
@@ -781,7 +792,7 @@ private:
 // fuser: ReplyCreate
 class ReplyCreate {
 public:
-    explicit ReplyCreate(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyCreate(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyCreate(ReplyCreate &&) noexcept = default;
     ReplyCreate &operator=(ReplyCreate &&) noexcept = default;
     ReplyCreate(const ReplyCreate &) = delete;
@@ -806,7 +817,7 @@ private:
 // fuser: ReplyIoctl
 class ReplyIoctl {
 public:
-    explicit ReplyIoctl(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyIoctl(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyIoctl(ReplyIoctl &&) noexcept = default;
     ReplyIoctl &operator=(ReplyIoctl &&) noexcept = default;
     ReplyIoctl(const ReplyIoctl &) = delete;
@@ -827,7 +838,7 @@ private:
 // fuser: ReplyLseek
 class ReplyLseek {
 public:
-    explicit ReplyLseek(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyLseek(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyLseek(ReplyLseek &&) noexcept = default;
     ReplyLseek &operator=(ReplyLseek &&) noexcept = default;
     ReplyLseek(const ReplyLseek &) = delete;
@@ -846,7 +857,7 @@ private:
 // fuser: ReplyXattr
 class ReplyXattr {
 public:
-    explicit ReplyXattr(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyXattr(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyXattr(ReplyXattr &&) noexcept = default;
     ReplyXattr &operator=(ReplyXattr &&) noexcept = default;
     ReplyXattr(const ReplyXattr &) = delete;
@@ -870,7 +881,7 @@ private:
 // DirEntList)
 class ReplyDirectory : public ReplyEmpty {
 public:
-    ReplyDirectory(std::shared_ptr<ReplyCore> core, size_t size);
+    ReplyDirectory(std::shared_ptr<ReplyCore> core, const RequestScope *scope);
     ReplyDirectory(ReplyDirectory &&) noexcept;
     ReplyDirectory &operator=(ReplyDirectory &&) noexcept;
     ReplyDirectory(const ReplyDirectory &) = delete;
@@ -885,20 +896,14 @@ public:
     // Reply to a request with the given error code (ReplyEmpty::error)
 
 private:
-    struct Ent {
-        uint64_t ino;
-        uint64_t offset;
-        FileType kind;
-        std::string name;
-    };
-    std::vector<Ent> entries_;
-    size_t size_;
+    struct State; // fuse.cpp: the entries added so far
+    std::unique_ptr<State> state_;
 };
 
 // fuser: ReplyDirectoryPlus
 class ReplyDirectoryPlus : public ReplyEmpty {
 public:
-    ReplyDirectoryPlus(std::shared_ptr<ReplyCore> core, size_t size);
+    ReplyDirectoryPlus(std::shared_ptr<ReplyCore> core, const RequestScope *scope);
     ReplyDirectoryPlus(ReplyDirectoryPlus &&) noexcept;
     ReplyDirectoryPlus &operator=(ReplyDirectoryPlus &&) noexcept;
     ReplyDirectoryPlus(const ReplyDirectoryPlus &) = delete;
@@ -915,16 +920,8 @@ public:
     // Reply to a request with the given error code (ReplyEmpty::error)
 
 private:
-    struct Ent {
-        INodeNo ino;
-        uint64_t offset;
-        std::string name;
-        Duration ttl;
-        FileAttr attr;
-        Generation generation;
-    };
-    std::vector<Ent> entries_;
-    size_t size_;
+    struct State; // fuse.cpp: the entries added so far
+    std::unique_ptr<State> state_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1180,7 +1177,16 @@ public:
 // Session and BackgroundSession (fuser: session.rs)
 // ---------------------------------------------------------------------------
 
-class BackgroundSession;
+struct SessionImpl;      // fuse_session.cpp: the mounted session behind Session
+class BackgroundSession; // defined below, returned by Session::spawn()
+// fuse.cpp's per-session adapter state, which fuse_session.cpp builds for the
+// session: its fuse_lowlevel_ops, filesystem and ACL. The returned handle
+// owns the state and the session keeps it for the whole loop.
+std::shared_ptr<void> adapter_state_new(Filesystem *fs, SessionACL acl);
+// The fuse_lowlevel_ops of the state (a struct fuse_lowlevel_ops*).
+const void *adapter_lowlevel_ops(const void *state);
+size_t adapter_lowlevel_ops_size();
+void adapter_session_set(void *state, struct fuse_session *se);
 
 // fuser: pub struct Session<FS>: a mounted filesystem and its event loop.
 // The adapter owns the Filesystem for the whole session (fuser keeps it inside
@@ -1191,8 +1197,8 @@ public:
     // the INIT reply. Err: the message main.rs logs after "mount failed: ".
     static std::expected<Session, std::string> new_(Filesystem &fs, std::string_view mountpoint,
                                                     const Config &config);
-    // The same under fuser's name (open is a companion, since `new` cannot be
-    // overloaded with an operator in C++; main.rs uses new_).
+    // The same under fuser's name (a C++ `new` operator cannot be a function
+    // name; main.rs uses new_).
     static std::expected<Session, std::string> open(Filesystem &fs, std::string_view mountpoint,
                                                     const Config &config) {
         return new_(fs, mountpoint, config);
@@ -1202,6 +1208,7 @@ public:
     Session &operator=(Session &&other) noexcept;
     Session(const Session &) = delete;
     Session &operator=(const Session &) = delete;
+    // fuser's UmountOnDrop: a session that was not spawned unmounts on drop.
     ~Session();
 
     // fuser: Session::notifier
@@ -1217,19 +1224,17 @@ public:
 
     // fuser's config.n_threads.unwrap_or(1)
     size_t n_threads() const;
-    // The paths and ACL the loop needs after the Session itself is gone
-    // (spawn moves the session into the loop thread).
-    std::string_view mountpoint() const;
 
 private:
+    friend struct SessionImpl;
     Session();
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<SessionImpl> impl_;
+    bool spawned_ = false;
 };
 
 // fuser: pub struct BackgroundSession: `pub guard: JoinHandle<...>` plus the
 // mount. main.rs reads `bg.guard` and calls `bg.guard.join()`; here `guard` is
-// a value whose join() waits for the loop thread and returns fuser's
+// a shared value whose join() waits for the loop thread and returns fuser's
 // io::Result<()> as expected<void, std::string>.
 class BackgroundSession {
 public:
@@ -1257,172 +1262,23 @@ private:
     Notifier notifier_;
 };
 
-// Out-of-line definitions of the named flag constants (declared static const in
-// the classes above, so that each is one complete object; fuser: `const NAME =
-// ...` inside bitflags!).
-const inline FopenFlags FopenFlags::FOPEN_DIRECT_IO{1U << 0};
-const inline FopenFlags FopenFlags::FOPEN_KEEP_CACHE{1U << 1};
-const inline FopenFlags FopenFlags::FOPEN_NONSEEKABLE{1U << 2};
-const inline FopenFlags FopenFlags::FOPEN_CACHE_DIR{1U << 3};
-const inline FopenFlags FopenFlags::FOPEN_STREAM{1U << 4};
-const inline FopenFlags FopenFlags::FOPEN_NOFLUSH{1U << 5};
-const inline FopenFlags FopenFlags::FOPEN_PARALLEL_DIRECT_WRITES{1U << 6};
-const inline FopenFlags FopenFlags::FOPEN_PASSTHROUGH{1U << 7};
 
-const inline WriteFlags WriteFlags::FUSE_WRITE_CACHE{1U << 0};
-const inline WriteFlags WriteFlags::FUSE_WRITE_LOCKOWNER{1U << 1};
-const inline WriteFlags WriteFlags::FUSE_WRITE_KILL_SUIDGID{1U << 2};
-
-const inline IoctlFlags IoctlFlags::FUSE_IOCTL_COMPAT{1U << 0};
-const inline IoctlFlags IoctlFlags::FUSE_IOCTL_UNRESTRICTED{1U << 1};
-const inline IoctlFlags IoctlFlags::FUSE_IOCTL_RETRY{1U << 2};
-const inline IoctlFlags IoctlFlags::FUSE_IOCTL_32BIT{1U << 3};
-const inline IoctlFlags IoctlFlags::FUSE_IOCTL_DIR{1U << 4};
-const inline IoctlFlags IoctlFlags::FUSE_IOCTL_COMPAT_X32{1U << 5};
-
-const inline RenameFlags RenameFlags::RENAME_NOREPLACE_{1U << 0};
-const inline RenameFlags RenameFlags::RENAME_EXCHANGE_{1U << 1};
-const inline RenameFlags RenameFlags::RENAME_WHITEOUT_{1U << 2};
-
-const inline AccessFlags AccessFlags::F_OK_{0};
-const inline AccessFlags AccessFlags::X_OK_{1};
-const inline AccessFlags AccessFlags::W_OK_{2};
-const inline AccessFlags AccessFlags::R_OK_{4};
-
-const inline InitFlags InitFlags::FUSE_ASYNC_READ{1ULL << 0};
-const inline InitFlags InitFlags::FUSE_POSIX_LOCKS{1ULL << 1};
-const inline InitFlags InitFlags::FUSE_FILE_OPS{1ULL << 2};
-const inline InitFlags InitFlags::FUSE_ATOMIC_O_TRUNC{1ULL << 3};
-const inline InitFlags InitFlags::FUSE_EXPORT_SUPPORT{1ULL << 4};
-const inline InitFlags InitFlags::FUSE_BIG_WRITES{1ULL << 5};
-const inline InitFlags InitFlags::FUSE_DONT_MASK{1ULL << 6};
-const inline InitFlags InitFlags::FUSE_SPLICE_WRITE{1ULL << 7};
-const inline InitFlags InitFlags::FUSE_SPLICE_MOVE{1ULL << 8};
-const inline InitFlags InitFlags::FUSE_SPLICE_READ{1ULL << 9};
-const inline InitFlags InitFlags::FUSE_FLOCK_LOCKS{1ULL << 10};
-const inline InitFlags InitFlags::FUSE_HAS_IOCTL_DIR{1ULL << 11};
-const inline InitFlags InitFlags::FUSE_AUTO_INVAL_DATA{1ULL << 12};
-const inline InitFlags InitFlags::FUSE_DO_READDIRPLUS{1ULL << 13};
-const inline InitFlags InitFlags::FUSE_READDIRPLUS_AUTO{1ULL << 14};
-const inline InitFlags InitFlags::FUSE_ASYNC_DIO{1ULL << 15};
-const inline InitFlags InitFlags::FUSE_WRITEBACK_CACHE{1ULL << 16};
-const inline InitFlags InitFlags::FUSE_NO_OPEN_SUPPORT{1ULL << 17};
-const inline InitFlags InitFlags::FUSE_PARALLEL_DIROPS{1ULL << 18};
-const inline InitFlags InitFlags::FUSE_HANDLE_KILLPRIV{1ULL << 19};
-const inline InitFlags InitFlags::FUSE_POSIX_ACL{1ULL << 20};
-const inline InitFlags InitFlags::FUSE_ABORT_ERROR{1ULL << 21};
-const inline InitFlags InitFlags::FUSE_MAX_PAGES{1ULL << 22};
-const inline InitFlags InitFlags::FUSE_CACHE_SYMLINKS{1ULL << 23};
-const inline InitFlags InitFlags::FUSE_NO_OPENDIR_SUPPORT{1ULL << 24};
-const inline InitFlags InitFlags::FUSE_EXPLICIT_INVAL_DATA{1ULL << 25};
-const inline InitFlags InitFlags::FUSE_MAP_ALIGNMENT{1ULL << 26};
-const inline InitFlags InitFlags::FUSE_SUBMOUNTS{1ULL << 27};
-const inline InitFlags InitFlags::FUSE_HANDLE_KILLPRIV_V2{1ULL << 28};
-const inline InitFlags InitFlags::FUSE_SETXATTR_EXT{1ULL << 29};
-const inline InitFlags InitFlags::FUSE_INIT_EXT{1ULL << 30};
-const inline InitFlags InitFlags::FUSE_INIT_RESERVED{1ULL << 31};
-const inline InitFlags InitFlags::FUSE_SECURITY_CTX{1ULL << 32};
-const inline InitFlags InitFlags::FUSE_HAS_INODE_DAX{1ULL << 33};
-const inline InitFlags InitFlags::FUSE_CREATE_SUPP_GROUP{1ULL << 34};
-const inline InitFlags InitFlags::FUSE_HAS_EXPIRE_ONLY{1ULL << 35};
-const inline InitFlags InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP{1ULL << 36};
-const inline InitFlags InitFlags::FUSE_PASSTHROUGH{1ULL << 37};
-const inline InitFlags InitFlags::FUSE_NO_EXPORT_SUPPORT{1ULL << 38};
-const inline InitFlags InitFlags::FUSE_HAS_RESEND{1ULL << 39};
-const inline InitFlags InitFlags::FUSE_ALLOW_IDMAP{1ULL << 40};
-const inline InitFlags InitFlags::FUSE_OVER_IO_URING{1ULL << 41};
-const inline InitFlags InitFlags::FUSE_REQUEST_TIMEOUT{1ULL << 42};
-
-// Out-of-line definitions of the Errno constants. C++ deviation: glibc defines
-// EPERM & co. as macros (<errno.h>), a macro cannot be a class member, so each
-// constant carries a trailing underscore: Errno::ENOENT_ (fuser: Errno::ENOENT).
-const inline Errno Errno::EPERM_{EPERM};                     // errno EPERM
-const inline Errno Errno::ENOENT_{ENOENT};                   // errno ENOENT
-const inline Errno Errno::ESRCH_{ESRCH};                     // errno ESRCH
-const inline Errno Errno::EINTR_{EINTR};                     // errno EINTR
-const inline Errno Errno::EIO_{EIO};                         // errno EIO
-const inline Errno Errno::ENXIO_{ENXIO};                     // errno ENXIO
-const inline Errno Errno::E2BIG_{E2BIG};                     // errno E2BIG
-const inline Errno Errno::ENOEXEC_{ENOEXEC};                 // errno ENOEXEC
-const inline Errno Errno::EBADF_{EBADF};                     // errno EBADF
-const inline Errno Errno::ECHILD_{ECHILD};                   // errno ECHILD
-const inline Errno Errno::EAGAIN_{EAGAIN};                   // errno EAGAIN
-const inline Errno Errno::ENOMEM_{ENOMEM};                   // errno ENOMEM
-const inline Errno Errno::EACCES_{EACCES};                   // errno EACCES
-const inline Errno Errno::EFAULT_{EFAULT};                   // errno EFAULT
-const inline Errno Errno::ENOTBLK_{ENOTBLK};                 // errno ENOTBLK
-const inline Errno Errno::EBUSY_{EBUSY};                     // errno EBUSY
-const inline Errno Errno::EEXIST_{EEXIST};                   // errno EEXIST
-const inline Errno Errno::EXDEV_{EXDEV};                     // errno EXDEV
-const inline Errno Errno::ENODEV_{ENODEV};                   // errno ENODEV
-const inline Errno Errno::ENOTDIR_{ENOTDIR};                 // errno ENOTDIR
-const inline Errno Errno::EISDIR_{EISDIR};                   // errno EISDIR
-const inline Errno Errno::EINVAL_{EINVAL};                   // errno EINVAL
-const inline Errno Errno::ENFILE_{ENFILE};                   // errno ENFILE
-const inline Errno Errno::EMFILE_{EMFILE};                   // errno EMFILE
-const inline Errno Errno::ENOTTY_{ENOTTY};                   // errno ENOTTY
-const inline Errno Errno::ETXTBSY_{ETXTBSY};                 // errno ETXTBSY
-const inline Errno Errno::EFBIG_{EFBIG};                     // errno EFBIG
-const inline Errno Errno::ENOSPC_{ENOSPC};                   // errno ENOSPC
-const inline Errno Errno::ESPIPE_{ESPIPE};                   // errno ESPIPE
-const inline Errno Errno::EROFS_{EROFS};                     // errno EROFS
-const inline Errno Errno::EMLINK_{EMLINK};                   // errno EMLINK
-const inline Errno Errno::EPIPE_{EPIPE};                     // errno EPIPE
-const inline Errno Errno::EDOM_{EDOM};                       // errno EDOM
-const inline Errno Errno::ERANGE_{ERANGE};                   // errno ERANGE
-const inline Errno Errno::EDEADLK_{EDEADLK};                 // errno EDEADLK
-const inline Errno Errno::ENAMETOOLONG_{ENAMETOOLONG};       // errno ENAMETOOLONG
-const inline Errno Errno::ENOLCK_{ENOLCK};                   // errno ENOLCK
-const inline Errno Errno::ENOSYS_{ENOSYS};                   // errno ENOSYS
-const inline Errno Errno::ENOTEMPTY_{ENOTEMPTY};             // errno ENOTEMPTY
-const inline Errno Errno::ELOOP_{ELOOP};                     // errno ELOOP
-const inline Errno Errno::EWOULDBLOCK_{EWOULDBLOCK};         // errno EWOULDBLOCK
-const inline Errno Errno::ENOMSG_{ENOMSG};                   // errno ENOMSG
-const inline Errno Errno::EIDRM_{EIDRM};                     // errno EIDRM
-const inline Errno Errno::EREMOTE_{EREMOTE};                 // errno EREMOTE
-const inline Errno Errno::ENOLINK_{ENOLINK};                 // errno ENOLINK
-const inline Errno Errno::EPROTO_{EPROTO};                   // errno EPROTO
-const inline Errno Errno::EMULTIHOP_{EMULTIHOP};             // errno EMULTIHOP
-const inline Errno Errno::EBADMSG_{EBADMSG};                 // errno EBADMSG
-const inline Errno Errno::EOVERFLOW_{EOVERFLOW};             // errno EOVERFLOW
-const inline Errno Errno::EILSEQ_{EILSEQ};                   // errno EILSEQ
-const inline Errno Errno::EUSERS_{EUSERS};                   // errno EUSERS
-const inline Errno Errno::ENOTSOCK_{ENOTSOCK};               // errno ENOTSOCK
-const inline Errno Errno::EDESTADDRREQ_{EDESTADDRREQ};       // errno EDESTADDRREQ
-const inline Errno Errno::EMSGSIZE_{EMSGSIZE};               // errno EMSGSIZE
-const inline Errno Errno::EPROTOTYPE_{EPROTOTYPE};           // errno EPROTOTYPE
-const inline Errno Errno::ENOPROTOOPT_{ENOPROTOOPT};         // errno ENOPROTOOPT
-const inline Errno Errno::EPROTONOSUPPORT_{EPROTONOSUPPORT}; // errno EPROTONOSUPPORT
-const inline Errno Errno::ESOCKTNOSUPPORT_{ESOCKTNOSUPPORT}; // errno ESOCKTNOSUPPORT
-const inline Errno Errno::EOPNOTSUPP_{EOPNOTSUPP};           // errno EOPNOTSUPP
-const inline Errno Errno::EPFNOSUPPORT_{EPFNOSUPPORT};       // errno EPFNOSUPPORT
-const inline Errno Errno::EAFNOSUPPORT_{EAFNOSUPPORT};       // errno EAFNOSUPPORT
-const inline Errno Errno::EADDRINUSE_{EADDRINUSE};           // errno EADDRINUSE
-const inline Errno Errno::EADDRNOTAVAIL_{EADDRNOTAVAIL};     // errno EADDRNOTAVAIL
-const inline Errno Errno::ENETDOWN_{ENETDOWN};               // errno ENETDOWN
-const inline Errno Errno::ENETUNREACH_{ENETUNREACH};         // errno ENETUNREACH
-const inline Errno Errno::ENETRESET_{ENETRESET};             // errno ENETRESET
-const inline Errno Errno::ECONNABORTED_{ECONNABORTED};       // errno ECONNABORTED
-const inline Errno Errno::ECONNRESET_{ECONNRESET};           // errno ECONNRESET
-const inline Errno Errno::ENOBUFS_{ENOBUFS};                 // errno ENOBUFS
-const inline Errno Errno::EISCONN_{EISCONN};                 // errno EISCONN
-const inline Errno Errno::ENOTCONN_{ENOTCONN};               // errno ENOTCONN
-const inline Errno Errno::ESHUTDOWN_{ESHUTDOWN};             // errno ESHUTDOWN
-const inline Errno Errno::ETOOMANYREFS_{ETOOMANYREFS};       // errno ETOOMANYREFS
-const inline Errno Errno::ETIMEDOUT_{ETIMEDOUT};             // errno ETIMEDOUT
-const inline Errno Errno::ECONNREFUSED_{ECONNREFUSED};       // errno ECONNREFUSED
-const inline Errno Errno::EHOSTDOWN_{EHOSTDOWN};             // errno EHOSTDOWN
-const inline Errno Errno::EHOSTUNREACH_{EHOSTUNREACH};       // errno EHOSTUNREACH
-const inline Errno Errno::EALREADY_{EALREADY};               // errno EALREADY
-const inline Errno Errno::EINPROGRESS_{EINPROGRESS};         // errno EINPROGRESS
-const inline Errno Errno::ESTALE_{ESTALE};                   // errno ESTALE
-const inline Errno Errno::EDQUOT_{EDQUOT};                   // errno EDQUOT
-const inline Errno Errno::ECANCELED_{ECANCELED};             // errno ECANCELED
-const inline Errno Errno::EOWNERDEAD_{EOWNERDEAD};           // errno EOWNERDEAD
-const inline Errno Errno::ENOTRECOVERABLE_{ENOTRECOVERABLE}; // errno ENOTRECOVERABLE
-const inline Errno Errno::ENOTSUP_{ENOTSUP};                 // errno ENOTSUP
-const inline Errno Errno::ENODATA_{ENODATA};                 // errno ENODATA
-const inline Errno Errno::NO_XATTR_{ENODATA};                // errno ENODATA
+// The parameterless mount options (fuser: the enumerators of MountOption).
+const inline MountOption MountOption::AutoUnmount{MountOption::Kind::AutoUnmount};
+const inline MountOption MountOption::DefaultPermissions{MountOption::Kind::DefaultPermissions};
+const inline MountOption MountOption::Dev{MountOption::Kind::Dev};
+const inline MountOption MountOption::NoDev{MountOption::Kind::NoDev};
+const inline MountOption MountOption::Suid{MountOption::Kind::Suid};
+const inline MountOption MountOption::NoSuid{MountOption::Kind::NoSuid};
+const inline MountOption MountOption::RO{MountOption::Kind::RO};
+const inline MountOption MountOption::RW{MountOption::Kind::RW};
+const inline MountOption MountOption::Exec{MountOption::Kind::Exec};
+const inline MountOption MountOption::NoExec{MountOption::Kind::NoExec};
+const inline MountOption MountOption::Atime{MountOption::Kind::Atime};
+const inline MountOption MountOption::NoAtime{MountOption::Kind::NoAtime};
+const inline MountOption MountOption::DirSync{MountOption::Kind::DirSync};
+const inline MountOption MountOption::Sync{MountOption::Kind::Sync};
+const inline MountOption MountOption::Async{MountOption::Kind::Async};
 
 } // namespace ovl::fuse
 
