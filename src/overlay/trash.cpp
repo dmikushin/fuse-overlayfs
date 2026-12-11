@@ -326,12 +326,14 @@ static std::optional<std::uint64_t> parse_u64_trimmed(std::string_view s) {
 /// is gone) leaves it entirely.
 void trash_consume_expired(std::string_view trash, TrashEntries& entries) {
     const std::string dir = std::string(trash) + ".expired.d";
-    auto rd = sys::read_dir_names(dir);
+    // C++: std::fs::read_dir().flatten(); stdfs::read_dir skips "." and ".." already, and d_type
+    // is never consulted (DT_UNKNOWN on NFS/FUSE would end the walk), as Rust never consults it.
+    auto rd = sys::stdfs::read_dir(dir);
     if (!rd) {
         return;
     }
-    for (const auto& [name, dtype] : *rd) {
-        (void)dtype;
+    for (const auto& entry : *rd) {
+        const std::string& name = entry.name;
         // Rust: f.file_name().to_string_lossy().starts_with('.').
         if (!name.empty() && name[0] == '.') {
             continue;
