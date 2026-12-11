@@ -30,13 +30,22 @@
 # then the /dev/shm path, because review-lib.sh compares $T against the
 # resolved paths in /proc/mounts).
 #
-# exit status: 0 no test FAILed, 1 at least one test FAILed, 2 the run could not
-# be made (bad usage, or no usable binary: missing, not executable, a shared
-# library missing, or a binary that hangs on --version). A missing binary is
-# never reported as failing tests.
+# exit status: 0 no test FAILed and none timed out, 1 at least one did, 2 the
+# run could not be made (bad usage, or no usable binary: missing, not
+# executable, a shared library missing, or a binary that hangs on --version). A
+# missing binary is never reported as failing tests.
+#
+# A test that runs past --timeout seconds is reported TIMEOUT, not FAIL: its
+# session is killed, the daemons it left (found by its own directory in their
+# command line) are killed, its mounts are unmounted, and the log is kept. A
+# deadlock in the daemon therefore costs one TIMEOUT line, not the run.
 #
 # usage: tests/run-parity.sh [options] <binary>
 #   -j N            parallel tests, 1..16 (default 8)
+#   --timeout N     seconds per test before it is killed (default 240, 0 = no
+#                   timeout); the slowest legitimate test takes ~90 s
+#   --skip PATTERN  do not run tests whose name matches the glob PATTERN
+#                   (repeatable); they are printed as SKIP and not judged
 #   --label NAME    name of this binary's log directory (default: the binary's
 #                   parent directory name, e.g. "oracle", "build")
 #   --ns            run each test in its own user, mount and PID namespace,
@@ -78,6 +87,8 @@ ns=0
 filter=
 binary=
 list_only=0
+timeout=240
+declareskip=()
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -94,6 +105,18 @@ while [ $# -gt 0 ]; do
         ;;
     --label=*) label=${1#--label=}; shift ;;
     --ns) ns=1; shift ;;
+    --timeout)
+        [ $# -ge 2 ] || die "--timeout needs a number of seconds"
+        timeout=$2
+        shift 2
+        ;;
+    --timeout=*) timeout=${1#--timeout=}; shift ;;
+    --skip)
+        [ $# -ge 2 ] || die "--skip needs a pattern"
+        declareskip+=("$2")
+        shift 2
+        ;;
+    --skip=*) declareskip+=("${1#--skip=}"); shift ;;
     -t | --test)
         [ $# -ge 2 ] || die "$1 needs a pattern"
         filter=$2
@@ -112,6 +135,10 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+case $timeout in
+'' | *[!0-9]*) die "--timeout takes a number of seconds (0 disables it), got '$timeout'" ;;
+esac
+
 if [ -z "$NEEDS_ROOT" ]; then
     NEEDS_ROOT=$TESTS_DIR/parity/needs-root.txt
     [ "$ns" = 1 ] && NEEDS_ROOT=$TESTS_DIR/parity/needs-root-ns.txt
@@ -120,6 +147,7 @@ fi
 # The list of tests: every tests/test-*.sh (the helpers unpriv.sh, alpine.sh,
 # fedora-installs.sh and the sourced review-lib.sh are not tests).
 tests=()
+skipped_tests=()
 for f in "$TESTS_DIR"/test-*.sh; do
     [ -e "$f" ] || continue
     tname=$(basename -- "$f" .sh)
@@ -127,15 +155,24 @@ for f in "$TESTS_DIR"/test-*.sh; do
         # shellcheck disable=SC2053 # a glob is meant to be matched literally
         [[ $tname == $filter ]] || continue
     fi
-    tests+=("$tname")
+    skipped=0
+    for pat in "${declareskip[@]}"; do
+        # shellcheck disable=SC2053 # a glob is meant to be matched literally
+        [[ $tname == $pat ]] && skipped=1
+    done
+    if [ "$skipped" = 1 ]; then
+        skipped_tests+=("$tname")
+    else
+        tests+=("$tname")
+    fi
 done
 ntests=${#tests[@]}
-[ "$ntests" -gt 0 ] || die "no test matches '$filter' in $TESTS_DIR"
-
+nskipped=${#skipped_tests[@]}
 if [ "$list_only" = 1 ]; then
     printf '%s\n' "${tests[@]}"
     exit 0
 fi
+[ "$ntests" -gt 0 ] || die "no test left to run ($nskipped skipped, filter '$filter')"
 
 [ -n "$binary" ] || die "no binary given (see --help)"
 bin=$(readlink -f -- "$binary" 2>/dev/null || true)
@@ -184,6 +221,19 @@ esac
 [ "$jobs" -le 16 ] || jobs=16
 maxjobs=$(nproc)
 [ "$jobs" -le "$maxjobs" ] || jobs=$maxjobs
+
+# One run per label: two runs with the same label share (and wipe) the same log
+# directory and the same results file, which silently mixes their results --
+# measured 2026-12-11, an old and a new run of label "build" interleaved result
+# lines. The lock lives beside the log directory, not in it (the directory is
+# wiped below), and is held by this shell until it exits.
+mkdir -p -- "$LOGROOT" || die "cannot create $LOGROOT"
+LOCKFILE=$LOGROOT/.$label.lock
+exec {lockfd}>"$LOCKFILE" || die "cannot create lock $LOCKFILE"
+echo $$ >"$LOCKFILE"
+if ! flock -n "$lockfd"; then
+    die "another run with label '$label' is in progress ($LOCKFILE holds pid $(cat "$LOCKFILE" 2>/dev/null)); wait for it or pick another --label"
+fi
 
 LOGDIR=$LOGROOT/$label
 [ -d "$LOGDIR" ] && rm -rf -- "$LOGDIR"
@@ -375,6 +425,11 @@ run_test() {
         export FUSE_OVERLAYFS="$bin"
         export TMPDIR="$tmpt"
         export LC_ALL=C
+        # Marker of this test, inherited by every process it starts, daemons
+        # included, and readable in /proc/PID/environ while they live. A test
+        # may mount under /tmp (test-stress does), so its own directories do not
+        # name all of its leftovers; this does.
+        export FUSE_OVERLAYFS_PARITY_TEST="$label/$name"
         # test-stress gives itself one worker per CPU (tests/test-stress.sh:8,
         # NPROC=${NPROC:-$(nproc)}). This machine has 88 threads shared by 20
         # agents; measured, the suite at NPROC=88 was still in section 5 of 25+,
@@ -383,23 +438,112 @@ run_test() {
         case $name in
         test-stress) export NPROC=${PARITY_STRESS_NPROC:-8} ;;
         esac
+        # setsid: the test becomes the leader of its own session, so the whole
+        # tree it forks can be signalled at once when it overruns the timeout.
         if [ "${#wrap[@]}" -gt 0 ]; then
             # New PID namespace: the test sees only its own processes, so a
             # daemon lookup in /proc cannot pick up another test's daemon, and
             # every daemon it leaves behind dies with the namespace.
-            exec "${wrap[@]}" bash -c '
+            exec setsid "${wrap[@]}" bash -c '
                 mount -t proc proc /proc || exit 111
                 mount -t tmpfs -o mode=0755 tmpfs "$1" || exit 111
                 exec bash "$2"
             ' _ "$tmpt" "$TESTS_DIR/$name.sh"
         fi
-        exec bash "$TESTS_DIR/$name.sh"
-    ) >"$log" 2>&1
-    rc=$?
+        exec setsid bash "$TESTS_DIR/$name.sh"
+    ) >"$log" 2>&1 &
+    tpid=$!
+
+    # reap_test: kill everything this test started, however it ended, then
+    # unmount what is left. A leftover daemon is not untidiness: the plain-mode
+    # daemon matcher is loose by design (tests/parity/serial.txt), so a daemon
+    # of an aborted run makes an unrelated test hang twelve minutes later --
+    # measured 2026-12-11, a test-stress daemon mounted under /tmp (its mktemp
+    # is not under our TMPDIR) survived an aborted run and test-max-upper then
+    # polled it until its timeout.
+    #
+    # Three independent identities, because no single one covers everything:
+    #   1. the session (setsid) -- covers everything that stayed in the group;
+    #   2. FUSE_OVERLAYFS_PARITY_TEST in /proc/PID/environ -- covers a daemon
+    #      that called setsid itself, wherever it mounted;
+    #   3. the test's own directory and TMPDIR in the command line -- covers a
+    #      daemon started before the marker existed.
+    # Then any FUSE mount that no live process references is dead and goes too.
+    reap_test() {
+        local pat pid
+        for pat in "$tdir" "$tmpt"; do
+            pid=$(pgrep -f -- "$pat" 2>/dev/null)
+            [ -n "$pid" ] && kill -TERM $pid 2>/dev/null
+        done
+        pid=$(grep -l --binary-files=text -F "FUSE_OVERLAYFS_PARITY_TEST=$label/$name" \
+            /proc/[0-9]*/environ 2>/dev/null | sed -e 's#^/proc/##' -e 's#/environ$##')
+        [ -n "$pid" ] && kill -TERM $pid 2>/dev/null
+        sleep 0.3
+        for pat in "$tdir" "$tmpt"; do
+            pid=$(pgrep -f -- "$pat" 2>/dev/null)
+            [ -n "$pid" ] && kill -KILL $pid 2>/dev/null
+        done
+        pid=$(grep -l --binary-files=text -F "FUSE_OVERLAYFS_PARITY_TEST=$label/$name" \
+            /proc/[0-9]*/environ 2>/dev/null | sed -e 's#^/proc/##' -e 's#/environ$##')
+        [ -n "$pid" ] && kill -KILL $pid 2>/dev/null
+        # Mounts under either path (the fuse2fs images of test-mmap live in the
+        # test's cwd, the overlay under its TMPDIR), plus any FUSE mount whose
+        # daemon is gone -- nobody can use it and it would fool a matcher.
+        for pat in "$tdir/" "$tmpt/"; do
+            while read -r mp; do
+                [ -n "$mp" ] || continue
+                fusermount3 -u "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+            done < <(awk -v p="$pat" '$2 ~ ("^" p) { print $2 }' /proc/mounts)
+        done
+        while read -r mp; do
+            [ -n "$mp" ] || continue
+            pgrep -f -- "$mp" >/dev/null 2>&1 && continue
+            fusermount3 -u "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+        done < <(awk '$3 ~ /^fuse/ { print $2 }' /proc/mounts)
+    }
+
+    # A test that never finishes cannot be judged: after TIMEOUT seconds kill
+    # its session and everything it left, unmount what it mounted, and report
+    # TIMEOUT, which is not a test failure.
+    timed_out=0
+    if [ "$timeout" -gt 0 ]; then
+        deadline=$(( $(date +%s) + timeout ))
+        while kill -0 "$tpid" 2>/dev/null; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+                timed_out=1
+                break
+            fi
+            sleep 0.2
+        done
+    fi
+    if [ "$timed_out" = 1 ]; then
+        kill -TERM -- "-$tpid" 2>/dev/null
+        for _ in $(seq 10); do
+            kill -0 "$tpid" 2>/dev/null || break
+            sleep 0.2
+        done
+        kill -KILL -- "-$tpid" 2>/dev/null
+        wait "$tpid" 2>/dev/null
+        reap_test
+        echo "parity: $name TIMEOUT after ${timeout}s, session $tpid killed, log $log" >>"$LOGDIR/timeouts.txt"
+        rc=143
+    else
+        wait "$tpid"
+        rc=$?
+        # A test that failed may have left a daemon behind even though it did
+        # not time out (its own cleanup was refused). Reap only then: a passing
+        # test's daemons must not be touched, and the sweep would also see its
+        # siblings' daemons in a parallel run.
+        if [ "$rc" -ne 0 ]; then
+            reap_test
+        fi
+    fi
     t1=$(date +%s%3N)
     ms=$((t1 - t0))
 
-    if [ "$rc" -eq 0 ]; then
+    if [ "$timed_out" = 1 ]; then
+        st=TIMEOUT
+    elif [ "$rc" -eq 0 ]; then
         st=PASS
     elif [ -n "${NR[$name]:-}" ]; then
         st=NEEDS-ROOT
@@ -420,8 +564,12 @@ print_lines() {
     done < <(tail -n +$((printed + 1)) "$RESULTS")
 }
 
-echo "parity: binary=$bin label=$label ns=$ns jobs=$jobs tests=$ntests"
+echo "parity: binary=$bin label=$label ns=$ns jobs=$jobs tests=$ntests timeout=${timeout}s"
 echo "parity: logs=$LOGDIR tmpdir=$tmpdir_base"
+for t in "${skipped_tests[@]}"; do
+    printf '%-10s %-42s %s\n' SKIP "$t" "-"
+done
+[ "$nskipped" -gt 0 ] && echo "parity: $nskipped test(s) skipped on request"
 [ "$tmpdir_base" = "$TMPROOT/$label" ] ||
     echo "parity: note: $TMPROOT cannot hold 60 KB user xattrs, TMPDIR is on tmpfs $tmpdir_base"
 
@@ -484,7 +632,9 @@ total=0
 passed=0
 failed=0
 needsroot=0
+timedout=0
 declare -a failed_names=()
+declare -a timeout_names=()
 while read -r st name secs; do
     total=$((total + 1))
     case $st in
@@ -499,16 +649,23 @@ while read -r st name secs; do
         failed_names+=("$name")
         ;;
     NEEDS-ROOT) needsroot=$((needsroot + 1)) ;;
+    TIMEOUT)
+        timedout=$((timedout + 1))
+        timeout_names+=("$name")
+        ;;
     *) echo "note: unexpected status '$st' for $name" ;;
     esac
 done <"$RESULTS"
 
-echo "total=$total passed=$passed failed=$failed needs_root=$needsroot"
+echo "total=$total passed=$passed failed=$failed needs_root=$needsroot timeout=$timedout skipped=$nskipped"
 for name in "${failed_names[@]}"; do
     echo "fail: $name log=$LOGDIR/$name.log"
+done
+for name in "${timeout_names[@]}"; do
+    echo "timeout: $name after ${timeout}s log=$LOGDIR/$name.log"
 done
 echo "ended=$(date -Is)" >>"$LOGDIR/meta.txt"
 
 [ "$total" -eq "$ntests" ] || die "internal: $total result lines for $ntests tests"
-[ "$failed" -eq 0 ] && exit 0
+[ "$failed" -eq 0 ] && [ "$timedout" -eq 0 ] && exit 0
 exit 1
