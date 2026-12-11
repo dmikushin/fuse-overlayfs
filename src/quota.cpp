@@ -111,10 +111,20 @@ struct UpperQuota {
 /// Rust: `static QUOTA: OnceLock<UpperQuota>`, reached with OnceLock::get()
 /// (a read of an immutable value) and answered by OnceLock::set() (the
 /// caller ignores its Err when already set). C++: set once under a mutex.
-std::optional<UpperQuota> quota_slot;
+///
+/// One process, one mount (the daemon maps one mount per process), so the
+/// slot is never dropped: the reconciler thread started by start() outlives
+/// main's return, and destroying a std::mutex or a
+/// std::condition_variable_any a live thread waits on never returns -- the
+/// daemon then hung at exit with max_upper_bytes (measured by parity: the
+/// process stayed in futex_wait forever after the session ended). Rust leaks
+/// the same value, a static; this is the leak made deliberate.
+UpperQuota *quota_slot = nullptr;
 std::mutex quota_slot_mutex;
+/// The measuring thread, for the record; never joined (a static in Rust).
+std::thread reconciler_thread;
 
-UpperQuota *get() { return quota_slot ? &*quota_slot : nullptr; }
+UpperQuota *get() { return quota_slot; }
 
 /// Rust: a.saturating_add(b) / a.saturating_sub(b) / a.saturating_mul(b).
 uint64_t saturating_mul(uint64_t a, uint64_t b) {
@@ -356,7 +366,7 @@ void init(uint64_t cap, const std::string *upperdir) {
     s.wanted = true;
     s.reported = std::nullopt;
     // Rust: QUOTA.set(q) -- absent so far (checked above), so this sets it.
-    quota_slot.emplace(std::move(q));
+    quota_slot = new UpperQuota(std::move(q));
 }
 
 void start() {
@@ -366,8 +376,7 @@ void start() {
     // Rust: thread::Builder::new().name("upper-quota").spawn(reconciler).
     // C++: std::thread carries no name; nothing in the daemon reads it.
     try {
-        std::thread thread(reconciler);
-        thread.detach();
+        reconciler_thread = std::thread(reconciler);
     } catch (const std::system_error &e) {
         LOG_ERROR("max_upper_bytes: starting the measuring thread failed ({}); the counter is "
                   "never corrected",
