@@ -112,13 +112,28 @@ namespace {
 std::expected<void, std::string> run_impl(SessionImpl &impl) {
     const size_t n_threads = impl.config.n_threads.value_or(1);
     // fuser session.rs 263: n_threads.checked_sub(1) fails at 0.
-    size_t extra_threads = 0;
     if (n_threads == 0) {
         return std::unexpected(std::string("n_threads"));
     }
-    extra_threads = n_threads - 1;
-
+    const size_t extra_threads = n_threads - 1;
     fuse_session *se = impl.se;
+
+    // The INIT, which libfuse3's own loop threads send (fuse_loop.c
+    // do_init). This loop starts its own threads, so it handshakes here first,
+    // with the same KernelConfig funnel the adapter's init callback uses: the
+    // kernel sends its INIT request to whichever thread reads first, and a
+    // worker that answered it with libfuse3's default handler would drop every
+    // capability the filesystem asks for (measured: adv_ret codes and the
+    // passthrough negotiation). fuse_session_loop_mt is not used for that
+    // reason, not only for the thread count.
+    if (::fuse_session_loop(se) != 0) {
+        const int err = errno != 0 ? errno : EIO;
+        ::fuse_session_destroy(se);
+        impl.se = nullptr;
+        impl.mounted = false;
+        return std::unexpected(os_error(err));
+    }
+
     std::mutex error_lock;
     int first_error = 0;
     auto worker = [se, &error_lock, &first_error](size_t index) {
@@ -147,21 +162,18 @@ std::expected<void, std::string> run_impl(SessionImpl &impl) {
         buf.mem = nullptr;
     };
 
-    // fuser session.rs 288-304: the first loop runs in the calling thread, the
-    // rest are spawned threads.
     std::vector<std::thread> threads;
     threads.reserve(extra_threads);
     for (size_t i = 0; i < extra_threads; ++i) {
         threads.emplace_back(worker, i + 1);
     }
     worker(0);
-    // The kernel closed the connection: every other worker's receive returns 0
-    // at once.
     for (std::thread &t : threads) {
         t.join();
     }
-    // fuse_session_destroy after the loop (fuser: the Session's UmountOnDrop,
-    // which fuse_session_destroy performs).
+    // fuser's UmountOnDrop order: unmount, then destroy (fuse_session_destroy
+    // alone leaks what fuse_session_mount strduped for the mountpoint).
+    ::fuse_session_unmount(se);
     ::fuse_session_destroy(se);
     impl.se = nullptr;
     impl.mounted = false;
@@ -231,6 +243,7 @@ std::expected<Session, std::string> Session::new_(Filesystem &fs, std::string_vi
         const int err = errno != 0 ? errno : EINVAL;
         ::fuse_session_destroy(impl->se);
         impl->se = nullptr;
+        // fuser's Mount::new error, and what main.rs logs after "mount failed: "
         return std::unexpected(os_error(err));
     }
     impl->mounted = true;
