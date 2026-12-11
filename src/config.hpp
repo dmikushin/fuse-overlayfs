@@ -141,7 +141,7 @@ struct OverlayConfig {
 };
 
 /// FUSE mount options that are passed through to the kernel.
-extern const char* const FUSE_PASSTHROUGH_OPTS[22];
+extern const char *const FUSE_PASSTHROUGH_OPTS[21];
 
 /// Parse command-line arguments, replicating the C version's behavior exactly.
 ///
@@ -152,27 +152,27 @@ extern const char* const FUSE_PASSTHROUGH_OPTS[22];
 /// C++: --help/-h and --version/-V are NOT handled here (the Rust function calls
 ///     std::process::exit); parse_args ignores them as unknown arguments and
 ///     main calls print_help()/print_version() before parse_args.
-std::expected<OverlayConfig, std::string> parse_args(const std::vector<std::string>& args);
+std::expected<OverlayConfig, std::string> parse_args(const std::vector<std::string> &args);
 
 /// Parse a comma-separated option string (from -o opt1,opt2,key=val,...).
-std::expected<void, std::string> parse_option_string(std::string_view opts, OverlayConfig& config);
+std::expected<void, std::string> parse_option_string(std::string_view opts, OverlayConfig &config);
 
 /// Split option string on commas, respecting backslash escaping and quoted strings.
 std::vector<std::string> split_options(std::string_view s);
 
 /// Parse a single key=value or key option.
-std::expected<void, std::string> parse_single_option(std::string_view opt, OverlayConfig& config);
+std::expected<void, std::string> parse_single_option(std::string_view opt, OverlayConfig &config);
 
 /// Split lowerdir string on colons, handling backslash-escaped colons (\:)
 /// and plugin syntax (//plugin_name/data/path).
 std::vector<std::string> parse_lowerdir(std::string_view lowerdir);
 
 /// Check if a lowerdir path uses the plugin syntax: //plugin_name/data/path
-std::optional<std::pair<std::string_view, std::string_view>> parse_plugin_path(
-    std::string_view path);
+std::optional<std::pair<std::string_view, std::string_view>>
+parse_plugin_path(std::string_view path);
 
 void print_help(std::string_view program);
 
 void print_version();
 
-}  // namespace ovl
+} // namespace ovl

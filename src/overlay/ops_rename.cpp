@@ -114,12 +114,15 @@ uint64_t OverlayFs::removal_release(const OverlayInner &inner, NodeId node_id) c
 // overlay.rs 1060-1110: do_rm
 // ---------------------------------------------------------------------------
 
-// C++: gcc 16.2 reports a -Wmaybe-uninitialized false positive on do_rm's
-// `outcome` local, only when this TU is compiled at -O2 -g -DNDEBUG (it points
-// at <optional>:586, the engaged flag of the optional `outcome` holds) and only
-// when do_rm is built together with the rest of this file. The flag is set at
-// the declaration (Err(EAGAIN)) or by a full assignment before any read, so the
-// report is wrong. The pragma spans the whole body.
+// C++: gcc 16.2 reports a -Wmaybe-uninitialized FALSE POSITIVE on do_rm's
+// `outcome` local, only at -O2 -g -DNDEBUG and only when do_rm is built with
+// the rest of this file; the diagnostic points at <optional>:586, the engaged
+// flag of the optional `outcome` holds. That flag cannot be read before it is
+// written: the declaration sets it (std::unexpected(EAGAIN), an explicitly
+// none optional) and the loop assigns the whole expected before any read.
+// The pragma must span the whole body: around the assignment alone, or around
+// the read site alone, gcc 16.2 still reports it (measured both ways).
+// Re-test: build this TU at -O2 -g -DNDEBUG without the pragma.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 void OverlayFs::do_rm(uint64_t parent, std::string_view name, bool is_dir, ReplyEmpty reply) {
