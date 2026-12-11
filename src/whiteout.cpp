@@ -37,15 +37,15 @@ FsResult<std::string_view> checked_name(std::string_view name) {
     return name;
 }
 
-}  // namespace
+} // namespace
 
 FsResult<bool> is_directory_opaque(const DataSource &ds, std::string_view path) {
-    std::array<char, 16> buf{};
+    std::array<uint8_t, 16> buf{};
 
     // Try xattr-based detection first
-    for (const std::string_view attr : {xattr::PRIVILEGED_OPAQUE_XATTR,
-                                        xattr::UNPRIVILEGED_OPAQUE_XATTR, xattr::OPAQUE_XATTR}) {
-        const auto got = ds.getxattr(path, attr, std::span<char>(buf));
+    for (const std::string_view attr :
+         {xattr::PRIVILEGED_OPAQUE_XATTR, xattr::UNPRIVILEGED_OPAQUE_XATTR, xattr::OPAQUE_XATTR}) {
+        const auto got = ds.getxattr(path, attr, std::span<uint8_t>(buf));
         if (got && *got > 0 && buf[0] == 'y') {
             return true;
         }
@@ -75,8 +75,7 @@ FsResult<void> set_fd_opaque(int fd) {
         // ignored, as in the Rust: only ENOTSUP falls through here
     } else if (set.error().err == EPERM) {
         // Fall back to unprivileged xattr
-        const auto unprivileged =
-            sys::fsetxattr(fd, xattr::UNPRIVILEGED_OPAQUE_XATTR, value, 0);
+        const auto unprivileged = sys::fsetxattr(fd, xattr::UNPRIVILEGED_OPAQUE_XATTR, value, 0);
         if (unprivileged) {
             xattr_set = true;
         } else if (unprivileged.error().err == ENOTSUP) {
@@ -90,8 +89,7 @@ FsResult<void> set_fd_opaque(int fd) {
 
     // Also create the sentinel file
     const auto opq_result =
-        sys::safe_openat(fd, xattr::OPAQUE_WHITEOUT,
-                                  O_CREAT | O_WRONLY | O_NONBLOCK, 0700);
+        sys::safe_openat(fd, xattr::OPAQUE_WHITEOUT, O_CREAT | O_WRONLY | O_NONBLOCK, 0700);
 
     if (opq_result || xattr_set) {
         return {};
@@ -104,15 +102,13 @@ FsResult<void> delete_whiteout(int upper_fd, std::optional<int> dirfd, std::stri
     // Safely get parent dirfd
     std::optional<sys::SafeFd> parent_safe;
     if (!dirfd && parent_path != ".") {
-        auto opened = sys::safe_openat(
-            upper_fd, parent_path, O_DIRECTORY | O_NOFOLLOW | O_PATH, 0);
+        auto opened = sys::safe_openat(upper_fd, parent_path, O_DIRECTORY | O_NOFOLLOW | O_PATH, 0);
         if (!opened) {
             return std::unexpected(opened.error());
         }
         parent_safe = std::move(*opened);
     }
-    const int dfd = dirfd ? *dirfd
-                          : (parent_safe ? parent_safe->as_raw_fd() : upper_fd);
+    const int dfd = dirfd ? *dirfd : (parent_safe ? parent_safe->as_raw_fd() : upper_fd);
 
     // Try mknod-style whiteout (char device 0,0)
     if (CAN_MKNOD.load(std::memory_order_relaxed)) {
@@ -148,8 +144,7 @@ FsResult<void> create_whiteout(int dirfd, std::string_view parent_path, std::str
     // Safely open the parent directory to avoid symlink traversal
     std::optional<sys::SafeFd> parent_fd;
     if (parent_path != ".") {
-        auto opened = sys::safe_openat(
-            dirfd, parent_path, O_DIRECTORY | O_NOFOLLOW | O_PATH, 0);
+        auto opened = sys::safe_openat(dirfd, parent_path, O_DIRECTORY | O_NOFOLLOW | O_PATH, 0);
         if (!opened) {
             return std::unexpected(opened.error());
         }
@@ -162,8 +157,7 @@ FsResult<void> create_whiteout(int dirfd, std::string_view parent_path, std::str
         if (!c_name) {
             return std::unexpected(c_name.error());
         }
-        const auto made =
-            sys::mknodat(pfd, *c_name, S_IFCHR | 0700, makedev(0, 0));
+        const auto made = sys::mknodat(pfd, *c_name, S_IFCHR | 0700, makedev(0, 0));
         if (made) {
             return {};
         }
@@ -187,12 +181,11 @@ FsResult<void> create_whiteout(int dirfd, std::string_view parent_path, std::str
     // Fallback: create .wh.<name> regular file in the safely-opened parent
     std::string wh_bytes = ".wh.";
     wh_bytes.append(name);
-    const auto opened =
-        sys::safe_openat(pfd, wh_bytes, O_CREAT | O_WRONLY | O_NONBLOCK, 0700);
+    const auto opened = sys::safe_openat(pfd, wh_bytes, O_CREAT | O_WRONLY | O_NONBLOCK, 0700);
     if (!opened) {
         return std::unexpected(opened.error());
     }
-    return {};  // the fd is dropped here, as in the Rust
+    return {}; // the fd is dropped here, as in the Rust
 }
 
-}  // namespace ovl::whiteout
+} // namespace ovl::whiteout

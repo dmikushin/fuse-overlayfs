@@ -1,0 +1,21 @@
+# Tests that fail on the oracle in the plain (unprivileged, no namespace) mode
+# for want of a privilege, each with the evidence from the run: they cannot be
+# judged there, and a FAIL of theirs is reported NEEDS-ROOT, not routed. All
+# three pass on the oracle in --ns mode (see tests/parity/needs-root-ns.txt), so
+# the C++ binary is judged on them in that mode.
+#
+# test-readonly: test 4 "squash_to_uid/gid" chowns the lower layer to another
+#   uid; uid 1000 has no CAP_CHOWN:
+#   "chown: changing ownership of 'lower/sqfile2': Operation not permitted"
+# test-special-files: test 8 "chown" gives the file away to root:
+#   "chown: changing ownership of 'merged/chownfile': Operation not permitted"
+# test-copyup: test 13 "Copy-up is durable" runs the daemon under
+#   "strace -f -e trace=fsync,fdatasync"; the traced fusermount3 cannot keep
+#   its setuid privilege, so the mount fails:
+#   "fusermount3: mount failed: Operation not permitted"
+#   (preceded by the host defect "unknown parameter in /etc/fuse.conf at line
+#   3", report section 2.2). In --ns mode the daemon mounts as namespace root
+#   and does not need the helper.
+test-readonly
+test-special-files
+test-copyup

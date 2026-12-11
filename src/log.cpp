@@ -46,11 +46,10 @@ Config build_config(const std::vector<Directive> &directives) {
         // has none.
         cfg.directives.push_back(Directive{std::nullopt, Level::Error});
     }
-    std::stable_sort(cfg.directives.begin(), cfg.directives.end(),
-                     [](const Directive &a, const Directive &b) {
-                         return a.name.value_or(std::string()).size() <
-                                b.name.value_or(std::string()).size();
-                     });
+    std::stable_sort(
+        cfg.directives.begin(), cfg.directives.end(), [](const Directive &a, const Directive &b) {
+            return a.name.value_or(std::string()).size() < b.name.value_or(std::string()).size();
+        });
     cfg.max_level = Level::Off;
     for (const Directive &d : cfg.directives) {
         if (static_cast<int>(d.level) > static_cast<int>(cfg.max_level)) {
@@ -122,8 +121,8 @@ void insert_directive(State &s, Directive directive) {
 /// Rust: `log::LevelFilter::from_str` (names only, ASCII case-insensitive).
 std::optional<Level> level_from_str(std::string_view text) {
     static constexpr std::pair<std::string_view, Level> kNames[] = {
-        {"off", Level::Off},     {"error", Level::Error}, {"warn", Level::Warn},
-        {"info", Level::Info},   {"debug", Level::Debug}, {"trace", Level::Trace},
+        {"off", Level::Off},   {"error", Level::Error}, {"warn", Level::Warn},
+        {"info", Level::Info}, {"debug", Level::Debug}, {"trace", Level::Trace},
     };
     for (const auto &[name, level] : kNames) {
         if (text.size() == name.size()) {
@@ -169,8 +168,9 @@ void parse_spec(std::string_view spec) {
     std::vector<std::string> errors;
 
     const size_t first_slash = spec.find('/');
-    const size_t second_slash =
-        first_slash == std::string_view::npos ? std::string_view::npos : spec.find('/', first_slash + 1);
+    const size_t second_slash = first_slash == std::string_view::npos
+                                    ? std::string_view::npos
+                                    : spec.find('/', first_slash + 1);
     if (second_slash != std::string_view::npos) {
         // Rust: `parse_spec` returns an empty ParseResult for this, so nothing
         // from the spec is applied.
@@ -178,7 +178,8 @@ void parse_spec(std::string_view spec) {
                      static_cast<int>(spec.size()), spec.data());
         return;
     }
-    std::string_view mods = first_slash == std::string_view::npos ? spec : spec.substr(0, first_slash);
+    std::string_view mods =
+        first_slash == std::string_view::npos ? spec : spec.substr(0, first_slash);
 
     while (!mods.empty()) {
         const size_t comma = mods.find(',');
@@ -247,13 +248,13 @@ void write_all(int fd, std::string_view data) {
     while (done < data.size()) {
         const ssize_t n = ::write(fd, data.data() + done, data.size() - done);
         if (n <= 0) {
-            return;  // Rust's env_logger ignores write errors as well
+            return; // Rust's env_logger ignores write errors as well
         }
         done += static_cast<size_t>(n);
     }
 }
 
-}  // namespace
+} // namespace
 
 void set_sink(int fd) {
     State &s = state();
@@ -323,7 +324,7 @@ std::string target_for_file(const char *file) {
         return "fuse_overlayfs";
     }
     if (module == "main") {
-        return "fuse_overlayfs";  // Rust: main.rs is the crate root module
+        return "fuse_overlayfs"; // Rust: main.rs is the crate root module
     }
     // Rust has one module per .rs file; overlay.rs is split over several .cpp
     // files, and all of them log with the overlay target.
@@ -359,18 +360,18 @@ void write(Level level_value, std::string_view target, std::string_view message)
 
 std::string_view level_name(Level level_value) {
     switch (level_value) {
-        case Level::Error:
-            return "ERROR";
-        case Level::Warn:
-            return "WARN ";
-        case Level::Info:
-            return "INFO ";
-        case Level::Debug:
-            return "DEBUG";
-        case Level::Trace:
-            return "TRACE";
-        case Level::Off:
-            break;
+    case Level::Error:
+        return "ERROR";
+    case Level::Warn:
+        return "WARN ";
+    case Level::Info:
+        return "INFO ";
+    case Level::Debug:
+        return "DEBUG";
+    case Level::Trace:
+        return "TRACE";
+    case Level::Off:
+        break;
     }
     return "OFF  ";
 }
@@ -422,4 +423,4 @@ void reset_for_test() {
     s.format = Format::Prefix;
 }
 
-}  // namespace ovl::log
+} // namespace ovl::log
