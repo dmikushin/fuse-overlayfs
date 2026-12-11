@@ -88,6 +88,14 @@ struct SessionImpl {
     Config config;
     bool mounted = false;
     std::shared_ptr<void> adapter;
+    // The loop threads, started in Session::new_ (so a later fork inherits
+    // none of them and they are not lost): THREADS-1 spawned, the last one is
+    // run by whichever thread calls run().
+    std::vector<std::thread> threads;
+    std::thread last_thread;
+    std::mutex error_lock;
+    int first_error = 0;
+    size_t last_index = 0;
 };
 
 struct BackgroundSession::Guard::State {
@@ -109,79 +117,117 @@ namespace {
 // here is libfuse3's own custom-loop API (fuse_session_receive_buf +
 // fuse_session_process_buf, what fuse_loop_mt does internally), so every
 // protocol byte still goes through libfuse3's dispatch into fuse.cpp.
-std::expected<void, std::string> run_impl(SessionImpl &impl) {
-    const size_t n_threads = impl.config.n_threads.value_or(1);
-    // fuser session.rs 263: n_threads.checked_sub(1) fails at 0.
+// One loop thread, as fuser's session.rs 521-552: requests from the kernel
+// until the connection ends.
+void loop_worker(fuse_session *se, std::mutex &error_lock, int &first_error, size_t index) {
+    std::string name = "fuser-" + std::to_string(index);
+    (void)::pthread_setname_np(::pthread_self(), name.substr(0, 15).c_str());
+    struct fuse_buf buf;
+    std::memset(&buf, 0, sizeof(buf));
+    while (!::fuse_session_exited(se)) {
+        const int size = ::fuse_session_receive_buf(se, &buf);
+        if (size == 0) {
+            break;
+        }
+        if (size == -EINTR || size == -EAGAIN) {
+            continue;
+        }
+        if (size < 0) {
+            std::lock_guard<std::mutex> guard(error_lock);
+            if (first_error == 0) {
+                first_error = -size;
+            }
+            break;
+        }
+        ::fuse_session_process_buf(se, &buf);
+    }
+    std::free(buf.mem);
+    buf.mem = nullptr;
+}
+
+// The INIT handshake: receive one request and process it through libfuse3's
+// dispatch (the adapter's init callback runs inside), as fuse_loop_mt's do_init
+// does before it starts its workers. A request other than INIT means the kernel
+// queued work before the handshake finished; it is processed the same way and
+// the loop asks again. Returns an error only when the connection broke.
+std::expected<void, std::string> handshake(fuse_session *se, const void *adapter) {
+    for (;;) {
+        if (::fuse_session_exited(se)) {
+            // libfuse3 leaves the session exited once INIT is answered.
+            return {};
+        }
+        struct fuse_buf buf;
+        std::memset(&buf, 0, sizeof(buf));
+        const int size = ::fuse_session_receive_buf(se, &buf);
+        if (size == -EINTR || size == -EAGAIN) {
+            continue;
+        }
+        if (size <= 0) {
+            std::free(buf.mem);
+            return std::unexpected(os_error(size < 0 ? -size : EIO));
+        }
+        ::fuse_session_process_buf(se, &buf);
+        std::free(buf.mem);
+        if (adapter_init_done(adapter)) {
+            return {};
+        }
+    }
+}
+
+// The spawned loop threads (n_threads - 1 of them), started before main.rs
+// forks the daemon: a daemonizing child inherits only the calling thread, so
+// threads spawned after the fork were the only ones left (measured: 3 tasks in
+// a daemonized mount configured with threads=32). Returns an error only if a
+// thread cannot start.
+std::expected<void, std::string> start_threads(SessionImpl &impl, size_t n_threads) {
     if (n_threads == 0) {
         return std::unexpected(std::string("n_threads"));
     }
-    const size_t extra_threads = n_threads - 1;
     fuse_session *se = impl.se;
-
-    // The INIT, which libfuse3's own loop threads send (fuse_loop.c
-    // do_init). This loop starts its own threads, so it handshakes here first,
-    // with the same KernelConfig funnel the adapter's init callback uses: the
-    // kernel sends its INIT request to whichever thread reads first, and a
-    // worker that answered it with libfuse3's default handler would drop every
-    // capability the filesystem asks for (measured: adv_ret codes and the
-    // passthrough negotiation). fuse_session_loop_mt is not used for that
-    // reason, not only for the thread count.
-    if (::fuse_session_loop(se) != 0) {
-        const int err = errno != 0 ? errno : EIO;
-        ::fuse_session_destroy(se);
-        impl.se = nullptr;
-        impl.mounted = false;
-        return std::unexpected(os_error(err));
-    }
-
-    std::mutex error_lock;
-    int first_error = 0;
-    auto worker = [se, &error_lock, &first_error](size_t index) {
-        std::string name = "fuser-" + std::to_string(index);
-        (void)::pthread_setname_np(::pthread_self(), name.substr(0, 15).c_str());
-        struct fuse_buf buf;
-        std::memset(&buf, 0, sizeof(buf));
-        while (!::fuse_session_exited(se)) {
-            const int size = ::fuse_session_receive_buf(se, &buf);
-            if (size == 0) {
-                break;
-            }
-            if (size == -EINTR || size == -EAGAIN) {
-                continue;
-            }
-            if (size < 0) {
-                std::lock_guard<std::mutex> guard(error_lock);
-                if (first_error == 0) {
-                    first_error = -size;
-                }
-                break;
-            }
-            ::fuse_session_process_buf(se, &buf);
+    for (size_t i = 1; i < n_threads; ++i) {
+        // A thread that cannot start is not fatal, as in fuser: the loop runs
+        // with the threads it has (fuser propagates the spawn error; the
+        // adapter keeps serving rather than failing a mount that works).
+        std::thread worker;
+        try {
+            worker = std::thread(loop_worker, se, std::ref(impl.error_lock),
+                                 std::ref(impl.first_error), i);
+        } catch (const std::exception &) {
+            break;
         }
-        std::free(buf.mem);
-        buf.mem = nullptr;
-    };
-
-    std::vector<std::thread> threads;
-    threads.reserve(extra_threads);
-    for (size_t i = 0; i < extra_threads; ++i) {
-        threads.emplace_back(worker, i + 1);
+        impl.threads.push_back(std::move(worker));
     }
-    worker(0);
-    for (std::thread &t : threads) {
+    impl.last_index = 0;
+    return {};
+}
+
+// Everything after Session::new_: the workers join, then fuser's UmountOnDrop
+// order (unmount before destroy; fuse_session_destroy alone leaks what
+// fuse_session_mount strduped for the mountpoint).
+std::expected<void, std::string> finish_session(SessionImpl &impl) {
+    if (impl.threads.empty() && impl.se != nullptr) {
+        // Nothing is reading the connection: this thread is the loop.
+        loop_worker(impl.se, impl.error_lock, impl.first_error, 0);
+    }
+    if (impl.last_thread.joinable()) {
+        impl.last_thread.join();
+    }
+    for (std::thread &t : impl.threads) {
         t.join();
     }
-    // fuser's UmountOnDrop order: unmount, then destroy (fuse_session_destroy
-    // alone leaks what fuse_session_mount strduped for the mountpoint).
-    ::fuse_session_unmount(se);
-    ::fuse_session_destroy(se);
+    fuse_session *se = impl.se;
+    if (se != nullptr) {
+        ::fuse_session_unmount(se);
+        ::fuse_session_destroy(se);
+    }
     impl.se = nullptr;
     impl.mounted = false;
-    if (first_error != 0) {
-        return std::unexpected(os_error(first_error));
+    if (impl.first_error != 0) {
+        return std::unexpected(os_error(impl.first_error));
     }
     return {};
 }
+
 
 } // namespace
 
@@ -197,6 +243,10 @@ std::expected<Session, std::string> Session::new_(Filesystem &fs, std::string_vi
     if (auto conflicts = check_option_conflicts(config); !conflicts.has_value()) {
         return std::unexpected(conflicts.error());
     }
+    // fuser's MountImpl::new canonicalizes the mountpoint (realpath); a path
+    // that does not resolve fails the mount there, before any mount(2).
+    // A regular file is accepted as a mountpoint, as the oracle does on this
+    // host (measured: both mount over the file and then answer EIO).
     char *canonical = ::realpath(std::string(mountpoint).c_str(), nullptr);
     if (canonical == nullptr) {
         return std::unexpected(os_error(errno));
@@ -247,6 +297,27 @@ std::expected<Session, std::string> Session::new_(Filesystem &fs, std::string_vi
         return std::unexpected(os_error(err));
     }
     impl->mounted = true;
+    // The handshake, in this thread, one request at a time, through the
+    // adapter's init callback: fuser sends the INIT reply inside Session::new
+    // (session.rs 332-475) and fails new() on the filesystem's init error.
+    // C++ deviation: fuse_session_loop is libfuse3's BLOCKING loop (it runs
+    // until the session exits, it does not handshake and return); calling it
+    // here consumed the whole session and the worker pool below never started
+    // (measured: a mount with threads=32 ran one task). receive+process of the
+    // INIT request is what fuse_loop_mt's do_init does.
+    {
+        std::expected<void, std::string> hs = handshake(impl->se, adapter.get());
+        if (!hs.has_value()) {
+            ::fuse_session_destroy(impl->se);
+            impl->se = nullptr;
+            return std::unexpected(hs.error());
+        }
+    }
+    if (const int init_error = adapter_init_error(adapter.get()); init_error != 0) {
+        ::fuse_session_destroy(impl->se);
+        impl->se = nullptr;
+        return std::unexpected(os_error(init_error));
+    }
     // The adapter holds the session's state; the session holds the adapter.
     impl->adapter = std::move(adapter);
 
@@ -296,7 +367,12 @@ std::expected<void, std::string> Session::run() {
     if (!impl_ || impl_->se == nullptr) {
         return std::unexpected(std::string("session is not mounted"));
     }
-    return run_impl(*impl_);
+    // The spawned threads are already running (started in new_); this thread is
+    // the last worker, and finishes the session when the connection ends.
+    if (impl_->threads.empty() && impl_->mounted) {
+        loop_worker(impl_->se, impl_->error_lock, impl_->first_error, 0);
+    }
+    return finish_session(*impl_);
 }
 
 // fuser Session::spawn (session.rs 223-235): the loop in a background thread,
@@ -306,12 +382,25 @@ std::expected<BackgroundSession, std::string> Session::spawn() {
     if (!impl_ || impl_->se == nullptr) {
         return std::unexpected(std::string("session is not mounted"));
     }
+    // The threads start HERE, in the process that will serve: main.rs forks the
+    // daemon after Session::new_ (fuser does the same, mnt/fuse_pure.rs mounts
+    // first and session.rs spawns the threads after), and a forked child keeps
+    // only the calling thread, so threads started before the fork were lost
+    // (measured: a daemonized mount with threads=32 ran 3 tasks).
+    if (auto started = start_threads(*impl_, impl_->config.n_threads.value_or(1));
+        !started.has_value()) {
+        return std::unexpected(started.error());
+    }
     auto guard = std::make_shared<BackgroundSession::Guard::State>();
     guard->impl = impl_; // the Session object keeps its copy only for notifier()
     spawned_ = true;
     try {
         guard->thread = std::thread([state = guard]() {
-            std::expected<void, std::string> res = run_impl(*state->impl);
+            // As run(): this thread is the last worker, then the teardown.
+            if (state->impl->threads.empty() && state->impl->mounted) {
+                loop_worker(state->impl->se, state->impl->error_lock, state->impl->first_error, 0);
+            }
+            std::expected<void, std::string> res = finish_session(*state->impl);
             std::lock_guard<std::mutex> lock(state->lock);
             state->finished = true;
             if (!res.has_value()) {

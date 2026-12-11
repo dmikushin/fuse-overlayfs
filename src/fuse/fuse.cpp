@@ -24,6 +24,8 @@
 
 #include "fuse/fuse.hpp"
 
+#include "log.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -40,7 +42,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
-#include <sys/poll.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <fuse3/fuse_lowlevel.h>
@@ -949,6 +951,11 @@ struct SessionState {
     std::mutex threads_lock;
     std::vector<std::thread::id> thread_ids;
     std::vector<std::string> thread_names;
+    // The filesystem's init() error (fuser session.rs 421-427), 0 when init
+    // succeeded; read back by Session::new_ after the handshake.
+    int init_error = 0;
+    // Set once the filesystem's init callback has run (the INIT is answered).
+    bool init_done = false;
     std::atomic<uint64_t> unique{0};
 
     // fuser request.rs 72-98: RootAndOwner admits the owner and root, Owner
@@ -1160,6 +1167,81 @@ void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg) {
     conn->max_backing_stack_depth = cfg.max_stack_depth();
 }
 
+static const char *init_flag_name(uint64_t bit) {
+    switch (bit) {
+    case 0: return "FUSE_ASYNC_READ";
+    case 1: return "FUSE_POSIX_LOCKS";
+    case 2: return "FUSE_FILE_OPS";
+    case 3: return "FUSE_ATOMIC_O_TRUNC";
+    case 4: return "FUSE_EXPORT_SUPPORT";
+    case 5: return "FUSE_BIG_WRITES";
+    case 6: return "FUSE_DONT_MASK";
+    case 7: return "FUSE_SPLICE_WRITE";
+    case 8: return "FUSE_SPLICE_MOVE";
+    case 9: return "FUSE_SPLICE_READ";
+    case 10: return "FUSE_FLOCK_LOCKS";
+    case 11: return "FUSE_HAS_IOCTL_DIR";
+    case 12: return "FUSE_AUTO_INVAL_DATA";
+    case 13: return "FUSE_DO_READDIRPLUS";
+    case 14: return "FUSE_READDIRPLUS_AUTO";
+    case 15: return "FUSE_ASYNC_DIO";
+    case 16: return "FUSE_WRITEBACK_CACHE";
+    case 17: return "FUSE_NO_OPEN_SUPPORT";
+    case 18: return "FUSE_PARALLEL_DIROPS";
+    case 19: return "FUSE_HANDLE_KILLPRIV";
+    case 20: return "FUSE_POSIX_ACL";
+    case 21: return "FUSE_ABORT_ERROR";
+    case 22: return "FUSE_MAX_PAGES";
+    case 23: return "FUSE_CACHE_SYMLINKS";
+    case 24: return "FUSE_NO_OPENDIR_SUPPORT";
+    case 25: return "FUSE_EXPLICIT_INVAL_DATA";
+    case 26: return "FUSE_MAP_ALIGNMENT";
+    case 27: return "FUSE_SUBMOUNTS";
+    case 28: return "FUSE_HANDLE_KILLPRIV_V2";
+    case 29: return "FUSE_SETXATTR_EXT";
+    case 30: return "FUSE_INIT_EXT";
+    case 31: return "FUSE_INIT_RESERVED";
+    case 32: return "FUSE_SECURITY_CTX";
+    case 33: return "FUSE_HAS_INODE_DAX";
+    case 34: return "FUSE_CREATE_SUPP_GROUP";
+    case 35: return "FUSE_HAS_EXPIRE_ONLY";
+    case 36: return "FUSE_DIRECT_IO_ALLOW_MMAP";
+    case 37: return "FUSE_PASSTHROUGH";
+    case 38: return "FUSE_NO_EXPORT_SUPPORT";
+    case 39: return "FUSE_HAS_RESEND";
+    case 40: return "FUSE_ALLOW_IDMAP";
+    case 41: return "FUSE_OVER_IO_URING";
+    case 42: return "FUSE_REQUEST_TIMEOUT";
+    default: return nullptr;
+    }
+}
+
+static bool init_flag_known(uint64_t bit) { return init_flag_name(bit) != nullptr; }
+
+// fuser session.rs 433-457: one debug record per capability of the INIT, with
+// fuser's words, after the reply was built.
+void log_capabilities(InitFlags supported, InitFlags requested) {
+    for (unsigned bit = 0; bit < 64; ++bit) {
+        const uint64_t one = 1ULL << bit;
+        if (one == InitFlags::FUSE_INIT_EXT_.bits()) {
+            continue;
+        }
+        const bool kernel_supports = supported.contains(InitFlags(one));
+        const bool we_requested = requested.contains(InitFlags(one));
+        const std::string name =
+            init_flag_known(bit) ? std::string(init_flag_name(bit)) : "(1 << " + std::to_string(bit) + ")";
+        if (we_requested && kernel_supports) {
+            LOG_DEBUG("capability {} enabled", name);
+        } else if (we_requested) {
+            LOG_DEBUG("capability {} not supported by kernel", name);
+        } else if (kernel_supports) {
+            LOG_DEBUG("capability {} not requested by client", name);
+        } else if (init_flag_known(bit)) {
+            LOG_DEBUG("capability {} not supported nor requested", name);
+        }
+    }
+}
+
 namespace {
 
 } // namespace
@@ -1231,7 +1313,15 @@ void cb_init(void *userdata, struct fuse_conn_info *conn) {
         KernelConfig cfg = kernel_config_impl(conn);
         const std::expected<void, int> res = st->filesystem->init(request, cfg);
         ::ovl::fuse::apply_kernel_config(conn, cfg);
-        (void)res;
+        log_capabilities(cfg.capabilities(), cfg.requested());
+        st->init_done = true;
+        // fuser session.rs 421-427: an init error is the INIT reply's errno and
+        // the session ends; run_impl and Session::new_ read it back through
+        // adapter_init_error and fail the way fuser's new() does.
+        if (!res.has_value()) {
+            st->init_error = res.error() > 0 ? res.error() : EIO;
+            ::fuse_session_exit(st->se);
+        }
     } catch (...) {
     }
 }
@@ -2034,6 +2124,14 @@ const void *adapter_lowlevel_ops(const void *state) {
 }
 
 size_t adapter_lowlevel_ops_size() { return sizeof(struct fuse_lowlevel_ops); }
+
+bool adapter_init_done(const void *state) {
+    return static_cast<const SessionState *>(state)->init_done;
+}
+
+int adapter_init_error(const void *state) {
+    return static_cast<const SessionState *>(state)->init_error;
+}
 
 void adapter_session_set(void *state, struct fuse_session *se) {
     static_cast<SessionState *>(state)->se = se;
