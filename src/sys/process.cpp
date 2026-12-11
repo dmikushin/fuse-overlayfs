@@ -60,26 +60,32 @@ std::vector<char *> argv_of(const std::vector<std::string> &args_list) {
 // The inherited environment with `env_add` laid over it, Command::env style.
 std::vector<std::string> env_with(const std::vector<std::pair<std::string, std::string>> &env_add) {
     std::vector<std::string> env;
-    for (char **e = environ; e != nullptr && *e != nullptr; ++e) {
-        env.emplace_back(*e);
-    }
+    std::vector<std::string> prefixes;
+    prefixes.reserve(env_add.size());
     for (const auto &[key, value] : env_add) {
-        std::string entry = key + "=" + value;
-        // A later addition for the same key replaces the inherited one, as
-        // Command::env does: execvpe uses the first match, so the inherited
-        // entry must go.
-        std::string prefix = key + "=";
-        bool replaced = false;
-        for (auto &existing : env) {
-            if (existing.compare(0, prefix.size(), prefix) == 0) {
-                existing = entry;
-                replaced = true;
+        (void)value;
+        prefixes.push_back(key + "=");
+    }
+    for (char **e = environ; e != nullptr && *e != nullptr; ++e) {
+        std::string_view entry(*e);
+        // EVERY inherited entry whose key is being overridden goes: environ can
+        // hold the same key twice, and execvpe() takes the first match, so
+        // leaving a duplicate behind would let the child read the stale value.
+        // Measured consequence for the trash classifier: a stale inherited
+        // GIT_DIR would point git at the client's repository.
+        bool overridden = false;
+        for (const auto &prefix : prefixes) {
+            if (entry.compare(0, prefix.size(), prefix) == 0) {
+                overridden = true;
                 break;
             }
         }
-        if (!replaced) {
-            env.push_back(std::move(entry));
+        if (!overridden) {
+            env.emplace_back(entry);
         }
+    }
+    for (const auto &[key, value] : env_add) {
+        env.push_back(key + "=" + value);
     }
     return env;
 }
@@ -126,6 +132,19 @@ void daemonize() {
 uint32_t geteuid() {
     // SAFETY: geteuid has no preconditions and cannot fail.
     return static_cast<uint32_t>(::geteuid());
+}
+
+// C++: Rust's runtime sets SIGPIPE to SIG_IGN before main() runs
+// (std::rt::init), so every write to a closed pipe in the Rust daemon returns
+// EPIPE and is handled. A C++ process keeps the default action, which kills it:
+// the trash classifier writing `input` to a git that exited early would die
+// where the Rust code got an ignorable Err. main() calls this.
+void ignore_sigpipe() {
+    struct sigaction action{};
+    action.sa_handler = SIG_IGN;
+    ::sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    ::sigaction(SIGPIPE, &action, nullptr);
 }
 
 // C++: not in sys/process.rs; see the note in process.hpp.
