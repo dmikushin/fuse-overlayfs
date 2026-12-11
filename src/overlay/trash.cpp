@@ -55,6 +55,35 @@ namespace ovl {
 std::optional<uint64_t> stamp_seq(std::string_view stamp);
 TrashEntries trash_load(std::string_view trash);
 
+/// What the trash holds, as (count, bytes) per class of entry (overlay.rs 5794-5827, in this
+/// file's range; the declaration is overlay.hpp's).
+TrashHolding TrashHolding::of(const TrashEntries& entries) {
+    TrashHolding h{.precious = {0, 0}, .unclassified = {0, 0}, .in_git = {0, 0}};
+    for (const auto& [stamp, e] : entries) {
+        (void)stamp;
+        std::pair<uint64_t, uint64_t>* slot = &h.unclassified;
+        if (e.class_ == TrashClass::InGit) {
+            slot = &h.in_git;
+        } else if (e.class_ == TrashClass::Precious) {
+            slot = &h.precious;
+        }
+        slot->first += 1;
+        slot->second += e.bytes;
+    }
+    return h;
+}
+
+/// Entries never evicted (precious, unclassified).
+uint64_t TrashHolding::fixed_count() const { return precious.first + unclassified.first; }
+
+uint64_t TrashHolding::fixed_bytes() const { return precious.second + unclassified.second; }
+
+/// How many bytes an entry of BYTES lacks under MAX once every evictable entry is gone.
+uint64_t TrashHolding::short_by(uint64_t bytes, uint64_t max) const {
+    const uint64_t total = fixed_bytes() + bytes;
+    return total > max ? total - max : 0;
+}
+
 /// Copy the regular file SRC to the new file DST (same mode), checking that
 /// SRC is still the file planned (IDENT: dev, ino) and regular. Opened with
 /// O_NONBLOCK and O_NOFOLLOW: nothing here can wait for another process.
