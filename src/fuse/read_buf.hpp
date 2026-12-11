@@ -14,8 +14,9 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <new>
 #include <span>
+#include <sys/mman.h>
 #include <utility>
 
 #include "fuse/ll/fuse_abi.hpp"
@@ -35,15 +36,33 @@ public:
     // holds FUSE_READ_BUF_SIZE bytes and as_mut() gives up to `align - 1` of
     // them to alignment, exactly as the Rust slice split does.
     //
-    // C++ deviation (measured, mnt): `vec![0; n]` is calloc, i.e. lazily zeroed
-    // pages, while std::vector<uint8_t>(n) value-initializes and the
-    // allocation then TOUCHES all 16 MiB: 4.8 ms of page faults before the
-    // first read, once per session AND once per worker (512 MiB of eager
-    // zeroing for threads=32), which put the workers after the mount the
-    // kernel makes visible (test-fix-F8-threads). make_unique_for_overwrite is
-    // the C++ spelling of calloc's promise: the bytes are unspecified until
-    // read(2) fills them, and nothing here reads them before that.
-    FuseReadBuf() : buffer_(std::make_unique_for_overwrite<uint8_t[]>(FUSE_READ_BUF_SIZE)) {}
+    // C++ deviation from fuser's `vec![0; BUFFER_SIZE]` (measured, see below):
+    // the storage is ONE anonymous mapping, not the allocator. A loop thread
+    // calls this before its first read (fuser's placement, session.rs 520-522)
+    // while the pool loop is still creating the workers, and at this size the
+    // C++ allocator is the expensive way to get 16 MiB:
+    //   malloc(16 MiB) in a fresh thread creates the thread's malloc arena and
+    //   then a 64 MiB arena heap, mprotecting 16.6 MiB of it -- 400-500 us
+    //   (measured: `setup fuser-N ... alloc_us=450-1400` with OVL_SPAWN_TRACE),
+    //   and the pool loop's next pthread_create stalls 0.3-1.0 ms behind it
+    //   (measured: `create_us` spikes; 32 workers took 6.4-6.6 ms here against
+    //   the Rust oracle's ~2 ms, so test-fix-F8-threads saw 13-24 of 35 tasks).
+    //   calloc -- the literal spelling of `vec![0; n]` -- is worse (memset of
+    //   16 MiB per worker: the pool takes 6.5-8.8 ms), and keeping the
+    //   allocation but doing it on the pool loop is worst of all (400 us of
+    //   arena work every third buffer, ~4.6 ms serialized).
+    //   mmap costs ~10 us of kernel work, creates no allocator state at all,
+    //   and every create stays flat (a 60-line reproduction of this loop's
+    //   shape: 1.1-1.3 ms with mappings against 2.6-3.2 ms with malloc and
+    //   stalls of 0.5-1.1 ms). Measured in the daemon: pool complete 4.9-5.4 ms
+    //   after exec and test-fix-F8-threads 10/10 in --ns, against the oracle's
+    //   4.0-4.3 ms.
+    // The bytes behave as Rust's do: private, zero-filled, and faulted in only
+    // on first touch (Rust's buffer is a 16 MiB window of its thread's arena
+    // heap, mprotected on the same lazy terms -- measured in the oracle's
+    // strace: mprotect of 16.6 MiB, one per worker). Nothing here reads a byte
+    // before read(2) has filled it, so no zeroing is lost.
+    FuseReadBuf() : buffer_(Mapping::make()) {}
 
     // A request buffer is up to 16 MiB + 4 KiB, one per loop thread for the
     // life of the session: copying it would be pointless and expensive.
@@ -60,36 +79,60 @@ public:
     //
     // "Returns a mutable reference to the aligned portion of the buffer."
     std::span<uint8_t> as_mut() {
+        uint8_t *const base = buffer_.get();
         constexpr size_t alignment = alignof(ll::fuse_in_header);
-        const size_t offset = alignment - (reinterpret_cast<uintptr_t>(buffer_.get()) % alignment);
+        const size_t offset = alignment - (reinterpret_cast<uintptr_t>(base) % alignment);
         if (offset == alignment) {
-            return std::span<uint8_t>(buffer_.get(), FUSE_READ_BUF_SIZE);
+            return std::span<uint8_t>(base, FUSE_READ_BUF_SIZE);
         }
-        return std::span<uint8_t>(buffer_.get(), FUSE_READ_BUF_SIZE).subspan(offset);
+        return std::span<uint8_t>(base, FUSE_READ_BUF_SIZE).subspan(offset);
     }
 
-    // The buffer over storage the pool loop made.
-    //
-    // C++ deviation (measured): a 16 MiB anonymous mapping faults in only when
-    // touched, and the first touch costs ~0.2 ms of kernel work per 2 MiB
-    // block. Allocated in a loop thread, that fault storm competes with the
-    // pool loop's next pthread_create (OVL_SPAWN_TRACE: ~15 stalls of
-    // 0.5-1.4 ms, pool complete 5-10 ms after the mount; the Rust oracle's ~2
-    // MiB stacks and lazily faulted heap finish in ~2 ms). The pool loop
-    // therefore makes the memory on its own thread, MOVES the ownership into
-    // worker N's thread, and the worker builds its FuseReadBuf over it and
-    // faults the pages in itself before the first read: no fd, no syscall
-    // beyond the faults the read would cause anyway. Nothing about the bytes
-    // changes: they are unspecified until read(2) fills them.
-    // A FuseReadBuf over EXISTING storage (no allocation): the pool loop makes
-    // the memory before the thread exists and the worker's loop takes it over.
-    explicit FuseReadBuf(std::unique_ptr<uint8_t[]> memory) : buffer_(std::move(memory)) {}
-
-    // The storage without the object, for the move described above.
-    std::unique_ptr<uint8_t[]> into_storage() { return std::move(buffer_); }
-
 private:
-    std::unique_ptr<uint8_t[]> buffer_;
+    // The one mapping the buffer lives in. Move-only: Rust's Vec is moved into
+    // the loop, and a copy would need a second 16 MiB mapping.
+    class Mapping {
+    public:
+        // FuseReadBuf::new() has no failure path in Rust: `vec![0; n]` aborts
+        // the process when the allocator cannot serve it. So does this; a
+        // bad_alloc is what operator new -- the previous spelling -- threw
+        // here, and no caller catches it.
+        static Mapping make() {
+            void *const p = ::mmap(nullptr, FUSE_READ_BUF_SIZE, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) {
+                throw std::bad_alloc();
+            }
+            return Mapping(static_cast<uint8_t *>(p));
+        }
+
+        Mapping(const Mapping &) = delete;
+        Mapping &operator=(const Mapping &) = delete;
+        Mapping(Mapping &&other) noexcept : base_(std::exchange(other.base_, nullptr)) {}
+        Mapping &operator=(Mapping &&other) noexcept {
+            if (this != &other) {
+                release();
+                base_ = std::exchange(other.base_, nullptr);
+            }
+            return *this;
+        }
+        ~Mapping() { release(); }
+
+        uint8_t *get() const { return base_; }
+
+    private:
+        explicit Mapping(uint8_t *base) : base_(base) {}
+        void release() {
+            if (base_ != nullptr) {
+                (void)::munmap(base_, FUSE_READ_BUF_SIZE);
+                base_ = nullptr;
+            }
+        }
+
+        uint8_t *base_ = nullptr;
+    };
+
+    Mapping buffer_;
 };
 
 } // namespace ovl::fuse

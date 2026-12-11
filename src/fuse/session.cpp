@@ -349,20 +349,16 @@ public:
     }
 
     // Everything a worker needs, placed by the POOL LOOP in its own storage
-    // (see Session::run): the thread that starts allocates nothing before its
-    // first read. Measured (OVL_SPAWN_TRACE without glibc's arenas limited):
-    // each started worker's first allocations created a malloc arena (a
-    // 128 MiB PROT_NONE reservation, ~0.4 ms of kernel work) and stalled the
-    // next pthread_create -- a gap of ~420 us every third create. The Rust
-    // oracle's workers make the same arenas (18 in a strace of threads=32)
-    // but its per-thread allocation is the 16 MiB receive buffer alone.
+    // (see Session::run). The one thing the worker does make for itself is its
+    // receive buffer, as in fuser (read_buf.rs: FuseReadBuf::new() is the
+    // first statement of event_loop) -- see FuseReadBuf for why that allocation
+    // must be a mapping and not operator new.
     struct Startup {
         std::string name;
         Channel ch;
         FilesystemHolder *filesystem = nullptr;
         SessionACL allowed = SessionACL::Owner;
         uint32_t session_owner = 0;
-        std::unique_ptr<uint8_t[]> receive_memory;
         std::expected<void, std::string> *result = nullptr;
     };
 
@@ -407,14 +403,14 @@ private:
 
     static void *run(void *arg) {
         // The startup block belongs to the pool loop (storage), not to this
-        // thread: nothing here allocates before the loop exists.
+        // thread; the buffer below is the worker's own, exactly as fuser's
+        // event_loop allocates it (session.rs 520-522).
         Startup *startup = static_cast<Startup *>(arg);
         // fuser: .name(thread_name) -- the name /proc/<pid>/task shows;
         // tests/test-fix-F8-threads.sh counts those tasks.
         (void)::pthread_setname_np(::pthread_self(), startup->name.c_str());
         SessionEventLoop event_loop(startup->name, std::move(startup->ch), startup->filesystem,
-                                    startup->allowed, startup->session_owner,
-                                    FuseReadBuf(std::move(startup->receive_memory)));
+                                    startup->allowed, startup->session_owner, FuseReadBuf());
         *startup->result = event_loop.event_loop();
         return nullptr;
     }
@@ -426,16 +422,17 @@ private:
 
 // fuser session.rs 237-330: Session::run.
 std::expected<void, std::string> Session::run() {
-    // glibc creates a malloc arena per THREAD on its first allocation (a
-    // PROT_NONE reservation, 128 MiB here), each ~0.4 ms of kernel work inside
-    // a pthread_create. MEASURED (strace -f -e mmap, threads=32): the Rust
-    // oracle's workers create 18 arenas too -- same glibc allocator -- but
-    // ~0.43 ms still follows every third create here, even when the worker's
-    // startup block is the pool's own storage and the thread allocates nothing
-    // before its first read. THE REASON IS NOT ESTABLISHED. What is measured:
-    // no M_ARENA_MAX override (a process-wide change whose contention cost for
-    // the overlay's other threads is unmeasured), and the workers are at most
-    // one iteration behind: the mount serves I/O throughout.
+    // Nothing below touches the allocator per worker: the receive buffers are
+    // mappings made by the workers themselves (FuseReadBuf). That is what keeps
+    // this loop flat. Measured on aaf71f6 (which allocated them here, with
+    // operator new): `spawn worker=N ... alloc_us=` was 8 us for two of every
+    // three buffers and 400-490 us for the third -- glibc serves 16 MiB chunks
+    // from the pool thread's arena heap, a 64 MiB heap holds three of them, and
+    // each new heap is an mmap of 128 MiB PROT_NONE plus the mprotect of the
+    // fresh 16.6 MiB window -- so the pool loop itself spent ~4.6 ms in malloc
+    // and finished 9.3-11.4 ms after exec, where the Rust oracle finishes at
+    // 4.0-4.3 ms. The 0.42 ms "gap after every third create" this loop used to
+    // show was that malloc, not the create (create_us stayed 30-60 us).
 
     // `let Session { filesystem, ch, mount: _do_not_umount_yet, allowed,
     // session_owner, proto_version: _, config } = self;` -- the fields stay in
@@ -497,21 +494,17 @@ std::expected<void, std::string> Session::run() {
     std::vector<std::expected<void, std::string>> loop_results(channels.size());
     std::vector<Worker::Startup> startups;
     startups.reserve(n_threads);
-    // See FuseReadBuf::Mut: the pool loop allocates each worker's 16 MiB
-    // receive buffer here, on this thread, before that worker exists.
-    const auto preallocated_memory = [](size_t /*index*/) {
-        return std::make_unique_for_overwrite<uint8_t[]>(FUSE_READ_BUF_SIZE);
-    };
     std::optional<std::string> spawn_error;
     for (size_t i = 0; i < channels.size(); ++i) {
         // Rust: SessionEventLoop { thread_name, filesystem: filesystem.clone(),
         // ch, allowed, session_owner } -- filesystem.clone() is the Arc of the
         // FilesystemHolder; here every loop shares the same holder.
         // The worker's startup block lives in the pool's own vector (see
-        // Worker::Startup): the thread allocates nothing before its first read.
+        // Worker::Startup): the thread makes only its own receive buffer, the
+        // allocation fuser's event_loop makes first.
         startups.emplace_back(Worker::Startup{"fuser-" + std::to_string(i), channels[i],
                                               &filesystem_, allowed, session_owner,
-                                              preallocated_memory(i), &loop_results[i]});
+                                              &loop_results[i]});
         const auto create_start = trace_spawn ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point();
         auto worker = Worker::spawn(&startups.back());
