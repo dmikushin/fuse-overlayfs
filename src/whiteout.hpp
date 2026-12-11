@@ -44,4 +44,4 @@ FsResult<void> delete_whiteout(int upper_fd, std::optional<int> dirfd, std::stri
 FsResult<void> create_whiteout(int dirfd, std::string_view parent_path, std::string_view name,
                                bool can_mknod);
 
-}  // namespace ovl::whiteout
+} // namespace ovl::whiteout

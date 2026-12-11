@@ -59,7 +59,7 @@ std::optional<uint32_t> read_proc_id(std::string_view path) {
     return parse_u32(std::string_view(text).substr(begin, end - begin + 1));
 }
 
-}  // namespace
+} // namespace
 
 OverflowIds OverflowIds::read() {
     OverflowIds ids;
@@ -137,4 +137,4 @@ uint32_t find_mapping(uint32_t id, const std::vector<IdMapping> &mappings, bool 
     return overflow_id;
 }
 
-}  // namespace ovl::mapping
+} // namespace ovl::mapping
