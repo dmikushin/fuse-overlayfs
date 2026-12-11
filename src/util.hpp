@@ -78,14 +78,13 @@ std::string io_error_display(int errno_value);
 /// `{:#o}` prints a leading "0" instead, which is a different string.)
 std::string rust_octal(uint32_t v);
 
-}  // namespace ovl
+} // namespace ovl
 
-template <>
-struct std::formatter<ovl::Dbg, char> {
+template <> struct std::formatter<ovl::Dbg, char> {
     constexpr auto parse(std::format_parse_context &ctx) {
         auto it = ctx.begin();
         if (it != ctx.end() && *it == '?') {
-            ++it;  // Rust `{:?}`: the value is already Debug-rendered
+            ++it; // Rust `{:?}`: the value is already Debug-rendered
         }
         if (it != ctx.end() && *it != '}') {
             throw std::format_error("invalid format specifier for ovl::Dbg");

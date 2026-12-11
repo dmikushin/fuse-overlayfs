@@ -31,9 +31,9 @@ StatOverrideMode OvlLayer::stat_override_mode() const { return ds->stat_override
 
 namespace layer {
 
-std::expected<std::vector<OvlLayer>, std::string> init_layers(
-    std::string_view lowerdir, std::optional<std::string_view> upperdir,
-    int nfs_filehandles_config, int xattr_permissions) {
+std::expected<std::vector<OvlLayer>, std::string>
+init_layers(std::string_view lowerdir, std::optional<std::string_view> upperdir,
+            int nfs_filehandles_config, int xattr_permissions) {
     std::vector<OvlLayer> layers;
     // C++: config's functions live directly in namespace ovl (config.rs is a
     // module, its helpers are free functions), so Rust's `config::parse_lowerdir`
@@ -51,14 +51,14 @@ std::expected<std::vector<OvlLayer>, std::string> init_layers(
         // Apply xattr_permissions config to set stat override mode
         if (ds->stat_override_mode() == StatOverrideMode::None) {
             switch (xattr_permissions) {
-                case 1:
-                    ds->set_stat_override(StatOverrideMode::Privileged);
-                    break;
-                case 2:
-                    ds->set_stat_override(StatOverrideMode::Containers);
-                    break;
-                default:
-                    break;
+            case 1:
+                ds->set_stat_override(StatOverrideMode::Privileged);
+                break;
+            case 2:
+                ds->set_stat_override(StatOverrideMode::Containers);
+                break;
+            default:
+                break;
             }
         }
 
@@ -81,8 +81,8 @@ std::expected<std::vector<OvlLayer>, std::string> init_layers(
 
         auto ds = std::make_unique<DirectAccess>();
         if (auto loaded = ds->load_data_source(dir); !loaded) {
-            return std::unexpected(std::format("failed to load lower layer {}: {}", dir,
-                                               loaded.error().to_string()));
+            return std::unexpected(
+                std::format("failed to load lower layer {}: {}", dir, loaded.error().to_string()));
         }
 
         if (nfs_filehandles_config == 2 && ds->nfs_filehandles() != 1) {
@@ -113,6 +113,6 @@ bool all_same_device(const std::vector<OvlLayer> &layers) {
     return true;
 }
 
-}  // namespace layer
+} // namespace layer
 
-}  // namespace ovl
+} // namespace ovl

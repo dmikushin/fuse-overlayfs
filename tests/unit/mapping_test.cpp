@@ -44,6 +44,13 @@ TEST(Mapping, test_parse_mappings_leading_colon) {
 TEST(Mapping, test_parse_mappings_invalid) {
     EXPECT_FALSE(parse_mappings("0:1000").has_value());
     EXPECT_FALSE(parse_mappings("abc:1000:1").has_value());
+    // Rust: format!("invalid mapping specified: {}", s), echoed verbatim.
+    const auto err = parse_mappings("0:1000");
+    ASSERT_FALSE(err.has_value());
+    EXPECT_EQ(err.error(), "invalid mapping specified: 0:1000");
+    const auto bad_number = parse_mappings("abc:1000:1");
+    ASSERT_FALSE(bad_number.has_value());
+    EXPECT_EQ(bad_number.error(), "invalid mapping specified: abc:1000:1");
 }
 
 TEST(Mapping, test_find_mapping_direct) {
