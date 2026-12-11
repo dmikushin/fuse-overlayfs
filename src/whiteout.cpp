@@ -40,12 +40,12 @@ FsResult<std::string_view> checked_name(std::string_view name) {
 }  // namespace
 
 FsResult<bool> is_directory_opaque(const DataSource &ds, std::string_view path) {
-    std::array<char, 16> buf{};
+    std::array<uint8_t, 16> buf{};
 
     // Try xattr-based detection first
     for (const std::string_view attr : {xattr::PRIVILEGED_OPAQUE_XATTR,
                                         xattr::UNPRIVILEGED_OPAQUE_XATTR, xattr::OPAQUE_XATTR}) {
-        const auto got = ds.getxattr(path, attr, std::span<char>(buf));
+        const auto got = ds.getxattr(path, attr, std::span<uint8_t>(buf));
         if (got && *got > 0 && buf[0] == 'y') {
             return true;
         }
