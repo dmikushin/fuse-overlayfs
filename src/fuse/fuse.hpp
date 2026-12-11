@@ -51,6 +51,10 @@
 #endif
 
 struct fuse_session;
+struct fuse_req;
+// libfuse3: fuse_req_t (fuse_lowlevel.h); declared here so that the header does
+// not need <fuse_lowlevel.h>.
+using fuse_req_t = struct fuse_req *;
 
 namespace ovl::fuse {
 
@@ -169,12 +173,16 @@ struct TimeOrNow {
     TimeOrNow(NowTag) {}                               // NOLINT, the same value
     TimeOrNow(std::chrono::system_clock::time_point t) // NOLINT: SpecificTime(t)
         : kind_(Kind::SpecificTime), time_(t) {}
+    // fuser: TimeOrNow::SpecificTime(t), spelled TimeOrNow{TimeOrNow::SpecificTime, t}
+    TimeOrNow(NowTag, std::chrono::system_clock::time_point t)
+        : kind_(Kind::SpecificTime), time_(t) {}
 
     bool is_now() const { return kind_ == Kind::Now; }
     std::chrono::system_clock::time_point time() const { return time_; }
 
     static const TimeOrNow Now;
-    static constexpr NowTag SpecificTime = NowTag{};
+    // fuser: TimeOrNow::SpecificTime(t), the constructor selector.
+    static const NowTag SpecificTime;
 
 private:
     enum class Kind { SpecificTime, Now };
@@ -576,6 +584,11 @@ private:
     uint32_t pid_ = 0;
 };
 
+// The request context the reply objects read after the fuse_req_t they hold:
+// the readdir reply buffer size (fuse_readdir's `size`), which fuser's reply
+// objects take as a constructor argument. Defined in fuse.cpp.
+struct RequestScope;
+
 // ---------------------------------------------------------------------------
 // Replies (fuser: reply.rs)
 // ---------------------------------------------------------------------------
@@ -594,8 +607,7 @@ private:
 class BackingId {
 public:
     BackingId() = default;
-    BackingId(fuse_session *se, int kernel_fd, int backing_id, int target_fd)
-        : se_(se), kernel_fd_(kernel_fd), backing_id_(backing_id), target_fd_(target_fd) {}
+    BackingId(int backing_id, int target_fd) : backing_id_(backing_id), target_fd_(target_fd) {}
     BackingId(BackingId &&other) noexcept;
     BackingId &operator=(BackingId &&other) noexcept;
     BackingId(const BackingId &) = delete;
@@ -605,9 +617,14 @@ public:
     // fuser: BackingId::backing_id, the value written into fuse_open_out.
     int backing_id() const { return backing_id_; }
 
+    // fuser: BackingId::create (passthrough.rs), used by the reply objects:
+    // registers FD with the kernel through the request's /dev/fuse connection
+    // (libfuse3: fuse_passthrough_open(req, fd)). Err: the text of the failing
+    // ioctl, as fuser's io::Error Displays it.
+    static std::expected<BackingId, std::string> create(fuse_req_t req, int fd);
+
 private:
-    fuse_session *se_ = nullptr;
-    int kernel_fd_ = -1;
+    void release();
     int backing_id_ = -1;
     // C++ deviation: fuser's FUSE_DEV_IOC_BACKING_OPEN keeps the target fd in
     // the kernel and the daemon keeps it open; fuse_passthrough_open does not
@@ -615,7 +632,7 @@ private:
     int target_fd_ = -1;
 };
 
-class ReplyCore; // fuse.cpp: one fuse_req_t, answered once
+class ReplyCore;  // fuse.cpp: one fuse_req_t, answered once
 
 #define OVL_FUSE_REPLY_TYPES(X)                                                                    \
     X(ReplyEmpty)                                                                                  \
@@ -635,7 +652,7 @@ class ReplyCore; // fuse.cpp: one fuse_req_t, answered once
 // fuser: ReplyEmpty
 class ReplyEmpty {
 public:
-    explicit ReplyEmpty(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyEmpty(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyEmpty(ReplyEmpty &&) noexcept = default;
     ReplyEmpty &operator=(ReplyEmpty &&) noexcept = default;
     ReplyEmpty(const ReplyEmpty &) = delete;
@@ -655,7 +672,7 @@ protected:
 // fuser: ReplyData
 class ReplyData {
 public:
-    explicit ReplyData(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyData(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyData(ReplyData &&) noexcept = default;
     ReplyData &operator=(ReplyData &&) noexcept = default;
     ReplyData(const ReplyData &) = delete;
@@ -676,7 +693,7 @@ private:
 // fuser: ReplyEntry
 class ReplyEntry {
 public:
-    explicit ReplyEntry(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyEntry(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyEntry(ReplyEntry &&) noexcept = default;
     ReplyEntry &operator=(ReplyEntry &&) noexcept = default;
     ReplyEntry(const ReplyEntry &) = delete;
@@ -696,7 +713,7 @@ private:
 // fuser: ReplyAttr
 class ReplyAttr {
 public:
-    explicit ReplyAttr(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyAttr(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyAttr(ReplyAttr &&) noexcept = default;
     ReplyAttr &operator=(ReplyAttr &&) noexcept = default;
     ReplyAttr(const ReplyAttr &) = delete;
@@ -715,7 +732,7 @@ private:
 // fuser: ReplyOpen
 class ReplyOpen {
 public:
-    explicit ReplyOpen(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyOpen(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyOpen(ReplyOpen &&) noexcept = default;
     ReplyOpen &operator=(ReplyOpen &&) noexcept = default;
     ReplyOpen(const ReplyOpen &) = delete;
@@ -741,7 +758,7 @@ private:
 // fuser: ReplyWrite
 class ReplyWrite {
 public:
-    explicit ReplyWrite(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyWrite(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyWrite(ReplyWrite &&) noexcept = default;
     ReplyWrite &operator=(ReplyWrite &&) noexcept = default;
     ReplyWrite(const ReplyWrite &) = delete;
@@ -760,7 +777,7 @@ private:
 // fuser: ReplyStatfs
 class ReplyStatfs {
 public:
-    explicit ReplyStatfs(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyStatfs(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyStatfs(ReplyStatfs &&) noexcept = default;
     ReplyStatfs &operator=(ReplyStatfs &&) noexcept = default;
     ReplyStatfs(const ReplyStatfs &) = delete;
@@ -781,7 +798,7 @@ private:
 // fuser: ReplyCreate
 class ReplyCreate {
 public:
-    explicit ReplyCreate(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyCreate(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyCreate(ReplyCreate &&) noexcept = default;
     ReplyCreate &operator=(ReplyCreate &&) noexcept = default;
     ReplyCreate(const ReplyCreate &) = delete;
@@ -806,7 +823,7 @@ private:
 // fuser: ReplyIoctl
 class ReplyIoctl {
 public:
-    explicit ReplyIoctl(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyIoctl(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyIoctl(ReplyIoctl &&) noexcept = default;
     ReplyIoctl &operator=(ReplyIoctl &&) noexcept = default;
     ReplyIoctl(const ReplyIoctl &) = delete;
@@ -827,7 +844,7 @@ private:
 // fuser: ReplyLseek
 class ReplyLseek {
 public:
-    explicit ReplyLseek(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyLseek(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyLseek(ReplyLseek &&) noexcept = default;
     ReplyLseek &operator=(ReplyLseek &&) noexcept = default;
     ReplyLseek(const ReplyLseek &) = delete;
@@ -846,7 +863,7 @@ private:
 // fuser: ReplyXattr
 class ReplyXattr {
 public:
-    explicit ReplyXattr(std::shared_ptr<ReplyCore> core) : core_(std::move(core)) {}
+    ReplyXattr(std::shared_ptr<ReplyCore> core, const RequestScope *scope) : core_(std::move(core)) { (void)scope; }
     ReplyXattr(ReplyXattr &&) noexcept = default;
     ReplyXattr &operator=(ReplyXattr &&) noexcept = default;
     ReplyXattr(const ReplyXattr &) = delete;
@@ -870,7 +887,7 @@ private:
 // DirEntList)
 class ReplyDirectory : public ReplyEmpty {
 public:
-    ReplyDirectory(std::shared_ptr<ReplyCore> core, size_t size);
+    ReplyDirectory(std::shared_ptr<ReplyCore> core, const RequestScope *scope);
     ReplyDirectory(ReplyDirectory &&) noexcept;
     ReplyDirectory &operator=(ReplyDirectory &&) noexcept;
     ReplyDirectory(const ReplyDirectory &) = delete;
@@ -885,20 +902,14 @@ public:
     // Reply to a request with the given error code (ReplyEmpty::error)
 
 private:
-    struct Ent {
-        uint64_t ino;
-        uint64_t offset;
-        FileType kind;
-        std::string name;
-    };
-    std::vector<Ent> entries_;
-    size_t size_;
+    struct State; // fuse.cpp: the entries added so far
+    std::unique_ptr<State> state_;
 };
 
 // fuser: ReplyDirectoryPlus
 class ReplyDirectoryPlus : public ReplyEmpty {
 public:
-    ReplyDirectoryPlus(std::shared_ptr<ReplyCore> core, size_t size);
+    ReplyDirectoryPlus(std::shared_ptr<ReplyCore> core, const RequestScope *scope);
     ReplyDirectoryPlus(ReplyDirectoryPlus &&) noexcept;
     ReplyDirectoryPlus &operator=(ReplyDirectoryPlus &&) noexcept;
     ReplyDirectoryPlus(const ReplyDirectoryPlus &) = delete;
@@ -915,16 +926,8 @@ public:
     // Reply to a request with the given error code (ReplyEmpty::error)
 
 private:
-    struct Ent {
-        INodeNo ino;
-        uint64_t offset;
-        std::string name;
-        Duration ttl;
-        FileAttr attr;
-        Generation generation;
-    };
-    std::vector<Ent> entries_;
-    size_t size_;
+    struct State; // fuse.cpp: the entries added so far
+    std::unique_ptr<State> state_;
 };
 
 // ---------------------------------------------------------------------------
