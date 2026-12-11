@@ -97,15 +97,14 @@ std::string timestamp_seconds();
 /// Test/initialisation helper: forget the filter directives and the sink.
 void reset_for_test();
 
-}  // namespace ovl::log
+} // namespace ovl::log
 
-#define OVL_LOG_(level_, ...)                                                                \
-    do {                                                                                     \
-        if (::ovl::log::enabled(level_)) {                                                   \
-            static const ::std::string ovl_log_target_ =                                     \
-                ::ovl::log::target_for_file(__FILE__);                                       \
-            ::ovl::log::write(level_, ovl_log_target_, ::std::format(__VA_ARGS__));           \
-        }                                                                                    \
+#define OVL_LOG_(level_, ...)                                                                      \
+    do {                                                                                           \
+        if (::ovl::log::enabled(level_)) {                                                         \
+            static const ::std::string ovl_log_target_ = ::ovl::log::target_for_file(__FILE__);    \
+            ::ovl::log::write(level_, ovl_log_target_, ::std::format(__VA_ARGS__));                \
+        }                                                                                          \
     } while (0)
 
 #define LOG_ERROR(...) OVL_LOG_(::ovl::log::Level::Error, __VA_ARGS__)

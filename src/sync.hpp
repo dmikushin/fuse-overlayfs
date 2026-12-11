@@ -20,8 +20,7 @@ namespace ovl {
 // C++: `Mutex::try_lock` is not provided: Rust's returns an Option<MutexGuard>,
 // which a C++ guard cannot express as safely, and nothing outside Rust's tests
 // calls it.
-template <typename T>
-class MutexGuard {
+template <typename T> class MutexGuard {
 public:
     MutexGuard(std::unique_lock<std::mutex> lock, T *data) : lock_(std::move(lock)), data_(data) {}
 
@@ -37,8 +36,7 @@ private:
 };
 
 /// Guard handed out by RwLock<T>::read(); Rust: `RwLockReadGuard<'_, T>`.
-template <typename T>
-class RwLockReadGuard {
+template <typename T> class RwLockReadGuard {
 public:
     RwLockReadGuard(std::shared_lock<std::shared_mutex> lock, const T *data)
         : lock_(std::move(lock)), data_(data) {}
@@ -56,8 +54,7 @@ private:
 };
 
 /// Guard handed out by RwLock<T>::write(); Rust: `RwLockWriteGuard<'_, T>`.
-template <typename T>
-class RwLockWriteGuard {
+template <typename T> class RwLockWriteGuard {
 public:
     RwLockWriteGuard(std::unique_lock<std::shared_mutex> lock, T *data)
         : lock_(std::move(lock)), data_(data) {}
@@ -75,8 +72,7 @@ private:
 };
 
 /// Rust: `parking_lot::Mutex<T>`.
-template <typename T>
-class Mutex {
+template <typename T> class Mutex {
 public:
     Mutex() = default;
     explicit Mutex(T value) : data_(std::move(value)) {}
@@ -97,8 +93,7 @@ private:
 };
 
 /// Rust: `parking_lot::RwLock<T>`.
-template <typename T>
-class RwLock {
+template <typename T> class RwLock {
 public:
     RwLock() = default;
     explicit RwLock(T value) : data_(std::move(value)) {}
@@ -123,4 +118,4 @@ private:
     T data_;
 };
 
-}  // namespace ovl
+} // namespace ovl

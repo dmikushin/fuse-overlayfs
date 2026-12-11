@@ -1,0 +1,11 @@
+# Tests that must not run next to another test, run-parity.sh runs them alone.
+# Format: <test name>  # <evidence>
+#
+# test-max-upper: its daemon_pid() (tests/test-max-upper.sh:39-50) matches any
+# process whose command line contains "fuse-overlayfs" and " merged " and
+# "lowerdir=lower" and whose cwd is "/" -- which is every daemonized daemon of
+# every other test that mounts relative paths. Measured 2026-12-11: under -j 8
+# test-max-upper picked the daemon of test-stress
+# ("fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=workdir merged",
+# cwd "/") and its umnt() polled `kill -0 <that pid>` for 3.5 minutes.
+test-max-upper

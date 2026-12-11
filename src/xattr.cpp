@@ -19,7 +19,8 @@ bool can_access_xattr(std::string_view name, StatOverrideMode stat_override_mode
     if (name.starts_with(UNPRIVILEGED_XATTR_PREFIX)) {
         return false;
     }
-    if (stat_override_mode == StatOverrideMode::Containers && name.starts_with(XATTR_SECURITY_PREFIX)) {
+    if (stat_override_mode == StatOverrideMode::Containers &&
+        name.starts_with(XATTR_SECURITY_PREFIX)) {
         return false;
     }
     return true;
@@ -34,7 +35,7 @@ bool is_encoded_xattr_name(std::string_view name, StatOverrideMode stat_override
 }
 
 std::optional<std::string_view> decode_xattr_name(std::string_view name,
-                                                 StatOverrideMode stat_override_mode) {
+                                                  StatOverrideMode stat_override_mode) {
     if (is_encoded_xattr_name(name, stat_override_mode)) {
         return name.substr(XATTR_CONTAINERS_OVERRIDE_PREFIX.size());
     }
@@ -96,4 +97,4 @@ std::string filter_xattr_list(std::string_view buf, StatOverrideMode stat_overri
     return result;
 }
 
-}  // namespace ovl::xattr
+} // namespace ovl::xattr
