@@ -176,6 +176,14 @@ build_fuse_mount_options(const std::vector<std::string> &options);
 } // namespace
 
 int main(int argc, char **argv) {
+    // Rust: the std runtime ignores SIGPIPE at process start (lang_start calls
+    // rtinit before main), so a write to a pipe whose reader is gone returns
+    // EPIPE instead of killing the process -- the trash classifier writes the
+    // object list to git's stdin and sees a failed write when git exits first.
+    // C++: the default action of SIGPIPE terminates the process, so the same
+    // disposition is set here, before any thread, fork or write.
+    ::signal(SIGPIPE, SIG_IGN);
+
     std::vector<std::string> args;
     args.reserve(argc > 0 ? static_cast<size_t>(argc) : 1);
     for (int i = 0; i < argc; ++i) {
