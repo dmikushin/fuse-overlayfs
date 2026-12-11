@@ -1,0 +1,9 @@
+# Formatting for the C++ port. The repository carried no .clang-format, so this
+# is the fallback style mandated by the port plan (section 3): LLVM, 4-space
+# indent, 100 columns. Every translated file uses it.
+---
+BasedOnStyle: LLVM
+IndentWidth: 4
+ColumnLimit: 100
+AccessModifierOffset: -4
+SortIncludes: false
