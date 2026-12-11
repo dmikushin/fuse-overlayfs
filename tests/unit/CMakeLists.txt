@@ -43,8 +43,11 @@ foreach(test_source IN LISTS OVL_UNIT_TESTS)
     # fuseproto: the fuser-protocol stack, so a tests/unit/fuse_*_test.cpp can
     # call it. A static library pulls only the objects a test references, so a
     # test that never touches the stack is unaffected by what is in it.
+    # jemalloc: the tests must allocate the way the shipped daemon does, so the
+    # same allocator is linked here (empty under the asan preset -- ASan is the
+    # allocator there; see the top-level CMakeLists.txt).
     target_link_libraries(${test_target} PRIVATE "$<LINK_GROUP:RESCAN,ovl,fuseproto>"
-                          GTest::gtest GTest::gtest_main)
+                          GTest::gtest GTest::gtest_main ${OVL_JEMALLOC_TARGET})
     set_target_properties(${test_target} PROPERTIES
                           RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     add_dependencies(unit_tests ${test_target})

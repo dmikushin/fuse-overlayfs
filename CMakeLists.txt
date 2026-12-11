@@ -67,6 +67,41 @@ endif()
 find_package(Threads REQUIRED)
 
 # ---------------------------------------------------------------------------
+# jemalloc: the allocator the daemon and the tests run on
+# ---------------------------------------------------------------------------
+# third_party/jemalloc is the owner's fork, which carries a CMake build of
+# upstream's configure.ac/Makefile.in. On Linux JEMALLOC_PREFIX is empty, so the
+# archive defines malloc, free, calloc, realloc, posix_memalign and the other
+# public names, and JEMALLOC_CXX (on by default) adds operator new/delete in
+# src/jemalloc_cpp.cpp; linking it in front of libc makes the executable's
+# references resolve into jemalloc instead of glibc. That is what lets the
+# per-worker 16 MiB receive buffer (src/fuse/read_buf.hpp) be an ordinary C++
+# allocation: 16 MiB from a fresh glibc thread costs an arena heap and an
+# mprotect of 16.6 MiB (400-500 us, measured), while jemalloc serves it from
+# its huge page allocator without touching the bytes.
+#
+# AddressSanitizer is the one exception, and it is not an option: ASan replaces
+# malloc/free itself (its interceptor is linked ahead of every definition and it
+# needs the shadow mapping of the real allocations), so a second malloc
+# implementation in the same binary is at best ignored and at worst a source of
+# false reports. With OVL_SANITIZE the sanitizer IS the allocator under test and
+# jemalloc is not linked at all -- target jemalloc::jemalloc does not exist,
+# which every consumer below checks.
+set(OVL_JEMALLOC_TARGET "")
+if(OVL_SANITIZE)
+    message(STATUS "fuse-overlayfs: sanitizers on, jemalloc not linked (ASan replaces malloc)")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/jemalloc/CMakeLists.txt")
+    add_subdirectory(third_party/jemalloc EXCLUDE_FROM_ALL)
+    set(OVL_JEMALLOC_TARGET jemalloc::jemalloc)
+    message(STATUS "fuse-overlayfs: jemalloc from third_party/jemalloc")
+else()
+    # A tree without the submodule (and without sanitizers) builds against
+    # glibc's allocator; the 16 MiB buffer then takes the arena-heap path the
+    # perf report measured, which is slow but correct.
+    message(STATUS "fuse-overlayfs: jemalloc submodule absent, glibc malloc is the allocator")
+endif()
+
+# ---------------------------------------------------------------------------
 # ovl: the ported library
 # ---------------------------------------------------------------------------
 
@@ -116,7 +151,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
     # ovl + fuseproto, rescanned: the two static libraries reference each other
     # (the overlay calls the fuse replies, the fuse stack calls the overlay's
     # sys wrappers), and a plain link line only walks archives once.
-    target_link_libraries(fuse-overlayfs PRIVATE "$<LINK_GROUP:RESCAN,ovl,fuseproto>")
+    target_link_libraries(fuse-overlayfs PRIVATE "$<LINK_GROUP:RESCAN,ovl,fuseproto>"
+                          ${OVL_JEMALLOC_TARGET})
     set_target_properties(fuse-overlayfs PROPERTIES
                           RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     install(TARGETS fuse-overlayfs RUNTIME DESTINATION bin)
