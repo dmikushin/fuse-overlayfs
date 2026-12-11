@@ -29,6 +29,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -44,6 +45,22 @@
 
 #include <fuse3/fuse_lowlevel.h>
 #include <fuse3/fuse_opt.h>
+#include <sys/ioctl.h>
+
+// struct fuse_backing_map and FUSE_DEV_IOC_BACKING_OPEN, as libfuse3's own
+// fuse_lowlevel.c has them (they are not in any public header; <linux/fuse.h>
+// cannot be included here because its FUSE_* macros collide with fuse.hpp's
+// flag constants). fuser ll/ioctl.rs declares the same struct and the same
+// _IOW('fuse', 1, struct fuse_backing_map) request.
+struct ovl_fuse_backing_map {
+    uint32_t fd;
+    uint32_t flags;
+    uint64_t padding;
+};
+#define OVL_FUSE_DEV_IOC_BACKING_OPEN _IOW(229, 1, struct ovl_fuse_backing_map)
+static_assert(sizeof(ovl_fuse_backing_map) == 16, "fuse_backing_map is 16 bytes");
+static_assert(offsetof(ovl_fuse_backing_map, fd) == 0, "fuse_backing_map.fd first");
+
 
 namespace ovl::fuse {
 
@@ -336,13 +353,11 @@ void ReplyEntry::entry(const Duration &ttl, const FileAttr &attr, Generation gen
     }
     struct fuse_entry_param e;
     set_entry(attr, generation, &e);
-    // fuser reply.rs 223-233: entry_valid = ttl, attr_valid = ATTRIBUTE_TIMEOUT,
-    // which is Duration::ZERO (ll/reply.rs 26). overlay.rs relies on it:
-    // lookup passes Duration::ZERO for an underlying hardlink (lines 2634-2641,
-    // 2716-2723) so that the kernel re-asks for the file attributes, and a
-    // nonzero attr_valid there served stale attributes (review D2).
+    // fuser reply.rs 223-233: entry() sends new_entry(ino, gen, attr, ttl, ttl),
+    // entry_valid and attr_valid both the ttl the caller passes; overlay.rs
+    // passes Duration::ZERO for an underlying hardlink (2634-2641, 2716-2723).
     e.entry_timeout = seconds_of_duration(ttl);
-    e.attr_timeout = 0.0;
+    e.attr_timeout = seconds_of_duration(ttl);
     fuse_reply_entry(req, &e);
 }
 
@@ -467,9 +482,9 @@ void ReplyCreate::created(const Duration &ttl, const FileAttr &attr, Generation 
     struct fuse_entry_param e;
     set_entry(attr, generation, &e);
     e.entry_timeout = seconds_of_duration(ttl);
-    // fuser reply.rs 445-462: new_create(ttl, attr, ...) -> entry_valid = ttl,
-    // attr_valid = ATTRIBUTE_TIMEOUT (ZERO, ll/reply.rs 26), as for an entry.
-    e.attr_timeout = 0.0;
+    // fuser reply.rs 445-462: new_create(ttl, attr, ...) sends entry_valid =
+    // attr_valid = ttl, as entry() does.
+    e.attr_timeout = seconds_of_duration(ttl);
     struct fuse_file_info fi;
     std::memset(&fi, 0, sizeof(fi));
     apply_fopen_flags(&fi, flags, -1, fh);
@@ -493,9 +508,9 @@ void ReplyCreate::created_passthrough(const Duration &ttl, const FileAttr &attr,
     struct fuse_entry_param e;
     set_entry(attr, generation, &e);
     e.entry_timeout = seconds_of_duration(ttl);
-    // fuser reply.rs 445-462: new_create(ttl, attr, ...) -> entry_valid = ttl,
-    // attr_valid = ATTRIBUTE_TIMEOUT (ZERO, ll/reply.rs 26), as for an entry.
-    e.attr_timeout = 0.0;
+    // fuser reply.rs 445-462: new_create(ttl, attr, ...) sends entry_valid =
+    // attr_valid = ttl, as entry() does.
+    e.attr_timeout = seconds_of_duration(ttl);
     struct fuse_file_info fi;
     std::memset(&fi, 0, sizeof(fi));
     apply_fopen_flags(&fi, flags | FopenFlags::FOPEN_PASSTHROUGH, backing_id.backing_id(), fh);
@@ -758,35 +773,50 @@ void BackingId::release() {
         ::close(target_fd_);
         target_fd_ = -1;
     }
-    // fuser's Drop sends FUSE_DEV_IOC_BACKING_CLOSE on the /dev/fuse fd, which
-    // it holds independently of any request; libfuse3's fuse_passthrough_close
-    // requires the request that registered the id, and that request was
-    // answered when the open/create reply was sent. C++ deviation: without a
-    // request at release time the kernel keeps the backing map entry until the
-    // connection ends. Not measured: whether test-passthrough.sh (plan P4) can
-    // tell, the kernel dropping it with the inode's last open handle.
     backing_id_ = -1;
 }
 
 // fuser BackingId::create (passthrough.rs): FUSE_DEV_IOC_BACKING_OPEN on the
-// session's /dev/fuse becomes libfuse3's fuse_passthrough_open(req, fd). The
-// kernel keeps its reference to the open file; fuse_passthrough_open does not
-// take an fd, so the adapter keeps its own copy while the id lives.
+// session's /dev/fuse, with struct fuse_backing_map { fd, flags, padding }.
+// C++ deviation: libfuse3's fuse_passthrough_open is not used, because it
+// prints "fuse: passthrough_open: <err>" on stderr for every failure, and
+// resolves the id with a plain check that hid a failed attempt (measured,
+// unprivileged uid: the kernel answers EPERM, the overlay logged "open: using
+// passthrough" and the kernel ignored the bogus id). The ioctl is the one
+// fuser issues; its result is what the overlay acts on.
 std::expected<BackingId, std::string> BackingId::create(fuse_req_t req, int fd) {
     if (fd < 0 || req == nullptr) {
         return std::unexpected(error_text(EINVAL));
     }
+    // fuse_req_t begins with the fuse_session it belongs to (fuse_lowlevel.h:
+    // the request handle of the low-level API); libfuse3 offers no accessor.
+    const int fuse_fd = ::fuse_session_fd(*reinterpret_cast<fuse_session **>(req));
+    if (fuse_fd < 0) {
+        return std::unexpected(error_text(EBADF));
+    }
+    // The kernel takes the id even when it refuses the fd; fuser keeps its own
+    // open file for the whole life of the id, so the adapter does too.
     const int target = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (target < 0) {
         return std::unexpected(error_text(errno));
     }
-    const int backing = fuse_passthrough_open(req, target);
-    if (backing < 0) {
+    struct ovl_fuse_backing_map map;
+    std::memset(&map, 0, sizeof(map));
+    map.fd = static_cast<uint32_t>(target);
+    map.flags = 0;
+    int id = -1;
+    if (::ioctl(fuse_fd, OVL_FUSE_DEV_IOC_BACKING_OPEN, &map) != 0) {
         const int err = errno != 0 ? errno : EINVAL;
         ::close(target);
         return std::unexpected(error_text(err));
     }
-    return BackingId(backing, target);
+    // The ioctl wrote the id into the fd field, as libfuse3 reads it back.
+    id = static_cast<int>(map.fd);
+    if (id <= 0) {
+        ::close(target);
+        return std::unexpected(error_text(EINVAL));
+    }
+    return BackingId(id, target);
 }
 
 // ---------------------------------------------------------------------------
@@ -999,6 +1029,8 @@ void dispatch(fuse_req_t req, Fn fn, const RequestScope *scope = nullptr, bool a
 // KernelConfig <-> fuse_conn_info (fuser lib.rs 208-392, session.rs 412-473)
 // ---------------------------------------------------------------------------
 
+
+} // namespace
 // C++ deviation: libfuse3 names a capability in a different bit than the
 // kernel does (fuse_common.h FUSE_CAP_* against linux/fuse.h FUSE_*):
 // HANDLE_KILLPRIV 20 vs 19, POSIX_ACL 19 vs 20, HANDLE_KILLPRIV_V2 21 vs 28,
@@ -1092,7 +1124,9 @@ uint64_t from_libfuse_caps(uint64_t libfuse_bits) {
     return out;
 }
 
-KernelConfig kernel_config_of(const struct fuse_conn_info *conn) {
+
+namespace {
+KernelConfig kernel_config_impl(const struct fuse_conn_info *conn) {
     // fuser session.rs 412: the kernel's capabilities, its max_readahead and
     // the protocol version it reported.
     const InitFlags capabilities{from_libfuse_caps(conn->capable_ext)};
@@ -1101,7 +1135,11 @@ KernelConfig kernel_config_of(const struct fuse_conn_info *conn) {
 }
 
 // The INIT reply: the flags the filesystem requested, and the limits it set
-// (fuser session.rs 429-473).
+// (fuser session.rs 429-473). Exported (fuse.hpp): the session applies it too.
+KernelConfig kernel_config_of(const struct fuse_conn_info *conn) { return kernel_config_impl(conn); }
+
+} // namespace
+
 void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg) {
     // add_capabilities refuses what the kernel does not offer, so requested is
     // a subset of the kernel's capabilities.
@@ -1121,6 +1159,8 @@ void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg) {
     conn->time_gran = static_cast<uint32_t>(gran > 0 ? gran : 1);
     conn->max_backing_stack_depth = cfg.max_stack_depth();
 }
+
+namespace {
 
 } // namespace
 
@@ -1188,9 +1228,9 @@ void cb_init(void *userdata, struct fuse_conn_info *conn) {
     }
     try {
         Request request(0, 0, 0, 0);
-        KernelConfig cfg = kernel_config_of(conn);
+        KernelConfig cfg = kernel_config_impl(conn);
         const std::expected<void, int> res = st->filesystem->init(request, cfg);
-        apply_kernel_config(conn, cfg);
+        ::ovl::fuse::apply_kernel_config(conn, cfg);
         (void)res;
     } catch (...) {
     }
@@ -2224,10 +2264,12 @@ const TimeOrNow::NowTag TimeOrNow::SpecificTime{};
 // Test hooks (fuse_adapter_test.cpp): the capability translation between the
 // kernel's and libfuse3's bit numbers. They only forward; the adapter uses the
 // same two functions.
-KernelConfig kernel_config_for_test(struct fuse_conn_info *conn) { return kernel_config_of(conn); }
+KernelConfig kernel_config_for_test(struct fuse_conn_info *conn) {
+    return kernel_config_impl(conn);
+}
 
 void apply_kernel_config_for_test(struct fuse_conn_info *conn, const KernelConfig &cfg) {
-    apply_kernel_config(conn, cfg);
+    ::ovl::fuse::apply_kernel_config(conn, cfg);
 }
 
 } // namespace ovl::fuse

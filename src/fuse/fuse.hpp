@@ -52,6 +52,7 @@
 
 struct fuse_session;
 struct fuse_req;
+struct fuse_conn_info;
 // libfuse3: fuse_req_t (fuse_lowlevel.h); declared here so that the header does
 // not need <fuse_lowlevel.h>.
 using fuse_req_t = struct fuse_req *;
@@ -1225,10 +1226,18 @@ class BackgroundSession; // defined below, returned by Session::spawn()
 // session: its fuse_lowlevel_ops, filesystem and ACL. The returned handle
 // owns the state and the session keeps it for the whole loop.
 std::shared_ptr<void> adapter_state_new(Filesystem *fs, SessionACL acl);
+// fuse.cpp: the KernelConfig of an INIT the session drives itself, and the
+// capability bits libfuse3 understands (fuse_common.h FUSE_CAP_*) translated to
+// and from the kernel's (fuse.hpp InitFlags).
+KernelConfig kernel_config_of(const struct fuse_conn_info *conn);
+void apply_kernel_config(struct fuse_conn_info *conn, const KernelConfig &cfg);
+uint64_t to_libfuse_caps(uint64_t kernel_bits);
+uint64_t from_libfuse_caps(uint64_t libfuse_bits);
 // The fuse_lowlevel_ops of the state (a struct fuse_lowlevel_ops*).
 const void *adapter_lowlevel_ops(const void *state);
 size_t adapter_lowlevel_ops_size();
 void adapter_session_set(void *state, struct fuse_session *se);
+void adapter_init(void *state, struct fuse_conn_info *conn);
 
 // fuser: pub struct Session<FS>: a mounted filesystem and its event loop.
 // The adapter owns the Filesystem for the whole session (fuser keeps it inside
