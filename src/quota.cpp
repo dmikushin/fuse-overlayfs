@@ -325,31 +325,61 @@ void cobble_libstop(UpperQuota &q) {
             q.state.scanning = true;
             q.state.grown_during_scan = 0;
         }
-        const auto started = std::chrono::steady_clock::now();
-        const uint64_t total = measure(q.roots);
-        std::lock_guard<std::mutex> guard(q.state_mutex);
-        State &s = q.state;
-        const bool first = !s.measured;
-        const uint64_t grown = s.grown_during_scan;
-        s.used = saturating_add(total, grown);
-        LOG_INFO("max_upper_bytes: measured {} bytes over {} in {} ms ({} bytes grown meanwhile)",
-                 total, ovl::dbg(q.roots),
-                 std::chrono::duration_cast<std::chrono::milliseconds>(
-                     std::chrono::steady_clock::now() - started)
-                     .count(),
-                 grown);
-        // Growth during the walk may be counted twice (seen by the walk and
-        // settled): measure again to correct it.
-        if (s.grown_during_scan > 0) {
-            s.wanted = true;
-        }
-        s.scanning = false;
-        s.measured = true;
-        last = std::chrono::steady_clock::now();
-        if (first && s.used > q.cap) {
-            LOG_WARN("max_upper_bytes: {} charge {} bytes, above the cap {}; growth fails with "
-                     "ENOSPC until it shrinks",
-                     ovl::dbg(q.roots), s.used, q.cap);
+        // The walk allocates (its directory stack, the path strings, the set of
+        // seen inodes). A thread body may not let that exception out: it would
+        // reach the std::thread entry point and terminate the daemon, mounted
+        // filesystem and all. A round that could not be measured is retried:
+        // wanted is re-armed, scanning cleared, and the next wake re-walks.
+        try {
+            const auto started = std::chrono::steady_clock::now();
+            const uint64_t total = measure(q.roots);
+            std::lock_guard<std::mutex> guard(q.state_mutex);
+            State &s = q.state;
+            const bool first = !s.measured;
+            const uint64_t grown = s.grown_during_scan;
+            s.used = saturating_add(total, grown);
+            LOG_INFO(
+                "max_upper_bytes: measured {} bytes over {} in {} ms ({} bytes grown meanwhile)",
+                total, ovl::dbg(q.roots),
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started)
+                    .count(),
+                grown);
+            // Growth during the walk may be counted twice (seen by the walk and
+            // settled): measure again to correct it.
+            if (s.grown_during_scan > 0) {
+                s.wanted = true;
+            }
+            s.scanning = false;
+            s.measured = true;
+            last = std::chrono::steady_clock::now();
+            if (first && s.used > q.cap) {
+                LOG_WARN("max_upper_bytes: {} charge {} bytes, above the cap {}; growth fails with "
+                         "ENOSPC until it shrinks",
+                         ovl::dbg(q.roots), s.used, q.cap);
+            }
+        } catch (const std::exception &e) {
+            {
+                std::lock_guard<std::mutex> guard(q.state_mutex);
+                q.state.scanning = false;
+                // The cap keeps being enforced on the growth since start; the
+                // next refusal asks for another round.
+                q.state.wanted = true;
+            }
+            // last keeps the loop's RECONCILE back-off, so an exhausted heap is
+            // not walked again in a tight loop.
+            last = std::chrono::steady_clock::now();
+            LOG_WARN("max_upper_bytes: measuring {}: {}; the counter is not corrected this round",
+                     ovl::dbg(q.roots), e.what());
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> guard(q.state_mutex);
+                q.state.scanning = false;
+                q.state.wanted = true;
+            }
+            last = std::chrono::steady_clock::now();
+            LOG_WARN("max_upper_bytes: measuring {} failed; the counter is not corrected this round",
+                     ovl::dbg(q.roots));
         }
     }
 }
@@ -407,7 +437,11 @@ void start() {
     try {
         reconciler_thread = std::thread([q] { cobble_libstop(*q); });
         reconciler_thread.detach();
-    } catch (const std::system_error &e) {
+    } catch (const std::exception &e) {
+        // std::exception, not std::system_error: creating a thread throws the
+        // former for a refused thread (EAGAIN) and the latter's sibling
+        // std::bad_alloc for the state object it allocates, and both mean the
+        // same thing here -- no measuring thread.
         LOG_ERROR("max_upper_bytes: starting the measuring thread failed ({}); the counter is "
                   "never corrected",
                   e.what());

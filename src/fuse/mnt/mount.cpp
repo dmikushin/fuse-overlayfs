@@ -41,14 +41,22 @@ Mount::Mount(Mount &&other) noexcept
 }
 
 // A live mount is given up before another one is taken over, with the Drop
-// rule (a failure is a warning).
+// rule (a failure is a warning). noexcept: the unmount builds its error text
+// (a std::string) and logs it, and one of those failing with memory exhausted
+// would be std::terminate from a move assignment.
 Mount &Mount::operator=(Mount &&other) noexcept {
     if (this == &other) {
         return *this;
     }
     if (mount_impl_ != nullptr) {
-        if (auto result = mount_impl_->umount_impl(); !result.has_value()) {
-            LOG_WARN("Unmount failed: {}", result.error());
+        try {
+            if (auto result = mount_impl_->umount_impl(); !result.has_value()) {
+                LOG_WARN("Unmount failed: {}", result.error());
+            }
+        } catch (...) {
+            // The mount is dropped without its warning: nothing here can
+            // report it any more (the logger degrades, the error string does
+            // not exist).
         }
     }
     mount_impl_ = std::move(other.mount_impl_);
@@ -81,8 +89,15 @@ Mount::~Mount() {
     if (mount_impl_ == nullptr) {
         return;
     }
-    if (auto result = mount_impl_->umount_impl(); !result.has_value()) {
-        LOG_WARN("Unmount failed: {}", result.error());
+    // A destructor is noexcept: the unmount's own error text and the warning
+    // that carries it allocate, and during an allocation failure those are
+    // exactly what is not available. The mount is still given up; only the
+    // warning is lost.
+    try {
+        if (auto result = mount_impl_->umount_impl(); !result.has_value()) {
+            LOG_WARN("Unmount failed: {}", result.error());
+        }
+    } catch (...) {
     }
     mount_impl_.reset();
 }

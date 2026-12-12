@@ -278,12 +278,20 @@ void write_all(int fd, std::string_view data) {
     }
 }
 
+/// The sink write_literal() uses. A plain atomic int rather than State::sink:
+/// write_literal runs inside the handler of an allocation failure, so it must
+/// not lock, must not touch state() (whose static initialisation allocates)
+/// and must not format. main.cpp sets it through set_sink() before any thread
+/// exists, so the relaxed read always sees the daemon's sink.
+std::atomic<int> fallback_sink{STDERR_FILENO};
+
 } // namespace
 
 void set_sink(int fd) {
     State &s = state();
     std::lock_guard<std::mutex> guard(s.sink_mutex);
     s.sink = fd;
+    fallback_sink.store(fd, std::memory_order_relaxed);
 }
 
 void set_format(Format format) {
@@ -399,6 +407,23 @@ void write(Level level_value, std::string_view target, std::string_view message)
     write_all(s.sink, line);
 }
 
+void write_literal(Level level_value, std::string_view literal) noexcept {
+    if (level_value == Level::Off) {
+        return;
+    }
+    // write(2) on a literal: no lock, no allocation, no filter. The record
+    // that could not be formatted is replaced, not lost silently.
+    const int fd = fallback_sink.load(std::memory_order_relaxed);
+    size_t done = 0;
+    while (done < literal.size()) {
+        const ssize_t n = ::write(fd, literal.data() + done, literal.size() - done);
+        if (n <= 0) {
+            return;
+        }
+        done += static_cast<size_t>(n);
+    }
+}
+
 std::string_view level_name(Level level_value) {
     switch (level_value) {
     case Level::Error:
@@ -462,6 +487,7 @@ void reset_for_test() {
     std::lock_guard<std::mutex> guard(s.sink_mutex);
     s.sink = STDERR_FILENO;
     s.format = Format::Prefix;
+    fallback_sink.store(STDERR_FILENO, std::memory_order_relaxed);
 }
 
 } // namespace ovl::log

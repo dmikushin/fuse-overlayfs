@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstring>
 #include <exception>
+#include <format>
 #include <optional>
 #include <string>
 #include <functional>
@@ -67,6 +68,19 @@ struct BackgroundSession::Guard::State {
 
 namespace {
 std::string message(const std::string &text) { return text; }
+
+// The text of a failure caused by a failed allocation. Thirteen characters,
+// so building the std::string stays inside the small-string buffer and does
+// not allocate: a record that describes an exhausted allocator must survive
+// the exhaustion (Session::run's and the worker's catch blocks store it).
+inline constexpr std::string_view kOutOfMemory = "out of memory";
+
+// The same, for a mount that failed for a reason other than exhaustion.
+inline constexpr std::string_view kMountFailed = "mount failed";
+
+// The same, for an event loop (or the session) that ended on some other
+// exception; the exception's own text is logged, not recorded here.
+inline constexpr std::string_view kLoopFailed = "loop failed";
 
 // Send BYTES on the channel, as ll::ReplyRaw::send_ll does through the reply
 // sender: one writev of the whole response. A failure is logged, not
@@ -238,23 +252,37 @@ std::expected<Session, std::string> Session::new_(Filesystem &fs, std::string_vi
     }
     auto [device, mount] = std::move(*mounted);
 
-    Session session;
-    session.filesystem_ = FilesystemHolder(&fs);
-    session.session_channel_ = Channel(std::move(device));
-    session.mount_ = UmountOnDrop(std::make_shared<mnt::Mount>(std::move(mount)));
-    session.allowed_ = config.acl;
-    // fuser: session_owner: geteuid()
-    session.session_owner_ = static_cast<uint32_t>(::geteuid());
-    session.proto_version_ = std::nullopt;
-    session.config_ = config;
+    // The handshake below allocates (its own 16 MiB receive buffer first of
+    // all, FuseReadBuf), and this far the mount EXISTS: a failed allocation
+    // must turn into "the mount failed" rather than an exception escaping
+    // main(), which would abort with the mount still in place. The local
+    // Session unwinds first, and its UmountOnDrop unmounts.
+    try {
+        Session session;
+        session.filesystem_ = FilesystemHolder(&fs);
+        session.session_channel_ = Channel(std::move(device));
+        session.mount_ = UmountOnDrop(std::make_shared<mnt::Mount>(std::move(mount)));
+        session.allowed_ = config.acl;
+        // fuser: session_owner: geteuid()
+        session.session_owner_ = static_cast<uint32_t>(::geteuid());
+        session.proto_version_ = std::nullopt;
+        session.config_ = config;
 
-    if (auto handshaken = session.handshake(); !handshaken.has_value()) {
-        // Rust: `session.handshake()?` -- the Session value is dropped here,
-        // which unmounts (UmountOnDrop's Drop). session goes out of scope on
-        // return, so the same happens.
-        return std::unexpected(handshaken.error());
+        if (auto handshaken = session.handshake(); !handshaken.has_value()) {
+            // Rust: `session.handshake()?` -- the Session value is dropped here,
+            // which unmounts (UmountOnDrop's Drop). session goes out of scope on
+            // return, so the same happens.
+            return std::unexpected(handshaken.error());
+        }
+        return session;
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(std::string(kOutOfMemory));
+    } catch (const std::exception &e) {
+        // No allocation in the handler: the description is logged (the logger
+        // degrades instead of throwing) and the returned record is short.
+        LOG_ERROR("mount: {}; not mounting", e.what());
+        return std::unexpected(std::string(kMountFailed));
     }
-    return session;
 }
 
 // fuser session.rs 193-219: Session::from_fd -- "Wrap an existing /dev/fuse
@@ -281,15 +309,27 @@ std::expected<Session, std::string> Session::from_fd(Filesystem &fs, DevFuse dev
 // fuser session.rs 221-235: Session::spawn.
 std::expected<BackgroundSession, std::string> Session::spawn() {
     ChannelSender sender = session_channel_.sender();
+    // Rust: thread::Builder::new().name("fuser-bg").spawn(move || self.run())?
+    // The Session value moves into the thread; its UmountOnDrop unmounts when
+    // run() returns, exactly as fuser's moved-in `self` does.
+    //
+    // The State is allocated BEFORE the mount leaves the session: a failed
+    // allocation then returns an error with the mount still owned (the
+    // UmountOnDrop in *this unmounts when the caller drops the Session),
+    // rather than losing it to a local that the same failure prevents from
+    // reaching the BackgroundSession.
+    std::shared_ptr<BackgroundSession::Guard::State> state;
+    try {
+        state = std::make_shared<BackgroundSession::Guard::State>();
+    } catch (const std::exception &) {
+        return std::unexpected(std::string(kOutOfMemory));
+    }
+
     // Take the fuse_session, so that we can unmount it. Rust:
     // std::mem::take(&mut *self.mount.mount.lock()); the Option empties and the
     // BackgroundSession keeps the mount.
     std::shared_ptr<mnt::Mount> mount = std::exchange(mount_.mount, nullptr);
 
-    // Rust: thread::Builder::new().name("fuser-bg").spawn(move || self.run())?
-    // The Session value moves into the thread; its UmountOnDrop unmounts when
-    // run() returns, exactly as fuser's moved-in `self` does.
-    auto state = std::make_shared<BackgroundSession::Guard::State>();
     // Measured (test-fix-F8-threads): the kernel makes the mount visible as soon
     // as fusermount3 has mounted it, and the workers exist only once run() has
     // spawned them; a caller that reads requests in that window waits for
@@ -301,16 +341,40 @@ std::expected<BackgroundSession, std::string> Session::spawn() {
         state->thread = std::thread([session = std::move(*this), state]() mutable {
             // fuser: thread::Builder::new().name("fuser-bg").
             (void)::pthread_setname_np(::pthread_self(), "fuser-bg");
-            const std::expected<void, std::string> res = session.run();
+            // The thread body is a thread entry point: what run() throws (the
+            // worker vectors, the channels, the handshake's strings) must not
+            // reach it. run() already catches nothing, so the whole call is
+            // guarded here and its failure becomes the session's error, which
+            // join() returns to main.
+            std::expected<void, std::string> res;
+            try {
+                res = session.run();
+            } catch (const std::bad_alloc &) {
+                LOG_ERROR("session: out of memory while running; the session ends");
+                res = std::unexpected(std::string(kOutOfMemory));
+            } catch (const std::exception &e) {
+                LOG_ERROR("session: {} while running; the session ends", e.what());
+                res = std::unexpected(std::string(kLoopFailed));
+            } catch (...) {
+                LOG_ERROR("session: unknown exception while running; the session ends");
+                res = std::unexpected(std::string(kLoopFailed));
+            }
             std::lock_guard<std::mutex> lock(state->lock);
             state->finished = true;
             if (!res.has_value()) {
+                // Both strings are short enough for the small-string buffer:
+                // recording the verdict does not allocate.
                 state->error = res.error();
             }
         });
-    } catch (const std::exception &) {
-        // Rust: the spawn's io::Error surfaces from `?` as the io::Result error.
-        return std::unexpected(std::string("filesystem background thread panicked"));
+    } catch (const std::exception &e) {
+        // Rust: the spawn's io::Error surfaces from `?` as the io::Result
+        // error; the C++ side names the reason the thread could not be made
+        // (std::thread answers std::system_error, EAGAIN under a thread or
+        // memory limit). An allocation for this message that itself fails
+        // unwinds to main's handler, which exits 1 with a message.
+        return std::unexpected(std::string("filesystem background thread failed to start: ") +
+                               e.what());
     }
     // The thread cannot own the shared_ptr to its own State (see State::self);
     // the Guard's join() reaches the thread through it.
@@ -360,6 +424,11 @@ public:
         SessionACL allowed = SessionACL::Owner;
         uint32_t session_owner = 0;
         std::expected<void, std::string> *result = nullptr;
+        // Did this worker get as far as serving requests? False when its own
+        // setup -- the receive buffer below -- could not be allocated: the
+        // worker then exits without a loop, which is a degradation the session
+        // may survive (Session::run decides), not a loop result.
+        bool started = false;
     };
 
     static std::expected<Worker, int> spawn(const Startup *startup) {
@@ -401,6 +470,12 @@ public:
 private:
     explicit Worker(pthread_t handle) : handle_(handle), state_(StateKind::Joinable) {}
 
+    // The pthread entry point: an exception that leaves here is std::terminate
+    // for the whole daemon, mounted filesystem included (measured: the 16 MiB
+    // receive buffer's std::bad_alloc under `prlimit --as` printed "terminate
+    // called after throwing an instance of 'std::bad_alloc'" and every client
+    // of the mount got ECONNABORTED). Setup and loop are both guarded; the
+    // loop's own guard is in SessionEventLoop::event_loop.
     static void *run(void *arg) {
         // The startup block belongs to the pool loop (storage), not to this
         // thread; the buffer below is the worker's own, exactly as fuser's
@@ -409,9 +484,25 @@ private:
         // fuser: .name(thread_name) -- the name /proc/<pid>/task shows;
         // tests/test-fix-F8-threads.sh counts those tasks.
         (void)::pthread_setname_np(::pthread_self(), startup->name.c_str());
-        SessionEventLoop event_loop(startup->name, std::move(startup->ch), startup->filesystem,
-                                    startup->allowed, startup->session_owner, FuseReadBuf());
-        *startup->result = event_loop.event_loop();
+        try {
+            SessionEventLoop event_loop(startup->name, std::move(startup->ch),
+                                        startup->filesystem, startup->allowed,
+                                        startup->session_owner, FuseReadBuf());
+            startup->started = true;
+            *startup->result = event_loop.event_loop();
+        } catch (const std::bad_alloc &) {
+            // FuseReadBuf::new is 16 MiB + 4 KiB (read_buf.hpp) and fuser's
+            // Rust would abort here; the port drops THIS worker and keeps the
+            // session: the other workers serve, and Session::run fails the
+            // mount only if not one worker could start. started stays false
+            // and the loop result stays empty -- a worker that never served
+            // has no loop verdict to report.
+            LOG_ERROR("worker {}: out of memory allocating its {} byte receive buffer; it exits, "
+                      "the session keeps serving with the other workers",
+                      startup->name, FUSE_READ_BUF_SIZE);
+        } catch (...) {
+            LOG_ERROR("worker {}: unexpected exception during setup; it exits", startup->name);
+        }
         return nullptr;
     }
 
@@ -510,7 +601,14 @@ std::expected<void, std::string> Session::run() {
                                               : std::chrono::steady_clock::time_point();
         auto worker = Worker::spawn(&startups.back());
         if (!worker.has_value()) {
-            spawn_error = message("event loop thread panicked");
+            // Rust: thread::Builder::spawn returns io::Result and `?` hands the
+            // io::Error up, so the session reports the errno -- measured under
+            // `prlimit --as`: the worker's 2 MiB stack cannot be mapped and
+            // pthread_create answers EAGAIN. "panicked" (the previous text)
+            // is Rust's word for a thread that died in its body, and it hid
+            // the cause; the errno is what names it.
+            spawn_error = std::format("event loop thread failed to start: {}",
+                                      ovl::io_error_display(worker.error()));
             break;
         }
         threads.push_back(std::move(*worker));
@@ -534,11 +632,22 @@ std::expected<void, std::string> Session::run() {
 
     // The first loop error wins (`if reply.is_ok() { reply = Err(e) }`). Rust
     // also turns a PANICKED thread into "event loop thread panicked"; this
-    // port's event_loop never panics (std::expected throughout, no assert), so
-    // a finished thread always has its result.
+    // port's loop bodies catch their own exceptions (Worker::run,
+    // SessionEventLoop::event_loop), so a finished thread always has a result.
+    //
+    // A worker that could not get its receive buffer (Startup::started false)
+    // is counted apart: it never served, so its verdict is not the session's
+    // as long as another worker did serve.
     std::expected<void, std::string> reply;
+    size_t started = 0;
+    size_t could_not_start = 0;
     for (size_t i = 0; i < threads.size(); ++i) {
         threads[i].join();
+        if (startups[i].started) {
+            ++started;
+        } else {
+            ++could_not_start;
+        }
         const std::expected<void, std::string> &res = loop_results[i];
         if (!res.has_value() && reply.has_value()) {
             reply = std::unexpected(res.error());
@@ -546,6 +655,21 @@ std::expected<void, std::string> Session::run() {
         // Rust's Err(_) of thread.join() ("event loop thread panicked") has no
         // C++ counterpart: event_loop returns std::expected and every call it
         // makes does too (AGENTS.md: no throwing code path).
+    }
+    if (could_not_start > 0) {
+        if (started == 0) {
+            // No worker at all: the connection is open and nobody reads it, so
+            // the session fails. Session::run's caller logs this, the session
+            // unmounts on destruction, and main exits 1: a mount that fails
+            // cleanly instead of a daemon that aborts.
+            LOG_ERROR("no FUSE worker could start ({} of {} failed to allocate their receive "
+                      "buffers): the session ends",
+                      could_not_start, threads.size());
+            return std::unexpected(std::string(kOutOfMemory));
+        }
+        LOG_WARN("{} of {} FUSE workers could not start (out of memory for their receive "
+                 "buffers); the session serves with the remaining {}",
+                 could_not_start, threads.size(), started);
     }
 
     // let Some(filesystem) = Arc::get_mut(&mut filesystem) else { Err("BUG: must
@@ -733,35 +857,55 @@ std::expected<void, std::string> SessionEventLoop::event_loop() {
     // in this thread.
     std::span<uint8_t> buffer = read_buf.as_mut();
     for (;;) {
-        // Read the next request from the given channel to kernel driver.
-        // The kernel driver makes sure that we get exactly one request per read.
-        auto received = ch.receive_retrying(buffer.data(), buffer.size());
-        if (!received.has_value()) {
-            // Err(nix::errno::Errno::ENODEV) => return Ok(())
-            if (received.error().err == ENODEV) {
+        // The loop's own work is guarded as well as the dispatch: parsing the
+        // request (from_bytes) and answering DESTROY allocate, and an exception
+        // leaving event_loop would leave the worker's pthread entry point --
+        // std::terminate for the whole daemon. A request that cannot be parsed
+        // cannot be answered either, so the loop ends the way it does for an
+        // invalid request and its worker exits; Session::run decides what that
+        // costs the session. Per-request failures never reach here:
+        // RequestWithSender::dispatch catches them and answers.
+        try {
+            // Read the next request from the given channel to kernel driver.
+            // The kernel driver makes sure that we get exactly one request per read.
+            auto received = ch.receive_retrying(buffer.data(), buffer.size());
+            if (!received.has_value()) {
+                // Err(nix::errno::Errno::ENODEV) => return Ok(())
+                if (received.error().err == ENODEV) {
+                    return {};
+                }
+                // Err(err) => return Err(err.into())
+                return std::unexpected(ovl::io_error_display(received.error().err));
+            }
+            const size_t size = *received;
+
+            auto req = RequestWithSender::from_bytes(
+                ch.sender(),
+                std::string_view(reinterpret_cast<const char *>(buffer.data()), size));
+            if (!req.has_value()) {
+                // Quit loop on illegal request: Err(InvalidData, "Invalid request")
+                return std::unexpected(message("Invalid request"));
+            }
+            // if let Ok(Operation::Destroy(_)) = req.request.operation() {
+            //     req.reply::<ReplyEmpty>().ok(); return Ok(()); }
+            if (const std::expected<ll::Operation, ll::RequestError> op = req->request.operation();
+                op.has_value() && std::holds_alternative<ll::op::Destroy>(op->payload)) {
+                // req.reply::<ReplyEmpty>().ok(): a success reply, no payload,
+                // on the channel the request was read from.
+                send_bytes(ch.sender(), response_header(req->request.unique().v, 0, nullptr, 0));
                 return {};
             }
-            // Err(err) => return Err(err.into())
-            return std::unexpected(ovl::io_error_display(received.error().err));
+            req->dispatch(*this);
+        } catch (const std::bad_alloc &) {
+            LOG_ERROR("event loop {}: out of memory; the loop exits", thread_name);
+            return std::unexpected(std::string(kOutOfMemory));
+        } catch (const std::exception &e) {
+            LOG_ERROR("event loop {}: {}; the loop exits", thread_name, e.what());
+            return std::unexpected(std::string(kLoopFailed));
+        } catch (...) {
+            LOG_ERROR("event loop {}: unknown exception; the loop exits", thread_name);
+            return std::unexpected(std::string(kLoopFailed));
         }
-        const size_t size = *received;
-
-        auto req = RequestWithSender::from_bytes(
-            ch.sender(), std::string_view(reinterpret_cast<const char *>(buffer.data()), size));
-        if (!req.has_value()) {
-            // Quit loop on illegal request: Err(InvalidData, "Invalid request")
-            return std::unexpected(message("Invalid request"));
-        }
-        // if let Ok(Operation::Destroy(_)) = req.request.operation() {
-        //     req.reply::<ReplyEmpty>().ok(); return Ok(()); }
-        if (const std::expected<ll::Operation, ll::RequestError> op = req->request.operation();
-            op.has_value() && std::holds_alternative<ll::op::Destroy>(op->payload)) {
-            // req.reply::<ReplyEmpty>().ok(): a success reply, no payload,
-            // on the channel the request was read from.
-            send_bytes(ch.sender(), response_header(req->request.unique().v, 0, nullptr, 0));
-            return {};
-        }
-        req->dispatch(*this);
     }
 }
 

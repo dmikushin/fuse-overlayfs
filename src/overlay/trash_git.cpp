@@ -472,68 +472,86 @@ void trash_classifier(std::shared_ptr<TrashShared> shared) {
                 shared.round_done.notify_all();
             }
         };
-        // C++: Round stands in for the Rust guard whose Drop ends the round; it is
-        // destroyed on every `continue` below, as in Rust.
-        Round round{*shared};
-        (void)round;
-        std::vector<std::pair<std::string, std::string>> todo;
-        {
+        // A round allocates (the todo list, the git output buffers, the path
+        // strings), and this is a thread body: an exception escaping it would
+        // reach the std::thread entry point and terminate the daemon, mounted
+        // filesystem and all. A round that fails leaves its entries
+        // unclassified -- the state they were already in, because `todo` holds
+        // the ones without a class -- and the next wake retries them; the
+        // round is still ended (Round is destroyed by the unwind), so a
+        // removal waiting on round_done does not wait for a round that never
+        // finished.
+        try {
+            // C++: Round stands in for the Rust guard whose Drop ends the round; it
+            // is destroyed on every `continue` below, as in Rust.
+            Round round{*shared};
+            (void)round;
+            std::vector<std::pair<std::string, std::string>> todo;
+            {
+                std::lock_guard<std::mutex> guard(shared->entries_mutex);
+                if (!shared->entries.has_value()) {
+                    continue;
+                }
+                for (const std::pair<const std::string, TrashEntry> &e : *shared->entries) {
+                    if (!e.second.class_.has_value() ||
+                        (recheck && e.second.class_ == TrashClass::Precious)) {
+                        todo.emplace_back(e.first, e.second.rel);
+                    }
+                }
+            }
+            if (todo.empty()) {
+                continue;
+            }
+            // git_dir=: the service's own git directory, never a path the client wrote;
+            // absent (not created yet): nothing is in git.
+            std::optional<GitdirState> state;
+            if (shared->git_dir.has_value()) {
+                std::expected<struct ::stat, int> m = sys::stdfs::metadata(*shared->git_dir);
+                if (m.has_value() && S_ISDIR(m->st_mode)) {
+                    state = GitdirState::dir(*shared->git_dir);
+                } else {
+                    state = GitdirState::none();
+                }
+            } else {
+                state = trash_gitdir(shared->layers, mountpoint);
+            }
+            std::vector<std::optional<TrashClass>> classes;
+            if (!state.has_value()) {
+                continue;  // .git unreadable now: retried
+            }
+            if (state->kind == GitdirState::Kind::None) {
+                classes.assign(todo.size(), TrashClass::Precious);
+            } else if (state->kind == GitdirState::Kind::Refused) {
+                if (!refused_logged) {
+                    LOG_WARN("trash: {}; git is never run on it and every trash entry is precious",
+                             state->text);
+                    refused_logged = true;
+                }
+                classes.assign(todo.size(), TrashClass::Precious);
+            } else {
+                classes = trash_in_git(state->text, trash, todo, shared->git_refs, tree_cache);
+            }
             std::lock_guard<std::mutex> guard(shared->entries_mutex);
             if (!shared->entries.has_value()) {
                 continue;
             }
-            for (const std::pair<const std::string, TrashEntry> &e : *shared->entries) {
-                if (!e.second.class_.has_value() ||
-                    (recheck && e.second.class_ == TrashClass::Precious)) {
-                    todo.emplace_back(e.first, e.second.rel);
+            for (std::size_t i = 0; i < todo.size(); ++i) {
+                const std::optional<TrashClass> &c = classes[i];
+                auto e = shared->entries->find(todo[i].first);
+                if (c.has_value() && e != shared->entries->end()) {
+                    if (e->second.class_ != c) {
+                        e->second.class_ = c;
+                        trash_store_class(trash, todo[i].first, *c);
+                    }
                 }
             }
-        }
-        if (todo.empty()) {
-            continue;
-        }
-        // git_dir=: the service's own git directory, never a path the client wrote;
-        // absent (not created yet): nothing is in git.
-        std::optional<GitdirState> state;
-        if (shared->git_dir.has_value()) {
-            std::expected<struct ::stat, int> m = sys::stdfs::metadata(*shared->git_dir);
-            if (m.has_value() && S_ISDIR(m->st_mode)) {
-                state = GitdirState::dir(*shared->git_dir);
-            } else {
-                state = GitdirState::none();
-            }
-        } else {
-            state = trash_gitdir(shared->layers, mountpoint);
-        }
-        std::vector<std::optional<TrashClass>> classes;
-        if (!state.has_value()) {
-            continue;  // .git unreadable now: retried
-        }
-        if (state->kind == GitdirState::Kind::None) {
-            classes.assign(todo.size(), TrashClass::Precious);
-        } else if (state->kind == GitdirState::Kind::Refused) {
-            if (!refused_logged) {
-                LOG_WARN("trash: {}; git is never run on it and every trash entry is precious",
-                         state->text);
-                refused_logged = true;
-            }
-            classes.assign(todo.size(), TrashClass::Precious);
-        } else {
-            classes = trash_in_git(state->text, trash, todo, shared->git_refs, tree_cache);
-        }
-        std::lock_guard<std::mutex> guard(shared->entries_mutex);
-        if (!shared->entries.has_value()) {
-            continue;
-        }
-        for (std::size_t i = 0; i < todo.size(); ++i) {
-            const std::optional<TrashClass> &c = classes[i];
-            auto e = shared->entries->find(todo[i].first);
-            if (c.has_value() && e != shared->entries->end()) {
-                if (e->second.class_ != c) {
-                    e->second.class_ = c;
-                    trash_store_class(trash, todo[i].first, *c);
-                }
-            }
+        } catch (const std::exception &e) {
+            LOG_WARN("trash: a classification round failed: {}; its entries stay unclassified "
+                     "(retried)",
+                     e.what());
+        } catch (...) {
+            LOG_WARN("trash: a classification round failed; its entries stay unclassified "
+                     "(retried)");
         }
     }
 }
@@ -774,20 +792,51 @@ git_run_impl(std::string_view gitdir, std::string_view worktree,
     // C++: the buffers live in shared_ptrs because the reader threads are detached on
     // the timeout path (Rust drops the JoinHandle there, so the Vec is owned by the
     // thread); a std::thread that is neither joined nor detached terminates the process.
+    //
+    // Thread creation is the one std::thread step that throws without allocating
+    // much (std::system_error, EAGAIN when the process is out of threads) and this
+    // runs inside the classifier thread: the exception must become "git output
+    // unavailable", not a terminated daemon. The reader body is guarded for the
+    // same reason -- read_to_end grows a vector -- and a reader that fails leaves
+    // its buffer empty, which the caller already treats as "no output".
     auto out_buf = std::make_shared<std::vector<uint8_t>>();
     auto err_buf = std::make_shared<std::vector<uint8_t>>();
-    std::thread out_thread([out_buf, fd = std::move(child->stdout_read)] {
-        std::expected<std::vector<uint8_t>, int> b = sys::stdfs::read_to_end(fd.as_raw_fd());
-        if (b.has_value()) {
-            *out_buf = std::move(*b);
+    std::thread out_thread;
+    std::thread err_thread;
+    try {
+        out_thread = std::thread([out_buf, fd = std::move(child->stdout_read)] {
+            try {
+                std::expected<std::vector<uint8_t>, int> b = sys::stdfs::read_to_end(fd.as_raw_fd());
+                if (b.has_value()) {
+                    *out_buf = std::move(*b);
+                }
+            } catch (...) {
+                // The listing is lost; git itself is killed or reaped below.
+            }
+        });
+        err_thread = std::thread([err_buf, fd = std::move(child->stderr_read)] {
+            try {
+                std::expected<std::vector<uint8_t>, int> b = sys::stdfs::read_to_end(fd.as_raw_fd());
+                if (b.has_value()) {
+                    *err_buf = std::move(*b);
+                }
+            } catch (...) {
+            }
+        });
+    } catch (const std::exception &e) {
+        // Kill the child first: a reader that did start returns at EOF.
+        sys::kill(child->pid);
+        (void)sys::wait(child->pid);
+        if (out_thread.joinable()) {
+            out_thread.join();
         }
-    });
-    std::thread err_thread([err_buf, fd = std::move(child->stderr_read)] {
-        std::expected<std::vector<uint8_t>, int> b = sys::stdfs::read_to_end(fd.as_raw_fd());
-        if (b.has_value()) {
-            *err_buf = std::move(*b);
+        if (err_thread.joinable()) {
+            err_thread.join();
         }
-    });
+        LOG_WARN("trash: reading the output of git {} failed: {}; its entries stay unclassified",
+                 shown_args(args), e.what());
+        return git_failed();
+    }
     if (child->stdin_write.is_valid()) {
         (void)sys::stdfs::write_all(child->stdin_write.as_raw_fd(), input);
     }

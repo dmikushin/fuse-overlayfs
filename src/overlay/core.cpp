@@ -402,7 +402,11 @@ void OverlayFs::trash_wake(bool recheck) {
             try {
                 std::thread t(trash_classifier, shared);
                 t.detach();
-            } catch (const std::system_error& e) {
+            } catch (const std::exception& e) {
+                // std::system_error for a refused thread, std::bad_alloc for
+                // the state object the thread allocates: both mean no
+                // classifying thread, and neither may leave the request that
+                // woke it (this runs under a request handler's call_once).
                 LOG_ERROR(
                     "trash: starting the classifying thread failed ({}); entries stay precious "
                     "(never evicted)",

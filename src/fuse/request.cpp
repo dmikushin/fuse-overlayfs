@@ -9,6 +9,8 @@
 
 #include "fuse/request.hpp"
 
+#include <exception>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -37,16 +39,52 @@ std::optional<RequestWithSender> RequestWithSender::from_bytes(ChannelSender ch,
 }
 
 // fuser: RequestWithSender::dispatch (request.rs 58-65)
+//
+// C++ deviation, PLAN rule "the FUSE dispatch layer catches everything and
+// answers" (fuser relies on Rust's panic/abort: a failing allocation in a
+// filesystem call ends the process, which for a FUSE daemon means the mounted
+// filesystem is gone for every container using it, AGENTS.md "No crashes").
+// Nothing below may leave this function: an exception that gets past it would
+// pass the worker's loop and reach the pthread entry point, where it is
+// std::terminate. Every allocation the request's handling makes -- the
+// overlay's paths, the reply payloads, the directory buffers, the log records
+// -- is inside this one try.
 void RequestWithSender::dispatch(const SessionEventLoop &se) const {
-    LOG_DEBUG("{} thread={}", ll::format(request), se.thread_name);
-    auto result = dispatch_req(se);
-    if (!result.has_value()) {
-        ReplyRaw(request.unique().v, ch_).send_ll(ll::ResponseErrno(result.error()));
+    const detail::ReplyInFlight in_flight;
+    try {
+        LOG_DEBUG("{} thread={}", ll::format(request), se.thread_name);
+        auto result = dispatch_req(se);
+        if (!result.has_value()) {
+            ReplyRaw(request.unique().v, ch_).send_ll(ll::ResponseErrno(result.error()));
+            return;
+        }
+        if (result->has_value()) {
+            ReplyRaw(request.unique().v, ch_).send_ll(**result);
+        }
+    } catch (const std::bad_alloc &) {
+        // The client asked for something the daemon could not make room for:
+        // ENOMEM, as the kernel's own ENOMEM for a failed allocation.
+        LOG_ERROR("request {}: out of memory while handling it", request.unique().v);
+        reply_failed(ll::Errno::ENOMEM_);
+    } catch (const std::exception &e) {
+        LOG_ERROR("request {}: {} while handling it", request.unique().v, e.what());
+        reply_failed(ll::Errno::EIO_);
+    } catch (...) {
+        LOG_ERROR("request {}: unknown exception while handling it", request.unique().v);
+        reply_failed(ll::Errno::EIO_);
+    }
+}
+
+// The error answer of dispatch()'s catch: see detail::reply_in_flight. The
+// send itself allocates nothing (ReplySender is a shared_ptr copy, and
+// with_iovec of a ResponseErrno is a 16-byte header in an inline IosliceSink),
+// so it works while memory is still short; the log macro degrades instead of
+// throwing (log.hpp).
+void RequestWithSender::reply_failed(ll::Errno err) const {
+    if (detail::reply_in_flight) {
         return;
     }
-    if (result->has_value()) {
-        ReplyRaw(request.unique().v, ch_).send_ll(**result);
-    }
+    ReplyRaw(request.unique().v, ch_).send_ll(ll::ResponseErrno(err));
 }
 
 // fuser: RequestWithSender::dispatch_req (request.rs 67-550)
@@ -153,9 +191,8 @@ RequestWithSender::dispatch_req(const SessionEventLoop &se) const {
     } else if (const auto *x = std::get_if<ll::OpenDir>(&op.payload)) {
         filesystem->opendir(request_header(), request.nodeid(), x->flags(), reply<ReplyOpen>());
     } else if (const auto *x = std::get_if<ll::ReadDir>(&op.payload)) {
-        filesystem->readdir(
-            request_header(), request.nodeid(), x->file_handle(), x->offset(),
-            ReplyDirectory::new_(request.unique().v, ch_, static_cast<size_t>(x->size())));
+        filesystem->readdir(request_header(), request.nodeid(), x->file_handle(), x->offset(),
+                            reply_sized<ReplyDirectory>(static_cast<size_t>(x->size())));
     } else if (const auto *x = std::get_if<ll::ReleaseDir>(&op.payload)) {
         filesystem->releasedir(request_header(), request.nodeid(), x->file_handle(), x->flags(),
                                reply<ReplyEmpty>());
@@ -226,9 +263,8 @@ RequestWithSender::dispatch_req(const SessionEventLoop &se) const {
         filesystem->fallocate(request_header(), request.nodeid(), x->file_handle(), *offset, *len,
                               x->mode(), reply<ReplyEmpty>());
     } else if (const auto *x = std::get_if<ll::ReadDirPlus>(&op.payload)) {
-        filesystem->readdirplus(
-            request_header(), request.nodeid(), x->file_handle(), x->offset(),
-            ReplyDirectoryPlus::new_(request.unique().v, ch_, static_cast<size_t>(x->size())));
+        filesystem->readdirplus(request_header(), request.nodeid(), x->file_handle(), x->offset(),
+                                reply_sized<ReplyDirectoryPlus>(static_cast<size_t>(x->size())));
     } else if (const auto *x = std::get_if<ll::Rename2>(&op.payload)) {
         filesystem->rename(request_header(), x->from_name().dir, x->from_name().name, x->to().dir,
                            x->to().name, x->flags(), reply<ReplyEmpty>());
