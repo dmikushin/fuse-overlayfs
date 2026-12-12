@@ -124,7 +124,7 @@ void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen
                     std::ignore = nt->inval_inode(INodeNo(ino), -1, 0);
                 }
             }
-            fast_may_passthrough = inner->may_passthrough(*node_id);
+            fast_may_passthrough = inner->may_passthrough(*node_id, this->config);
             fast_go = true;
         }
     }
@@ -175,7 +175,7 @@ void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen
                 std::ignore = nt->inval_inode(INodeNo(ino), -1, 0);
             }
         }
-        slow_may_passthrough = inner->may_passthrough(*node_id);
+        slow_may_passthrough = inner->may_passthrough(*node_id, this->config);
     }
     this->reply_open_maybe_passthrough(ino, std::move(slow_fd), slow_may_passthrough, busy,
                                        std::move(reply));

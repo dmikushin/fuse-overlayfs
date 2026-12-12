@@ -414,7 +414,9 @@ void OverlayFs::trash_wake(bool recheck) {
 /// Reuses BackingId for the same FUSE inode (kernel requires same backing
 /// for concurrent opens of the same inode).
 /// `may_passthrough` must be false when a copy-up could still replace the
-/// file behind `ino`, see [`OverlayInner::may_passthrough`].
+/// file behind `ino`, and when an option needs this daemon to handle the
+/// data writes (max_upper_bytes, trash): both are part of
+/// [`OverlayInner::may_passthrough`], the one place that decides.
 void OverlayFs::reply_open_maybe_passthrough(uint64_t ino, std::shared_ptr<sys::UniqueFd> fd,
                                              bool may_passthrough, BusyHold& busy_hold,
                                              ReplyOpen reply) {
@@ -423,10 +425,10 @@ void OverlayFs::reply_open_maybe_passthrough(uint64_t ino, std::shared_ptr<sys::
         fuse_flags |= FopenFlags::FOPEN_KEEP_CACHE;
     }
 
-    // With max_upper_bytes every data write must reach write() to be
-    // metered; a passthrough fd would write the upper behind its back.
-    if (may_passthrough && !quota::active() &&
-        passthrough_enabled.load(std::memory_order_relaxed)) {
+    // C++: the max_upper_bytes test of overlay.rs 04ca1ff (`!quota::active()`)
+    // is not repeated here: it is one of the options may_passthrough weighs,
+    // and a second copy would be a second answer to the same question.
+    if (may_passthrough && passthrough_enabled.load(std::memory_order_relaxed)) {
         // Check if we already have a BackingId for this inode (concurrent open).
         // Use a single write lock to avoid TOCTOU race with concurrent release().
         {
