@@ -46,15 +46,15 @@ enum class FileType { NamedPipe, CharDevice, BlockDevice, Directory, RegularFile
 
 // fuser: pub struct FileAttr (lib.rs 171-206): same fields, same order, so a
 // designated initializer reads like the Rust struct literal. fuser's
-// SystemTime fields are std::chrono::system_clock::time_point.
+// SystemTime fields are ll::Instant: a system_clock time point with a nanosecond tick.
 struct FileAttr {
     INodeNo ino{};
     uint64_t size = 0;
     uint64_t blocks = 0;
-    std::chrono::system_clock::time_point atime{};
-    std::chrono::system_clock::time_point mtime{};
-    std::chrono::system_clock::time_point ctime{};
-    std::chrono::system_clock::time_point crtime{};
+    Instant atime{};
+    Instant mtime{};
+    Instant ctime{};
+    Instant crtime{};
     FileType kind = FileType::RegularFile;
     uint16_t perm = 0;
     uint32_t nlink = 0;
@@ -155,6 +155,7 @@ using ll::FopenFlags;
 using ll::Generation;
 using ll::InitFlags;
 using ll::INodeNo;
+using ll::Instant;
 using ll::IoctlFlags;
 using ll::KernelConfig;
 using ll::LockOwner;
@@ -174,8 +175,8 @@ inline constexpr Duration ZERO_DURATION{0};
 // fuser: Duration::from_secs_f64(secs), the rounding Rust applies; see
 // filesystem.cpp.
 Duration secs_f64(double secs);
-// fuser: UNIX_EPOCH
-inline constexpr std::chrono::system_clock::time_point UNIX_EPOCH{};
+// fuser: UNIX_EPOCH (defined in fuse/time.hpp, re-exported here as lib.rs re-exports it).
+using ll::UNIX_EPOCH;
 
 // The reply object types (fuser reply.rs), owned by src/fuse/reply.hpp. Only
 // forward declarations are needed here: a class declaration may take an
@@ -257,12 +258,9 @@ public:
     virtual void setattr(const Request &req, INodeNo ino, std::optional<uint32_t> mode,
                          std::optional<uint32_t> uid, std::optional<uint32_t> gid,
                          std::optional<uint64_t> size, std::optional<TimeOrNow> atime,
-                         std::optional<TimeOrNow> mtime,
-                         std::optional<std::chrono::system_clock::time_point> ctime,
-                         std::optional<FileHandle> fh,
-                         std::optional<std::chrono::system_clock::time_point> crtime,
-                         std::optional<std::chrono::system_clock::time_point> chgtime,
-                         std::optional<std::chrono::system_clock::time_point> bkuptime,
+                         std::optional<TimeOrNow> mtime, std::optional<Instant> ctime,
+                         std::optional<FileHandle> fh, std::optional<Instant> crtime,
+                         std::optional<Instant> chgtime, std::optional<Instant> bkuptime,
                          std::optional<BsdFileFlags> flags, ReplyAttr reply);
     virtual void readlink(const Request &req, INodeNo ino, ReplyData reply);
     virtual void mknod(const Request &req, INodeNo parent, std::string_view name, uint32_t mode,

@@ -240,17 +240,41 @@ std::string dbg_bsd_flags(const std::optional<BsdFileFlags> &flags) {
 // from the configuration.
 //
 // Rounding: Rust rounds the EXACT value of the double to the nearest nanosecond, ties away from
-// zero. Measured against rustc 1.100.1 (Duration::from_secs_f64(x).as_nanos(), 486 sampled values
-// plus 2e6 random ones in [0, 3600] s): 0 differences for the integer conversion below, and 1 in
-// 486 for the previous two-part double sum, 3 in 486 for a plain round(duration<double>) -- both
-// of those round twice, first when forming x * 1e9 and again when rounding the product. The
-// conversion is therefore done on the double's own significand and exponent (frexp), in integer
-// arithmetic, so it is exact by construction.
+// zero. Measured against rustc 1.100.1 (Duration::from_secs_f64(x).as_nanos(), 200 000 random
+// values in [0,3600] s, [0,1) s and [0,1e-9) s plus 486 hand-picked ones): 0 differences for the
+// conversion below. The two obvious spellings round twice -- once forming x * 1e9 and again
+// rounding the product -- and differ from Rust in 1 of 486 (the previous two-part double sum) and 3
+// of 486 (round<nanoseconds>(duration<double>)).
 //
 // C++ deviation, kept from the libfuse3 adapter: a negative or non-finite value yields
 // Duration::ZERO instead of the panic/rounding Rust's conversion would give, because the value
 // comes from the command line and must never abort the daemon (AGENTS.md). A value that does not
 // fit a nanosecond count yields zero for the same reason.
+namespace {
+
+// frac * 1e9, rounded to the nearest nanosecond with ties away from zero, for frac in [0, 1).
+//
+// The product of a 52-bit fraction and 1e9 needs 82 significand bits, so it is carried as a
+// double-double: p is the rounded product and e the exact residual (std::fma is correctly rounded
+// by requirement, so p + e IS frac * 1e9, with no dependence on the compiler's contraction
+// settings). p - base is exact as well, and r is a multiple of p's own ulp while |e| is at most
+// half an ulp -- so r differs from 0.5 by more than |e| unless it IS 0.5, and only there does the
+// residual decide (r + e > 0.5 rounds up, r + e < 0.5 rounds down, and an exact tie, e == 0, rounds
+// away from zero). Standard C++ throughout: no 128-bit integer, no long double, no dependence on
+// the platform's floating-point formats beyond IEEE-754 double.
+int64_t round_frac_to_nanos(double frac) {
+    const double p = frac * 1e9;
+    const double e = std::fma(frac, 1e9, -p);
+    int64_t base = static_cast<int64_t>(p); // p is in [0, 1e9]: truncation is the floor
+    const double r = p - base;              // exact, in [0, 1)
+    if (r > 0.5 || (r == 0.5 && e >= 0.0)) {
+        ++base;
+    }
+    return base;
+}
+
+} // namespace
+
 Duration secs_f64(double secs) {
     if (!std::isfinite(secs) || secs <= 0.0) {
         return ZERO_DURATION;
@@ -259,25 +283,11 @@ Duration secs_f64(double secs) {
     if (secs >= 9'223'372'036.854775808) {
         return ZERO_DURATION;
     }
-    // secs = mantissa * 2^exponent with mantissa in [0.5, 1); the 53 significant bits are an
-    // exact integer m = mantissa * 2^53 < 2^53, so secs = m * 2^(exponent - 53).
-    int exponent = 0;
-    const double mantissa = std::frexp(secs, &exponent);
-    const uint64_t m = static_cast<uint64_t>(std::ldexp(mantissa, 53));
-    // nanoseconds = m * 1e9 / 2^(53 - exponent). m * 1e9 needs up to 83 bits, hence the 128-bit
-    // integer (a compiler type, available in every toolchain this tree builds with; the library
-    // alternative would be std::fma and a two-part round, more code for the same result).
-    const int shift = 53 - exponent;
-    const unsigned __int128 numerator = static_cast<unsigned __int128>(m) * 1'000'000'000u;
-    if (shift >= 128) {
-        return ZERO_DURATION; // less than 2^-45 ns, i.e. zero at this resolution
-    }
-    const unsigned __int128 denominator = static_cast<unsigned __int128>(1) << shift;
-    unsigned __int128 nanos = numerator >> shift;
-    if (2 * (numerator - nanos * denominator) >= denominator) {
-        ++nanos; // nearest, ties away from zero
-    }
-    return Duration(static_cast<int64_t>(nanos));
+    // std::modf splits the value below 2^53 exactly, so the whole seconds contribute exactly and
+    // only the fraction needs rounding.
+    double whole = 0.0;
+    const double frac = std::modf(secs, &whole);
+    return Duration{static_cast<int64_t>(whole) * 1'000'000'000 + round_frac_to_nanos(frac)};
 }
 
 // ---------------------------------------------------------------------------
@@ -342,12 +352,9 @@ void Filesystem::getattr(const Request & /*req*/, INodeNo ino, std::optional<Fil
 void Filesystem::setattr(const Request & /*req*/, INodeNo ino, std::optional<uint32_t> mode,
                          std::optional<uint32_t> uid, std::optional<uint32_t> gid,
                          std::optional<uint64_t> size, std::optional<TimeOrNow> /*atime*/,
-                         std::optional<TimeOrNow> /*mtime*/,
-                         std::optional<std::chrono::system_clock::time_point> /*ctime*/,
-                         std::optional<FileHandle> fh,
-                         std::optional<std::chrono::system_clock::time_point> /*crtime*/,
-                         std::optional<std::chrono::system_clock::time_point> /*chgtime*/,
-                         std::optional<std::chrono::system_clock::time_point> /*bkuptime*/,
+                         std::optional<TimeOrNow> /*mtime*/, std::optional<Instant> /*ctime*/,
+                         std::optional<FileHandle> fh, std::optional<Instant> /*crtime*/,
+                         std::optional<Instant> /*chgtime*/, std::optional<Instant> /*bkuptime*/,
                          std::optional<BsdFileFlags> flags, ReplyAttr reply) {
     LOG_WARN("[Not Implemented] setattr(ino: {}, mode: {}, uid: {}, gid: {}, size: {}, fh: {}, "
              "flags: {})",

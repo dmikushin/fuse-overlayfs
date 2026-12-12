@@ -720,7 +720,7 @@ public:
     // C++ shapes per PLAN section 4 (fuser 0.17 names behind libfuse3):
     // Option<T> -> std::optional<T>, &OsStr -> std::string_view (raw bytes),
     // &Path -> std::filesystem::path, &[u8] -> std::string_view, Duration ->
-    // std::chrono::nanoseconds, SystemTime -> std::chrono::system_clock::time_point,
+    // std::chrono::nanoseconds, SystemTime -> fuse::Instant,
     // io::Result<()> -> std::expected<void, int> (errno).
 
     std::expected<void, int> init(const Request& req, KernelConfig& config) override;
@@ -735,15 +735,12 @@ public:
     void getattr(const Request& req, INodeNo ino, std::optional<FileHandle> fh,
                  ReplyAttr reply) override;
 
-    void setattr(const Request& req, INodeNo ino, std::optional<uint32_t> mode,
+    void setattr(const Request &req, INodeNo ino, std::optional<uint32_t> mode,
                  std::optional<uint32_t> uid, std::optional<uint32_t> gid,
                  std::optional<uint64_t> size, std::optional<TimeOrNow> atime,
-                 std::optional<TimeOrNow> mtime,
-                 std::optional<std::chrono::system_clock::time_point> ctime,
-                 std::optional<FileHandle> fh,
-                 std::optional<std::chrono::system_clock::time_point> crtime,
-                 std::optional<std::chrono::system_clock::time_point> chgtime,
-                 std::optional<std::chrono::system_clock::time_point> bkuptime,
+                 std::optional<TimeOrNow> mtime, std::optional<fuse::Instant> ctime,
+                 std::optional<FileHandle> fh, std::optional<fuse::Instant> crtime,
+                 std::optional<fuse::Instant> chgtime, std::optional<fuse::Instant> bkuptime,
                  std::optional<BsdFileFlags> flags, ReplyAttr reply) override;
 
     void readlink(const Request& req, INodeNo ino, ReplyData reply) override;

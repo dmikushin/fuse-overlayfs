@@ -69,7 +69,7 @@ std::string debug_opt_time_or_now(const std::optional<TimeOrNow> &t) {
 }
 
 // fuser: `{:?}` of an `Option<SystemTime>`.
-std::string debug_opt_system_time(const std::optional<std::chrono::system_clock::time_point> &t) {
+std::string debug_opt_system_time(const std::optional<Instant> &t) {
     return t ? "Some(" + debug_system_time(*t) + ")" : "None";
 }
 
@@ -77,7 +77,7 @@ std::string debug_opt_system_time(const std::optional<std::chrono::system_clock:
 // shape std prints: "SystemTime { tv_sec: <i64>, tv_nsec: <i64> }". The pair is exactly what
 // SystemTime::duration_since(UNIX_EPOCH) reports, which is the tree's one instant-to-wire
 // conversion (fuse/time.hpp): the Debug text and the wire bytes cannot disagree.
-std::string debug_system_time(std::chrono::system_clock::time_point t) {
+std::string debug_system_time(Instant t) {
     const auto [sec, nsec] = time_from_system_time(t);
     return "SystemTime { tv_sec: " + std::to_string(sec) + ", tv_nsec: " + std::to_string(nsec) +
            " }";
@@ -235,7 +235,7 @@ std::optional<TimeOrNow> SetAttr::mtime() const {
     return std::nullopt;
 }
 
-std::optional<std::chrono::system_clock::time_point> SetAttr::ctime() const {
+std::optional<Instant> SetAttr::ctime() const {
     if (valid().contains(FattrFlags::FATTR_CTIME)) {
         return system_time_from_time(arg.ctime, arg.ctimensec);
     }
@@ -249,17 +249,15 @@ std::optional<FileHandle> SetAttr::file_handle() const {
     return std::nullopt;
 }
 
-std::optional<std::chrono::system_clock::time_point> SetAttr::crtime() const {
+std::optional<Instant> SetAttr::crtime() const {
     // fuser: the whole body is #[cfg(target_os = "macos")] and the function's value on other
     // targets is `None`.
     return std::nullopt;
 }
 
-std::optional<std::chrono::system_clock::time_point> SetAttr::chgtime() const { return std::nullopt; }
+std::optional<Instant> SetAttr::chgtime() const { return std::nullopt; }
 
-std::optional<std::chrono::system_clock::time_point> SetAttr::bkuptime() const {
-    return std::nullopt;
-}
+std::optional<Instant> SetAttr::bkuptime() const { return std::nullopt; }
 
 std::optional<BsdFileFlags> SetAttr::flags() const { return std::nullopt; }
 
