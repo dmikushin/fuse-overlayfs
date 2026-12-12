@@ -572,8 +572,9 @@ uint64_t OverlayFs::alloc_dh(DirHandle handle, BusyHold& busy_hold) {
     const uint64_t dh = next_dh.fetch_add(1, std::memory_order_relaxed);
     busy_hold.keep();
     {
-        std::lock_guard<std::mutex> guard(open_dirs_mutex);
-        open_dirs[dh] = std::make_shared<DirHandle>(std::move(handle));
+        // Rust: `self.open_dirs.write().insert(dh, Arc::new(handle))`.
+        auto dirs = open_dirs.write();
+        (*dirs)[dh] = std::make_shared<DirHandle>(std::move(handle));
     }
     return dh;
 }
