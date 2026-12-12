@@ -62,7 +62,25 @@ Config build_config(const std::vector<Directive> &directives) {
 struct State {
     std::mutex config_mutex;
     std::vector<Directive> directives;
-    std::atomic<std::shared_ptr<const Config>> config{nullptr};
+    /// The built filter. Guarded by config_mutex: a plain shared_ptr, not a
+    /// std::atomic<std::shared_ptr<...>>, because libc++ does not have the
+    /// atomic specialization at all (the log must build there too) -- and
+    /// because the level check must not pay for an atomic shared_ptr load.
+    std::shared_ptr<const Config> config;
+    /// `Config::max_level` as a plain atomic, the way Rust's log crate keeps
+    /// `log::max_level()` in a `static AtomicUsize` (log-0.4.29/src/lib.rs:458,
+    /// stored with Ordering::Relaxed): the level check runs on every LOG_*
+    /// macro (a dozen times per FUSE request) and loading it must not be a
+    /// lock. MEASURED (perf, daemon under 32 concurrent clients): loading the
+    /// atomic shared_ptr was 2.9% of the daemon's user-space cycles and
+    /// `enabled` a further 0.9%, because every level check serialised 33
+    /// threads on one 16-byte line; with this mirror the same create benchmark
+    /// runs 4430 -> 5680 ops/s (reports/opt.md). `install_locked()` stores this
+    /// before the shared_ptr it mirrors leaves its critical section; `unbuilt`
+    /// means "no filter yet" and sends the reader down current_config() once,
+    /// which builds it from RUST_LOG.
+    static constexpr int unbuilt = -1;
+    std::atomic<int> max_level{unbuilt};
 
     std::mutex sink_mutex;
     int sink = STDERR_FILENO;
@@ -74,23 +92,29 @@ State &state() {
     return s;
 }
 
+/// Builds the filter from the directives and publishes it. The caller holds
+/// config_mutex. The level mirror is stored first, so a reader that has seen
+/// the new level is guaranteed the config behind it is the one that produced
+/// it (the two are only ever read together by the slow path).
+const Config &install_locked(State &s) {
+    s.config = std::make_shared<const Config>(build_config(s.directives));
+    s.max_level.store(static_cast<int>(s.config->max_level), std::memory_order_relaxed);
+    return *s.config;
+}
+
 void rebuild() {
     State &s = state();
-    std::vector<Directive> copy;
-    {
-        std::lock_guard<std::mutex> guard(s.config_mutex);
-        copy = s.directives;
-    }
-    s.config.store(std::make_shared<const Config>(build_config(copy)), std::memory_order_release);
+    std::lock_guard<std::mutex> guard(s.config_mutex);
+    (void)install_locked(s);
 }
 
 std::shared_ptr<const Config> current_config() {
     State &s = state();
-    if (std::shared_ptr<const Config> cfg = s.config.load(std::memory_order_acquire)) {
-        return cfg;
+    std::lock_guard<std::mutex> guard(s.config_mutex);
+    if (!s.config) {
+        (void)install_locked(s);
     }
-    rebuild();
-    return s.config.load(std::memory_order_acquire);
+    return s.config;
 }
 
 /// Rust: `env_filter::enabled` -- walk the sorted directives backwards and the
@@ -284,7 +308,24 @@ void set_level(Level level) {
     rebuild();
 }
 
-Level level() { return current_config()->max_level; }
+namespace {
+
+/// The level any directive allows, as Rust's `log::max_level()`: one relaxed
+/// load unless the filter has never been built (first use, or after
+/// reset_for_test()), in which case current_config() builds it once.
+int max_level() {
+    State &s = state();
+    int value = s.max_level.load(std::memory_order_relaxed);
+    if (value == State::unbuilt) {
+        (void)current_config();
+        value = s.max_level.load(std::memory_order_relaxed);
+    }
+    return value;
+}
+
+} // namespace
+
+Level level() { return static_cast<Level>(max_level()); }
 
 bool enabled(Level level_value) {
     if (level_value == Level::Off) {
@@ -292,7 +333,7 @@ bool enabled(Level level_value) {
     }
     // Cheap pre-check with the highest level any directive allows; the
     // per-target decision is made in write().
-    return static_cast<int>(level_value) <= static_cast<int>(current_config()->max_level);
+    return static_cast<int>(level_value) <= max_level();
 }
 
 std::string target_for_file(const char *file) {
