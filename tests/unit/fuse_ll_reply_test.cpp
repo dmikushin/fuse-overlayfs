@@ -37,13 +37,22 @@ Bytes wire(const Response &r) { return with_iovec(r, RequestId(0xdeadbeef), test
 constexpr int64_t kSecs = 0x1234;
 constexpr int64_t kNanos = 0x5678;
 
+// One tick of system_clock in nanoseconds: 1 under libstdc++ (its system_clock is nanoseconds),
+// 1000 under libc++'s microsecond clock. fuser's vectors below carry timestamps with nanosecond
+// digits (0x5678 ns in the attributes, 0x4321 ns in the TTLs), which a coarser clock cannot hold
+// -- a time_point of that clock has no place for them -- so those tests say why they are skipped
+// there instead of failing on an instant they could not build.
+constexpr int64_t kTickNanos =
+    std::chrono::nanoseconds(std::chrono::system_clock::duration(1)).count();
+constexpr bool kHoldsNanoseconds = kTickNanos == 1;
+
 FileAttr test_attr(uint32_t blksize) {
     FileAttr attr{};
     attr.ino = INodeNo(0x11);
     attr.size = 0x22;
     attr.blocks = 0x33;
-    const SystemTime time = std::chrono::system_clock::time_point(std::chrono::seconds(kSecs) +
-                                                                  std::chrono::nanoseconds(kNanos));
+    const SystemTime time = std::chrono::time_point_cast<SystemTime::duration>(
+        SystemTime{} + std::chrono::seconds(kSecs) + std::chrono::nanoseconds(kNanos));
     attr.atime = time;
     attr.mtime = time;
     attr.ctime = time;
@@ -89,6 +98,11 @@ TEST(FuseLlReply, reply_data) {
 }
 
 TEST(FuseLlReply, reply_entry) {
+    if (!kHoldsNanoseconds) {
+        GTEST_SKIP() << "fuser's vector has nanosecond digits (0x5678 ns timestamp, 0x4321 ns "
+                        "TTL); this clock's tick is "
+                     << kTickNanos << " ns and cannot hold them";
+    }
     Bytes expected = {
         0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
         0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00,
@@ -112,6 +126,11 @@ TEST(FuseLlReply, reply_entry) {
 }
 
 TEST(FuseLlReply, reply_attr) {
+    if (!kHoldsNanoseconds) {
+        GTEST_SKIP() << "fuser's vector has nanosecond digits (0x5678 ns timestamp, 0x4321 ns "
+                        "TTL); this clock's tick is "
+                     << kTickNanos << " ns and cannot hold them";
+    }
     Bytes expected = {
         0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
         0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
@@ -167,6 +186,11 @@ TEST(FuseLlReply, reply_statfs) {
 }
 
 TEST(FuseLlReply, reply_create) {
+    if (!kHoldsNanoseconds) {
+        GTEST_SKIP() << "fuser's vector has nanosecond digits (0x5678 ns timestamp, 0x4321 ns "
+                        "TTL); this clock's tick is "
+                     << kTickNanos << " ns and cannot hold them";
+    }
     Bytes expected = {
         0x98, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
         0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00,

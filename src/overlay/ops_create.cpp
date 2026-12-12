@@ -587,7 +587,7 @@ void OverlayFs::create(const Request &req, INodeNo parent, std::string_view name
                                       *backing_id);
             return;
         }
-        LOG_INFO("passthrough disabled at runtime (create): {}", backing.error());
+        LOG_INFO("passthrough disabled at runtime (create): {}", backing.error().to_string());
         passthrough_enabled.store(false, std::memory_order_relaxed);
         STAT_PASSTHROUGH.store(false, std::memory_order_relaxed);
     }

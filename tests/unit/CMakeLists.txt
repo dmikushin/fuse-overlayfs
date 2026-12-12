@@ -54,7 +54,16 @@ foreach(test_source IN LISTS OVL_UNIT_TESTS)
 
     # The test list is discovered from the built binary, so a TEST() that fails
     # to register is a build-level error and not a silent zero-test pass.
-    gtest_discover_tests(${test_target}
-                         DISCOVERY_TIMEOUT 60
-                         TEST_LIST "${CMAKE_BINARY_DIR}/${test_target}.list")
+    #
+    # Not under a cross build: discovery RUNS the binary, and a cross-built test
+    # binary cannot run on the host (measured with the Android NDK: binfmt starts
+    # qemu-aarch64, which then cannot find /system/bin/linker64, and the build
+    # fails 32 times over binaries that had linked correctly). The test targets
+    # are still built there, so every TU is compiled and linked; only the CTest
+    # entries are missing.
+    if(NOT CMAKE_CROSSCOMPILING)
+        gtest_discover_tests(${test_target}
+                             DISCOVERY_TIMEOUT 60
+                             TEST_LIST "${CMAKE_BINARY_DIR}/${test_target}.list")
+    endif()
 endforeach()

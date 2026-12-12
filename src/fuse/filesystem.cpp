@@ -236,21 +236,46 @@ std::string dbg_bsd_flags(const std::optional<BsdFileFlags> &flags) {
 
 } // namespace
 
-// fuser: Duration::from_secs_f64 (std::time), as fuser-overlayfs uses it for a
-// TTL read from the configuration. C++ deviation, kept from the libfuse3
-// adapter: a negative or non-finite value yields Duration::ZERO instead of the
-// panic/rounding Rust's conversion would give, because a TTL comes from the
-// command line and must never abort the daemon (AGENTS.md).
+// fuser: Duration::from_secs_f64 (std::time), as fuser-overlayfs uses it for a TTL or a wait read
+// from the configuration.
+//
+// Rounding: Rust rounds the EXACT value of the double to the nearest nanosecond, ties away from
+// zero. Measured against rustc 1.100.1 (Duration::from_secs_f64(x).as_nanos(), 486 sampled values
+// plus 2e6 random ones in [0, 3600] s): 0 differences for the integer conversion below, and 1 in
+// 486 for the previous two-part double sum, 3 in 486 for a plain round(duration<double>) -- both
+// of those round twice, first when forming x * 1e9 and again when rounding the product. The
+// conversion is therefore done on the double's own significand and exponent (frexp), in integer
+// arithmetic, so it is exact by construction.
+//
+// C++ deviation, kept from the libfuse3 adapter: a negative or non-finite value yields
+// Duration::ZERO instead of the panic/rounding Rust's conversion would give, because the value
+// comes from the command line and must never abort the daemon (AGENTS.md). A value that does not
+// fit a nanosecond count yields zero for the same reason.
 Duration secs_f64(double secs) {
     if (!std::isfinite(secs) || secs <= 0.0) {
         return ZERO_DURATION;
     }
-    const double seconds = std::floor(secs);
-    const double fraction = secs - seconds;
-    // The exact sum Rust forms; secs * 1e9 alone would round twice.
-    const double nanos = seconds * 1e9 + fraction * 1e9 + 0.5;
-    if (nanos >= 9.2233720368547758e18) {
+    // INT64_MAX nanoseconds is 9223372036.854775807 s, the largest value this can return.
+    if (secs >= 9'223'372'036.854775808) {
         return ZERO_DURATION;
+    }
+    // secs = mantissa * 2^exponent with mantissa in [0.5, 1); the 53 significant bits are an
+    // exact integer m = mantissa * 2^53 < 2^53, so secs = m * 2^(exponent - 53).
+    int exponent = 0;
+    const double mantissa = std::frexp(secs, &exponent);
+    const uint64_t m = static_cast<uint64_t>(std::ldexp(mantissa, 53));
+    // nanoseconds = m * 1e9 / 2^(53 - exponent). m * 1e9 needs up to 83 bits, hence the 128-bit
+    // integer (a compiler type, available in every toolchain this tree builds with; the library
+    // alternative would be std::fma and a two-part round, more code for the same result).
+    const int shift = 53 - exponent;
+    const unsigned __int128 numerator = static_cast<unsigned __int128>(m) * 1'000'000'000u;
+    if (shift >= 128) {
+        return ZERO_DURATION; // less than 2^-45 ns, i.e. zero at this resolution
+    }
+    const unsigned __int128 denominator = static_cast<unsigned __int128>(1) << shift;
+    unsigned __int128 nanos = numerator >> shift;
+    if (2 * (numerator - nanos * denominator) >= denominator) {
+        ++nanos; // nearest, ties away from zero
     }
     return Duration(static_cast<int64_t>(nanos));
 }

@@ -42,9 +42,19 @@ Sink sink_with(std::vector<uint8_t> expected) {
     return Sink{box};
 }
 
+// One tick of system_clock in nanoseconds: 1 under libstdc++ (its system_clock is nanoseconds),
+// 1000 under libc++'s microsecond clock. fuser's vectors below carry nanosecond digits (0x5678 ns
+// in the attributes, 0x4321 ns in the TTLs), which a coarser clock cannot hold -- a time_point of
+// that clock has no place for them -- so those tests say why they are skipped there instead of
+// failing on an instant they could not build.
+constexpr int64_t kTickNanos =
+    std::chrono::nanoseconds(std::chrono::system_clock::duration(1)).count();
+constexpr bool kHoldsNanoseconds = kTickNanos == 1;
+
 // fuser: UNIX_EPOCH + Duration::new(0x1234, 0x5678).
 std::chrono::system_clock::time_point test_time() {
-    return UNIX_EPOCH + std::chrono::seconds(0x1234) + std::chrono::nanoseconds(0x5678);
+    return std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+        UNIX_EPOCH + std::chrono::seconds(0x1234) + std::chrono::nanoseconds(0x5678));
 }
 
 // fuser reply.rs tests' FileAttr (blksize varies by test).
@@ -208,6 +218,11 @@ TEST(FuserReply, reply_data) {
 }
 
 TEST(FuserReply, reply_entry) {
+    if (!kHoldsNanoseconds) {
+        GTEST_SKIP() << "fuser's vector has nanosecond digits (0x5678 ns timestamp, 0x4321 ns "
+                        "TTL); this clock's tick is "
+                     << kTickNanos << " ns and cannot hold them";
+    }
     std::vector<uint8_t> expected = std::vector<uint8_t>{
         0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
         0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00,
@@ -230,6 +245,11 @@ TEST(FuserReply, reply_entry) {
 }
 
 TEST(FuserReply, reply_attr) {
+    if (!kHoldsNanoseconds) {
+        GTEST_SKIP() << "fuser's vector has nanosecond digits (0x5678 ns timestamp, 0x4321 ns "
+                        "TTL); this clock's tick is "
+                     << kTickNanos << " ns and cannot hold them";
+    }
     std::vector<uint8_t> expected = std::vector<uint8_t>{
         0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
         0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
@@ -289,6 +309,11 @@ TEST(FuserReply, reply_statfs) {
 }
 
 TEST(FuserReply, reply_create) {
+    if (!kHoldsNanoseconds) {
+        GTEST_SKIP() << "fuser's vector has nanosecond digits (0x5678 ns timestamp, 0x4321 ns "
+                        "TTL); this clock's tick is "
+                     << kTickNanos << " ns and cannot hold them";
+    }
     std::vector<uint8_t> expected = std::vector<uint8_t>{
         0x98, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
         0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00,
@@ -383,7 +408,7 @@ TEST(FuserReply, open_backing_error_displays_like_rust_io_error) {
     auto reply = ReplyOpen::new_(0xdeadbeef, s.sender());
     const auto backing = reply.open_backing(-1); // Assert arm: unreachable in Rust
     ASSERT_FALSE(backing.has_value());
-    EXPECT_EQ(std::format("{}", backing.error()), "Operation not supported (os error 95)")
+    EXPECT_EQ(backing.error().to_string(), "Operation not supported (os error 95)")
         << "the overlay logs this value; an int error prints \"95\"";
 }
 

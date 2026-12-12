@@ -633,9 +633,11 @@ void OverlayFs::trash_wait_fit(uint64_t size) {
     }
     const std::string &trash = *config.trash;
     const std::uint64_t max = config.trash_max;
-    // Rust Duration::from_secs_f64 (config.rs admits 0.0..=3600.0 only).
-    const std::uint64_t wait_ns = static_cast<std::uint64_t>(config.classify_wait * 1e9);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(wait_ns);
+    // Rust Duration::from_secs_f64 (config.rs admits 0.0..=3600.0 only): the tree's one
+    // seconds-to-duration conversion rounds to the nearest nanosecond, where `* 1e9` here
+    // truncated and also deviated from Rust wherever the product rounded.
+    const fuse::Duration wait = fuse::secs_f64(config.classify_wait);
+    const auto deadline = std::chrono::steady_clock::now() + wait;
     for (;;) {
         {
             auto &shared = *trash_shared;

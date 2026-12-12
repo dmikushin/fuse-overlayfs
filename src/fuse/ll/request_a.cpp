@@ -73,20 +73,12 @@ std::string debug_opt_system_time(const std::optional<std::chrono::system_clock:
     return t ? "Some(" + debug_system_time(*t) + ")" : "None";
 }
 
-
 // Rust `{:?}` of a `SystemTime` (std's derived Debug of a struct with two i64 fields), in the
-// shape std prints: "SystemTime { tv_sec: <i64>, tv_nsec: <i64> }". seconds and microseconds
-// are taken apart exactly as SystemTime::duration_since(UNIX_EPOCH) reports them; a time
-// before the epoch has a negative tv_sec and a non-negative tv_nsec.
+// shape std prints: "SystemTime { tv_sec: <i64>, tv_nsec: <i64> }". The pair is exactly what
+// SystemTime::duration_since(UNIX_EPOCH) reports, which is the tree's one instant-to-wire
+// conversion (fuse/time.hpp): the Debug text and the wire bytes cannot disagree.
 std::string debug_system_time(std::chrono::system_clock::time_point t) {
-    const auto ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
-    long long sec = ns / 1000000000LL;
-    long long nsec = ns % 1000000000LL;
-    if (nsec < 0) {
-        nsec += 1000000000LL;
-        sec -= 1;
-    }
+    const auto [sec, nsec] = time_from_system_time(t);
     return "SystemTime { tv_sec: " + std::to_string(sec) + ", tv_nsec: " + std::to_string(nsec) +
            " }";
 }

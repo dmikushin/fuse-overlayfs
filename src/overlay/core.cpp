@@ -26,9 +26,12 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include "fuse/time.hpp"
 
 #include "node.hpp"
 #include "quota.hpp"
@@ -504,7 +507,7 @@ void OverlayFs::reply_open_maybe_passthrough(uint64_t ino, std::shared_ptr<sys::
             return;
         }
         // Passthrough not supported at runtime, disable for future opens
-        LOG_INFO("passthrough disabled at runtime: {}", backing.error());
+        LOG_INFO("passthrough disabled at runtime: {}", backing.error().to_string());
         passthrough_enabled.store(false, std::memory_order_relaxed);
         STAT_PASSTHROUGH.store(false, std::memory_order_relaxed);
     }
@@ -1063,22 +1066,16 @@ void OverlayInner::ensure_root_loaded(const OverlayConfig& config) {
 /// Convert a libc::stat to fuser::FileAttr.
 FileAttr stat_to_attr(const sys::Stat& st) {
     const FileType kind = mode_to_filetype(static_cast<uint32_t>(st.st_mode));
-    // Rust: UNIX_EPOCH + Duration::new(secs, nsecs) -- the time is a
-    // system_clock::time_point. Seconds and nanoseconds are what Rust's
-    // Duration::new stores after its own carries; st_*time_nsec is always
-    // within 0..1e9 on Linux.
-    auto to_tp = [](int64_t secs, int64_t nsecs) {
-        return std::chrono::system_clock::time_point(
-                   std::chrono::seconds(secs)) +
-               std::chrono::nanoseconds(nsecs);
-    };
+    // Rust: UNIX_EPOCH + Duration::new(secs, nsecs). A stat hands out (seconds, nanoseconds)
+    // pairs, i.e. exactly struct timespec, so the sum is the tree's one timespec-to-instant
+    // conversion (fuse/time.hpp) instead of a second hand-rolled spelling of it.
     FileAttr attr{};
     attr.ino = INodeNo(static_cast<uint64_t>(st.st_ino));
     attr.size = static_cast<uint64_t>(st.st_size);
     attr.blocks = static_cast<uint64_t>(st.st_blocks);
-    attr.atime = to_tp(st.st_atim.tv_sec, st.st_atim.tv_nsec);
-    attr.mtime = to_tp(st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
-    attr.ctime = to_tp(st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
+    attr.atime = fuse::ll::time_from_timespec(st.st_atim);
+    attr.mtime = fuse::ll::time_from_timespec(st.st_mtim);
+    attr.ctime = fuse::ll::time_from_timespec(st.st_ctim);
     attr.crtime = fuse::UNIX_EPOCH;
     attr.kind = kind;
     attr.perm = static_cast<uint16_t>(st.st_mode & 07777);

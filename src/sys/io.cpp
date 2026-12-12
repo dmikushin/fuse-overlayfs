@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/sendfile.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -71,9 +72,12 @@ std::expected<size_t, FsError> sendfile(int out_fd, int in_fd, off_t *offset, si
 std::expected<size_t, FsError> copy_file_range(int fd_in, int64_t *off_in, int fd_out,
                                                int64_t *off_out, size_t len) {
     // C++: int64_t and off_t are the same 64-bit type on this target; the cast
-    // keeps the wrapper compiling if off_t ever differs.
-    auto ret = ::copy_file_range(fd_in, reinterpret_cast<off_t *>(off_in), fd_out,
-                                 reinterpret_cast<off_t *>(off_out), len, 0);
+    // keeps the wrapper compiling if off_t ever differs. Issued through syscall(2) because
+    // bionic has no copy_file_range() wrapper below API 30 -- the Rust upstream makes the same
+    // call through libc::syscall(SYS_copy_file_range) there (commit 0372c3b) -- and because
+    // glibc's wrapper is that syscall with these arguments.
+    auto ret = ::syscall(SYS_copy_file_range, fd_in, reinterpret_cast<off_t *>(off_in), fd_out,
+                         reinterpret_cast<off_t *>(off_out), len, 0);
     if (ret < 0) {
         return std::unexpected(FsError::last());
     }

@@ -48,6 +48,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 
@@ -223,7 +224,8 @@ void report(UpperQuota &q, State &s, uint64_t growth) {
         result = sys::stdfs::rename(tmp, q.report);
     }
     if (!result.has_value()) {
-        LOG_WARN("max_upper_bytes: writing {}: {}", q.report, FsError::from_errno(result.error()));
+        LOG_WARN("max_upper_bytes: writing {}: {}", q.report,
+                 FsError::from_errno(result.error()).to_string());
     }
 }
 

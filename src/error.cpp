@@ -24,6 +24,11 @@ std::string FsError::to_string() const {
     return io_error_display(err);
 }
 
+std::string FsError::debug_string() const {
+    // Rust: `{:?}` of the derived Debug impl of `struct FsError(c_int)`.
+    return "FsError(" + std::to_string(err) + ")";
+}
+
 FsResult<std::string> cstr(std::string_view s) {
     // Rust: `CString::new(s).map_err(|_| FsError(EINVAL))`.
     if (s.find('\0') != std::string_view::npos) {

@@ -128,6 +128,19 @@ elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/jemalloc/CMakeLists.txt")
     #   at 8.06-8.83 GB/s against 8.64-8.94 GB/s (page-cache bound, within
     #   noise). reports/jemalloc.md section 9 has both tables.
     set(JEMALLOC_MALLOC_CONF "narenas:1,oversize_threshold:33554432")
+    if(ANDROID)
+        # jemalloc's C++ integration (operator new/delete, src/jemalloc_cpp.cpp) does not compile
+        # against libc++: NDK r28c's <malloc.h> declares `malloc_usable_size(const void*)` with no
+        # exception specification, and jemalloc's own declaration of the same symbol carries
+        # JEMALLOC_CXX_THROW, which libc++ rejects with "exception specification in declaration
+        # does not match previous declaration". Off, jemalloc is still the allocator (it defines
+        # malloc, which libc++'s operator new calls through); what is lost is only operator new's
+        # direct je_malloc entry point.
+        # A plain variable, not a cache entry: jemalloc's CMakeLists turns it into an option()
+        # with the same name, and option() keeps a value that is already set as a normal
+        # variable (CMP0077), so this wins without overriding the user's own cache.
+        set(JEMALLOC_CXX OFF)
+    endif()
     add_subdirectory(third_party/jemalloc EXCLUDE_FROM_ALL)
     set(OVL_JEMALLOC_TARGET jemalloc::jemalloc)
     message(STATUS "fuse-overlayfs: jemalloc from third_party/jemalloc")

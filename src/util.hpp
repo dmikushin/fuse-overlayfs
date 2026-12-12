@@ -48,23 +48,21 @@ std::string rust_debug(const std::optional<std::string_view> &v);
 /// string can be copied with `{:?}` turned into `{}` and the argument wrapped:
 ///     Rust: debug!("unlink(parent={}, name={:?})", parent, lossy)
 ///     C++:  LOG_DEBUG("unlink(parent={}, name={})", parent, ovl::dbg(lossy));
-class Dbg {
-public:
-    explicit Dbg(std::string rendered) : text_(std::move(rendered)) {}
-
-    std::string_view text() const { return text_; }
-
-private:
-    std::string text_;
-};
-
-Dbg dbg(std::string_view s);
-Dbg dbg(const std::string &s);
-Dbg dbg(const std::vector<std::string> &v);
-Dbg dbg(const std::vector<std::string_view> &v);
-Dbg dbg(const std::optional<std::string> &v);
+///
+/// The rendering is a plain std::string, not a wrapper type with a
+/// std::formatter specialization: libc++ does not admit a user-defined formatter
+/// through std::format's compile-time check at all ("call to consteval function
+/// 'std::basic_format_string<...>' is not a constant expression", NDK r28c, while
+/// the same call compiles for a std::string argument), and every call site here
+/// wants exactly the string. A std::string argument keeps std::format's
+/// compile-time checking intact on every libc.
+std::string dbg(std::string_view s);
+std::string dbg(const std::string &s);
+std::string dbg(const std::vector<std::string> &v);
+std::string dbg(const std::vector<std::string_view> &v);
+std::string dbg(const std::optional<std::string> &v);
 /// Rust `{:?}` on an `OsStr`; see rust_debug_os_str.
-Dbg dbg_os(std::string_view bytes);
+std::string dbg_os(std::string_view bytes);
 
 /// Rust: `u64::next_multiple_of` (0 stays 0).  `mult` must not be 0; Rust
 /// panics there, this returns `value`.
@@ -79,20 +77,3 @@ std::string io_error_display(int errno_value);
 std::string rust_octal(uint32_t v);
 
 } // namespace ovl
-
-template <> struct std::formatter<ovl::Dbg, char> {
-    constexpr auto parse(std::format_parse_context &ctx) {
-        auto it = ctx.begin();
-        if (it != ctx.end() && *it == '?') {
-            ++it; // Rust `{:?}`: the value is already Debug-rendered
-        }
-        if (it != ctx.end() && *it != '}') {
-            throw std::format_error("invalid format specifier for ovl::Dbg");
-        }
-        return it;
-    }
-
-    auto format(const ovl::Dbg &value, std::format_context &ctx) const {
-        return std::ranges::copy(value.text(), ctx.out()).out;
-    }
-};
