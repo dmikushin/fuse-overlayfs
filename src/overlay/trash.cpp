@@ -36,6 +36,7 @@
 
 #include "error.hpp"
 #include "fuse/fuse.hpp"
+#include "fuse/time.hpp"
 #include "layer.hpp"
 #include "log.hpp"
 #include "node.hpp"
@@ -633,9 +634,11 @@ void OverlayFs::trash_wait_fit(uint64_t size) {
     }
     const std::string &trash = *config.trash;
     const std::uint64_t max = config.trash_max;
-    // Rust Duration::from_secs_f64 (config.rs admits 0.0..=3600.0 only).
-    const std::uint64_t wait_ns = static_cast<std::uint64_t>(config.classify_wait * 1e9);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(wait_ns);
+    // Rust Duration::from_secs_f64 (config.rs admits 0.0..=3600.0 only): the tree's one
+    // seconds-to-duration conversion rounds to the nearest nanosecond, where `* 1e9` here
+    // truncated and also deviated from Rust wherever the product rounded.
+    const fuse::Duration wait = fuse::secs_f64(config.classify_wait);
+    const auto deadline = std::chrono::steady_clock::now() + wait;
     for (;;) {
         {
             auto &shared = *trash_shared;
@@ -702,8 +705,8 @@ std::string OverlayFs::trash_new_stamp(std::string_view trash) {
         }
     }
     // Rust: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).
-    const auto since_epoch = std::chrono::system_clock::now().time_since_epoch();
-    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(since_epoch).count();
+    // Instant's tick is a nanosecond on every platform, so the count IS the nanosecond count.
+    const auto ns = fuse::ll::system_now().time_since_epoch().count();
     const std::uint64_t unix_nanos = ns < 0 ? 0 : static_cast<std::uint64_t>(ns);
     const std::uint64_t seq = TRASH_SEQ.fetch_add(1, std::memory_order_relaxed);
     return std::format("{:020}-{}", unix_nanos, seq);

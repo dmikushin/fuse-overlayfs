@@ -28,6 +28,7 @@ using ll::ResponseEmpty;
 using ll::ResponseErrno;
 using ll::ResponseSlice;
 using ll::ResponseStruct;
+using ll::SystemTime;
 
 // A sender that records into a collector the test keeps, so it can assert after
 // the reply object (which owns the sender) is consumed.
@@ -42,8 +43,11 @@ Sink sink_with(std::vector<uint8_t> expected) {
     return Sink{box};
 }
 
+// fuser's vectors below carry nanosecond digits (0x5678 ns in the attributes, 0x4321 ns in the
+// TTLs); ll::Instant -- the instant these tests build and the reply encoder reads -- holds
+// nanoseconds on every platform, so the vectors hold there too.
 // fuser: UNIX_EPOCH + Duration::new(0x1234, 0x5678).
-std::chrono::system_clock::time_point test_time() {
+SystemTime test_time() {
     return UNIX_EPOCH + std::chrono::seconds(0x1234) + std::chrono::nanoseconds(0x5678);
 }
 
@@ -383,7 +387,7 @@ TEST(FuserReply, open_backing_error_displays_like_rust_io_error) {
     auto reply = ReplyOpen::new_(0xdeadbeef, s.sender());
     const auto backing = reply.open_backing(-1); // Assert arm: unreachable in Rust
     ASSERT_FALSE(backing.has_value());
-    EXPECT_EQ(std::format("{}", backing.error()), "Operation not supported (os error 95)")
+    EXPECT_EQ(backing.error().to_string(), "Operation not supported (os error 95)")
         << "the overlay logs this value; an int error prints \"95\"";
 }
 

@@ -545,12 +545,12 @@ std::string rust_debug(const std::optional<std::string_view> &v) {
     return "Some(" + rust_debug(*v) + ")";
 }
 
-Dbg dbg(std::string_view s) { return Dbg(rust_debug(s)); }
-Dbg dbg(const std::string &s) { return Dbg(rust_debug(std::string_view(s))); }
-Dbg dbg(const std::vector<std::string> &v) { return Dbg(rust_debug(v)); }
-Dbg dbg(const std::vector<std::string_view> &v) { return Dbg(rust_debug(v)); }
-Dbg dbg(const std::optional<std::string> &v) { return Dbg(rust_debug(v)); }
-Dbg dbg_os(std::string_view bytes) { return Dbg(rust_debug_os_str(bytes)); }
+std::string dbg(std::string_view s) { return rust_debug(s); }
+std::string dbg(const std::string &s) { return rust_debug(std::string_view(s)); }
+std::string dbg(const std::vector<std::string> &v) { return rust_debug(v); }
+std::string dbg(const std::vector<std::string_view> &v) { return rust_debug(v); }
+std::string dbg(const std::optional<std::string> &v) { return rust_debug(v); }
+std::string dbg_os(std::string_view bytes) { return rust_debug_os_str(bytes); }
 
 uint64_t next_multiple_of(uint64_t value, uint64_t mult) {
     // Rust: `u64::next_multiple_of` panics on mult == 0; no caller here passes 0.

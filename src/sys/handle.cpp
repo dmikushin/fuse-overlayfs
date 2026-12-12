@@ -45,11 +45,12 @@ std::expected<FileHandle, FsError> name_to_handle_at(int dirfd, std::string_view
     };
     int mount_id = 0;
 
-    // C++: Rust calls SYS_name_to_handle_at through libc::syscall; glibc's
-    // name_to_handle_at() is the wrapper of the same syscall, built against the same
-    // struct file_handle layout, so it is called directly and errno is read the same way.
-    int ret = ::name_to_handle_at(dirfd, c_path.c_str(),
-                                  reinterpret_cast<struct file_handle *>(&fh), &mount_id, flags);
+    // Rust calls SYS_name_to_handle_at through libc::syscall (src/sys/handle.rs), and this does
+    // the same: bionic has no name_to_handle_at() wrapper at all (NDK r28c has neither the
+    // function nor struct file_handle; the kernel's argument is the raw struct built below),
+    // while glibc's wrapper is that syscall with these arguments and the same errno.
+    long ret = ::syscall(SYS_name_to_handle_at, dirfd, c_path.c_str(),
+                         reinterpret_cast<struct file_handle *>(&fh), &mount_id, flags);
 
     if (ret < 0) {
         return std::unexpected(FsError::last());

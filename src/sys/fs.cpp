@@ -27,6 +27,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <sys/syscall.h>
 
 namespace ovl::sys {
 
@@ -89,7 +90,12 @@ std::expected<struct statvfs, FsError> statvfs(std::string_view path) {
 std::expected<struct statx, FsError> statx(int dirfd, std::string_view path, int flags,
                                            uint32_t mask) {
     struct statx stx{};
-    int ret = ::statx(dirfd, std::string(path).c_str(), flags, mask, &stx);
+    // Issued through syscall(2), as the Rust upstream does on bionic (commit 0372c3b, "Adapt
+    // fuse-overlayfs for Android bionic libc"): bionic has the struct and the syscall number
+    // but no statx() wrapper on the API levels this daemon supports. On glibc the wrapper is
+    // the same syscall with the same arguments and the same errno, so one spelling serves both.
+    int ret =
+        static_cast<int>(::syscall(SYS_statx, dirfd, std::string(path).c_str(), flags, mask, &stx));
     if (ret < 0) {
         return std::unexpected(FsError::last());
     } else {
@@ -226,11 +232,11 @@ std::expected<void, FsError> renameat(int olddirfd, std::string_view oldpath, in
 
 std::expected<void, FsError> renameat2(int olddirfd, std::string_view oldpath, int newdirfd,
                                        std::string_view newpath, uint32_t flags) {
-    // Rust issues this through SYS_renameat2 because the libc wrapper may be
-    // absent; glibc has renameat2(), which is the same syscall with the same
-    // arguments and the same errno, so the wrapper is used directly. // C++:
-    long ret = ::renameat2(olddirfd, std::string(oldpath).c_str(), newdirfd,
-                           std::string(newpath).c_str(), flags);
+    // Rust issues this through SYS_renameat2 because the libc wrapper may be absent, and it is
+    // absent from bionic below API 30: the syscall is used directly on every libc (glibc's
+    // renameat2() is the same syscall with the same arguments and the same errno).
+    long ret = ::syscall(SYS_renameat2, olddirfd, std::string(oldpath).c_str(), newdirfd,
+                         std::string(newpath).c_str(), flags);
     if (ret < 0) {
         return std::unexpected(FsError::last());
     } else {

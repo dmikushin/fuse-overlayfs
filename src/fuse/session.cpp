@@ -76,7 +76,7 @@ void send_bytes(const ChannelSender &sender, const std::string &bytes) {
     const std::span<const struct iovec> slices(&slice, 1);
     if (auto sent = sender.send(slices); !sent.has_value()) {
         // reply.rs 124-126: error!("Failed to send FUSE reply: {err}")
-        LOG_ERROR("Failed to send FUSE reply: {}", sent.error());
+        LOG_ERROR("Failed to send FUSE reply: {}", sent.error().to_string());
     }
 }
 
@@ -103,7 +103,7 @@ void send_response(const ChannelSender &sender, uint64_t unique, const ll::Respo
                    [&sender](std::span<const struct iovec> slices) {
                        if (auto sent = sender.send(slices); !sent.has_value()) {
                            // reply.rs 124-126: error!("Failed to send FUSE reply: {err}")
-                           LOG_ERROR("Failed to send FUSE reply: {}", sent.error());
+                           LOG_ERROR("Failed to send FUSE reply: {}", sent.error().to_string());
                        }
                    });
 }

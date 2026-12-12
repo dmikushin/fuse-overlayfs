@@ -39,13 +39,16 @@
 // fuser: `pub(crate) mod fuse_abi;` (ll/mod.rs 5): the wire structs are part of
 // the module, so including this header gives them too.
 #include "fuse/ll/fuse_abi.hpp"
+#include "fuse/time.hpp"
 
 namespace ovl::fuse::ll {
 
 // fuser: std::time::Duration, std::time::SystemTime -- aliased here so that the
-// ll headers do not have to include the public fuse.hpp.
+// ll headers do not have to include the public fuse.hpp. SystemTime is the tree's Instant
+// (fuse/time.hpp): a system_clock time point with a nanosecond tick, which is what Rust's
+// SystemTime holds and what the clock itself does not promise (microseconds under libc++).
 using Duration = std::chrono::nanoseconds;
-using SystemTime = std::chrono::system_clock::time_point;
+using SystemTime = Instant;
 
 using Ioslice = struct iovec;
 
@@ -103,14 +106,13 @@ struct TimeOrNow {
     struct NowTag {};
     TimeOrNow() = default;                             // fuser: TimeOrNow::Now
     TimeOrNow(NowTag) {}                               // NOLINT, the same value
-    TimeOrNow(std::chrono::system_clock::time_point t) // NOLINT: SpecificTime(t)
+    TimeOrNow(Instant t)                               // NOLINT: SpecificTime(t)
         : kind_(Kind::SpecificTime), time_(t) {}
     // fuser: TimeOrNow::SpecificTime(t), spelled TimeOrNow{TimeOrNow::SpecificTime, t}
-    TimeOrNow(NowTag, std::chrono::system_clock::time_point t)
-        : kind_(Kind::SpecificTime), time_(t) {}
+    TimeOrNow(NowTag, Instant t) : kind_(Kind::SpecificTime), time_(t) {}
 
     bool is_now() const { return kind_ == Kind::Now; }
-    std::chrono::system_clock::time_point time() const { return time_; }
+    Instant time() const { return time_; }
 
     static const TimeOrNow Now;
     // fuser: TimeOrNow::SpecificTime(t), the constructor selector.
@@ -119,7 +121,7 @@ struct TimeOrNow {
 private:
     enum class Kind { SpecificTime, Now };
     Kind kind_ = Kind::Now;
-    std::chrono::system_clock::time_point time_{};
+    Instant time_{};
 };
 
 // fuser: pub struct Errno(NonZeroI32) (ll/mod.rs 54-259): a positive errno

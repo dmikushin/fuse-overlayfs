@@ -37,13 +37,17 @@ Bytes wire(const Response &r) { return with_iovec(r, RequestId(0xdeadbeef), test
 constexpr int64_t kSecs = 0x1234;
 constexpr int64_t kNanos = 0x5678;
 
+// fuser's vectors below carry timestamps with nanosecond digits (0x5678 ns in the attributes,
+// 0x4321 ns in the TTLs); ll::Instant -- the instant these tests build and the reply encoder reads
+// -- holds nanoseconds on every platform, so the vectors hold there too.
+
 FileAttr test_attr(uint32_t blksize) {
     FileAttr attr{};
     attr.ino = INodeNo(0x11);
     attr.size = 0x22;
     attr.blocks = 0x33;
-    const SystemTime time = std::chrono::system_clock::time_point(std::chrono::seconds(kSecs) +
-                                                                  std::chrono::nanoseconds(kNanos));
+    const SystemTime time =
+        SystemTime{} + std::chrono::seconds(kSecs) + std::chrono::nanoseconds(kNanos);
     attr.atime = time;
     attr.mtime = time;
     attr.ctime = time;

@@ -65,7 +65,7 @@ std::expected<int, std::string> take_mount_lock(const std::string &path, uint32_
     const int fd =
         ::open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, static_cast<mode_t>(mode));
     if (fd < 0) {
-        return std::unexpected(std::format("open: {}", ovl::FsError::last()));
+        return std::unexpected(std::format("open: {}", ovl::FsError::last().to_string()));
     }
     if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
         const int e = errno;
@@ -74,7 +74,7 @@ std::expected<int, std::string> take_mount_lock(const std::string &path, uint32_
             return std::unexpected(
                 std::string("held by another process (a daemon still serves this mount)"));
         }
-        return std::unexpected(std::format("flock: {}", ovl::FsError::from_errno(e)));
+        return std::unexpected(std::format("flock: {}", ovl::FsError::from_errno(e).to_string()));
     }
     return fd;
 }
@@ -304,7 +304,7 @@ int main(int argc, char **argv) {
     if (config.workdir) {
         auto fd = ovl::sys::open_trusted(*config.workdir, O_DIRECTORY, 0);
         if (!fd) {
-            LOG_ERROR("cannot open workdir {}: {}", *config.workdir, fd.error());
+            LOG_ERROR("cannot open workdir {}: {}", *config.workdir, fd.error().to_string());
             std::exit(1);
         }
         workdir_fd = std::move(*fd);
@@ -372,8 +372,8 @@ int main(int argc, char **argv) {
         const std::string busy_path = path + ".busy";
         const int fd = ::open(busy_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) {
-            LOG_ERROR("lockfile {}.busy: {}; not mounting {}", path, ovl::FsError::last(),
-                      mountpoint);
+            LOG_ERROR("lockfile {}.busy: {}; not mounting {}", path,
+                      ovl::FsError::last().to_string(), mountpoint);
             std::exit(1);
         }
         busy_fd.emplace(fd);
@@ -471,7 +471,7 @@ void set_limits() {
     }
     rlim.rlim_cur = rlim.rlim_max;
     if (::setrlimit(RLIMIT_NOFILE, &rlim) != 0) {
-        LOG_WARN("cannot set nofile rlimit: {}", ovl::FsError::last());
+        LOG_WARN("cannot set nofile rlimit: {}", ovl::FsError::last().to_string());
     }
 }
 
@@ -483,10 +483,14 @@ void check_writeable_proc() {
         LOG_WARN("error stating /proc");
         return;
     }
-    constexpr long PROC_SUPER_MAGIC = 0x9fa0;
-    if (static_cast<int64_t>(sfs->f_type) != PROC_SUPER_MAGIC) {
+    // The value <linux/magic.h> calls PROC_SUPER_MAGIC. It is not taken from that macro because
+    // bionic's <sys/vfs.h> already includes it, so a local of that name would be a redefinition
+    // (measured: "expected unqualified-id" at the declaration, NDK r28c); the value is the same
+    // in both libcs' <linux/magic.h>.
+    constexpr long kProcSuperMagic = 0x9fa0;
+    if (static_cast<int64_t>(sfs->f_type) != kProcSuperMagic) {
         LOG_WARN("invalid file system type found on /proc: {}, expected {}", sfs->f_type,
-                 PROC_SUPER_MAGIC);
+                 kProcSuperMagic);
         return;
     }
     auto stvfs = ovl::sys::statvfs(c_proc);
@@ -531,7 +535,7 @@ void setup_sigusr1() {
 
     int fds[2];
     if (::pipe2(fds, O_CLOEXEC) != 0) {
-        LOG_WARN("cannot register SIGUSR1 handler: {}", ovl::FsError::last());
+        LOG_WARN("cannot register SIGUSR1 handler: {}", ovl::FsError::last().to_string());
         return;
     }
     struct sigaction sa{};
@@ -539,7 +543,7 @@ void setup_sigusr1() {
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
     if (::sigaction(SIGUSR1, &sa, nullptr) != 0) {
-        LOG_WARN("cannot register SIGUSR1 handler: {}", ovl::FsError::last());
+        LOG_WARN("cannot register SIGUSR1 handler: {}", ovl::FsError::last().to_string());
         ::close(fds[0]);
         ::close(fds[1]);
         return;

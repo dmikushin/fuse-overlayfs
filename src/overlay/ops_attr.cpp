@@ -43,6 +43,7 @@
 
 #include "datasource.hpp"
 #include "error.hpp"
+#include "fuse/time.hpp"
 #include "layer.hpp"
 #include "log.hpp"
 #include "node.hpp"
@@ -65,14 +66,8 @@ uint64_t fh_u64(FileHandle fh) { return static_cast<uint64_t>(fh); }
 
 /// Rust: `t.duration_since(UNIX_EPOCH).unwrap_or_default()` -- a time before
 /// the epoch becomes `Duration::ZERO`, which is (0 s, 0 ns).
-std::pair<int64_t, long> duration_since_epoch(const std::chrono::system_clock::time_point &t) {
-    const auto since = t.time_since_epoch();
-    if (since < decltype(since)::zero()) {
-        return {0, 0};
-    }
-    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(since);
-    const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(since - secs);
-    return {secs.count(), static_cast<long>(nanos.count())};
+struct timespec duration_since_epoch(const fuse::Instant &t) {
+    return fuse::ll::timespec_from_time(t < fuse::UNIX_EPOCH ? fuse::UNIX_EPOCH : t);
 }
 
 /// Rust: `std::str::from_utf8(s).is_ok()` -- well-formed UTF-8 only: no
@@ -372,12 +367,10 @@ void OverlayFs::getattr(const Request & /*req*/, INodeNo ino, std::optional<File
 void OverlayFs::setattr(const Request & /*req*/, INodeNo ino, std::optional<uint32_t> mode,
                         std::optional<uint32_t> uid, std::optional<uint32_t> gid,
                         std::optional<uint64_t> size, std::optional<TimeOrNow> atime,
-                        std::optional<TimeOrNow> mtime,
-                        std::optional<std::chrono::system_clock::time_point> /*ctime*/,
-                        std::optional<FileHandle> fh,
-                        std::optional<std::chrono::system_clock::time_point> /*crtime*/,
-                        std::optional<std::chrono::system_clock::time_point> /*chgtime*/,
-                        std::optional<std::chrono::system_clock::time_point> /*bkuptime*/,
+                        std::optional<TimeOrNow> mtime, std::optional<fuse::Instant> /*ctime*/,
+                        std::optional<FileHandle> fh, std::optional<fuse::Instant> /*crtime*/,
+                        std::optional<fuse::Instant> /*chgtime*/,
+                        std::optional<fuse::Instant> /*bkuptime*/,
                         std::optional<BsdFileFlags> /*flags*/, ReplyAttr reply) {
     // The mount root's own mode and owner: a chmod 0 of the root made
     // the whole upper unreadable (the protected entries with it).
@@ -460,18 +453,14 @@ void OverlayFs::setattr(const Request & /*req*/, INodeNo ino, std::optional<uint
         if (atime->is_now()) {
             times[0].tv_nsec = UTIME_NOW;
         } else {
-            const auto [secs, nanos] = duration_since_epoch(atime->time());
-            times[0].tv_sec = static_cast<time_t>(secs);
-            times[0].tv_nsec = nanos;
+            times[0] = duration_since_epoch(atime->time());
         }
     }
     if (mtime) {
         if (mtime->is_now()) {
             times[1].tv_nsec = UTIME_NOW;
         } else {
-            const auto [secs, nanos] = duration_since_epoch(mtime->time());
-            times[1].tv_sec = static_cast<time_t>(secs);
-            times[1].tv_nsec = nanos;
+            times[1] = duration_since_epoch(mtime->time());
         }
     }
     if (times[0].tv_nsec != UTIME_OMIT || times[1].tv_nsec != UTIME_OMIT) {

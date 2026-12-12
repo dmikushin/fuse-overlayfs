@@ -48,10 +48,12 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 
 #include "error.hpp"
+#include "fuse/time.hpp"
 #include "log.hpp"
 #include "sys/stdfs.hpp"
 #include "sys/xattr.hpp"
@@ -205,7 +207,7 @@ void report(UpperQuota &q, State &s, uint64_t growth) {
         return;
     }
     s.reported = now;
-    const auto since_epoch = std::chrono::system_clock::now().time_since_epoch();
+    const auto since_epoch = fuse::ll::system_now().time_since_epoch();
     // Rust: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0).
     constexpr auto zero = std::chrono::system_clock::duration::zero();
     const uint64_t secs =
@@ -223,7 +225,8 @@ void report(UpperQuota &q, State &s, uint64_t growth) {
         result = sys::stdfs::rename(tmp, q.report);
     }
     if (!result.has_value()) {
-        LOG_WARN("max_upper_bytes: writing {}: {}", q.report, FsError::from_errno(result.error()));
+        LOG_WARN("max_upper_bytes: writing {}: {}", q.report,
+                 FsError::from_errno(result.error()).to_string());
     }
 }
 

@@ -31,6 +31,9 @@ struct FsError {
     /// Rust: `impl fmt::Display for FsError`, which prints
     /// `io::Error::from_raw_os_error(self.0)`: "<strerror text> (os error N)".
     std::string to_string() const;
+
+    /// Rust: `{:?}` of the derived Debug impl: "FsError(2)".
+    std::string debug_string() const;
 };
 
 constexpr bool operator==(const FsError &a, const FsError &b) { return a.err == b.err; }
@@ -50,27 +53,12 @@ FsResult<std::string> cstr_bytes(std::string_view s);
 } // namespace ovl
 
 /// Rust `{}` on an FsError prints the Display text ("No such file or directory
-/// (os error 2)"); Rust `{:?}` prints the derived Debug text ("FsError(2)").
-template <> struct std::formatter<ovl::FsError, char> {
-    bool debug = false;
-
-    constexpr auto parse(std::format_parse_context &ctx) {
-        auto it = ctx.begin();
-        if (it != ctx.end() && *it == '?') {
-            debug = true;
-            ++it;
-        }
-        if (it != ctx.end() && *it != '}') {
-            throw std::format_error("invalid format specifier for FsError");
-        }
-        return it;
-    }
-
-    auto format(const ovl::FsError &e, std::format_context &ctx) const {
-        if (debug) {
-            return std::format_to(ctx.out(), "FsError({})", e.err);
-        }
-        const std::string text = e.to_string();
-        return std::ranges::copy(text, ctx.out()).out;
-    }
-};
+/// (os error 2)"), Rust `{:?}` the derived Debug text ("FsError(2)").
+///
+/// Both are methods of the type, not std::formatter specializations: libc++ does
+/// not admit a user-defined formatter through std::format's compile-time check at
+/// all ("call to consteval function 'std::basic_format_string<...>' is not a
+/// constant expression", NDK r28c, while the same call compiles for a std::string
+/// argument). A call site passes `e.to_string()` or `e.debug_string()`, which is
+/// what the two arms above did, and std::format's checking stays intact on every
+/// libc.

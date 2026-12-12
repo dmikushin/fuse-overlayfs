@@ -384,7 +384,7 @@ std::ostream &operator<<(std::ostream &os, const FilenameInDir &x);
 
 // Rust `{:?}` of a `SystemTime` (std 1.8x): "SystemTime { tv_sec: <i64>, tv_nsec: <i64> }".
 // Needed by SetAttr's Display (CRTIME/CHGTIME/BKUPTIME/ATIME/MTIME/CTIME in `{:?}`).
-std::string debug_system_time(std::chrono::system_clock::time_point t);
+std::string debug_system_time(Instant t);
 
 // fuser: fn validate_off_t(name: &'static str, value: u64) -> Result<(), Errno>
 // (ll/request.rs 227-235): Err(EINVAL) and the warn! line for a value above i64::MAX.
@@ -415,7 +415,7 @@ std::string debug_tuple(std::string_view name, std::string_view inner);
 std::string debug_opt_file_handle(const std::optional<FileHandle> &h);
 std::string debug_opt_bsd_flags(const std::optional<BsdFileFlags> &f);
 std::string debug_opt_time_or_now(const std::optional<TimeOrNow> &t);
-std::string debug_opt_system_time(const std::optional<std::chrono::system_clock::time_point> &t);
+std::string debug_opt_system_time(const std::optional<Instant> &t);
 // `Some(644)` / "None" for the Option<u32> and Option<u64> of SetAttr's Display.
 std::string debug_opt_u32(const std::optional<uint32_t> &v);
 std::string debug_opt_u64(const std::optional<uint64_t> &v);
@@ -505,7 +505,7 @@ struct SetAttr {
     // fuser: fn mtime(&self) -> Option<TimeOrNow>
     std::optional<TimeOrNow> mtime() const;
     // fuser: fn ctime(&self) -> Option<SystemTime>
-    std::optional<std::chrono::system_clock::time_point> ctime() const;
+    std::optional<Instant> ctime() const;
     // The value set by the [`Open`] method. See [`FileHandle`].
     //
     // This will only be set if the user passed a file-descriptor to set the
@@ -513,11 +513,11 @@ struct SetAttr {
     // fuser: fn file_handle(&self) -> Option<FileHandle>
     std::optional<FileHandle> file_handle() const;
     // fuser: fn crtime(&self) -> Option<SystemTime>
-    std::optional<std::chrono::system_clock::time_point> crtime() const;
+    std::optional<Instant> crtime() const;
     // fuser: fn chgtime(&self) -> Option<SystemTime>
-    std::optional<std::chrono::system_clock::time_point> chgtime() const;
+    std::optional<Instant> chgtime() const;
     // fuser: fn bkuptime(&self) -> Option<SystemTime>
-    std::optional<std::chrono::system_clock::time_point> bkuptime() const;
+    std::optional<Instant> bkuptime() const;
     // fuser: fn flags(&self) -> Option<BsdFileFlags>
     std::optional<BsdFileFlags> flags() const;
 

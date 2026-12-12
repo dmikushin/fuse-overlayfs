@@ -44,7 +44,7 @@ BackingId::~BackingId() {
         if (auto closed = ovl::sys::fuse_dev_ioc_backing_close(channel->as_raw_fd(), backing_id_);
             !closed.has_value()) {
             // Rust `{}` on io::Error: "<strerror> (os error N)".
-            LOG_ERROR("Failed to close backing fd: {}", closed.error());
+            LOG_ERROR("Failed to close backing fd: {}", closed.error().to_string());
         }
     }
 }
