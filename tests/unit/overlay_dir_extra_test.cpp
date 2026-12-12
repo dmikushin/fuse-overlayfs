@@ -178,8 +178,83 @@ TEST(OverlayDirExtra, load_merges_layers_and_honours_whiteouts) {
     EXPECT_EQ(h.inner.nodes.get(*a)->last_layer_idx, 1u);
     EXPECT_EQ(h.inner.nodes.get(*sub)->layer_idx, 1u);
     // may_passthrough keys on last_layer_idx: a exists in both layers.
-    EXPECT_FALSE(h.inner.may_passthrough(*a));
+    EXPECT_FALSE(h.inner.may_passthrough(*a, h.config));
     EXPECT_NE(h.inner.upper_layer(), std::nullopt);
+}
+
+// The options that need the daemon to handle the data writes. With any of
+// them active an upper-only file must not get a passthrough backing: the
+// kernel would send the writes to the backing file and the option would
+// never see them. Measured, as root, where alone the kernel grants
+// passthrough: tests/test-max-upper.sh case 1 wrote beyond the cap and got
+// "ok" instead of ENOSPC on both the Rust binary and this port, because the
+// create reply granted passthrough without asking this question.
+//
+// verify_cost is not here: OverlayFs::init decides it for the whole mount by
+// not negotiating FUSE_PASSTHROUGH (src/overlay/ops_attr.cpp), so there is
+// nothing per inode to decide.
+TEST(OverlayDirExtra, may_passthrough_denied_when_an_option_needs_the_writes) {
+    Tree tree;
+    tree.mkfile(tree.upper() + "/u"); // on the top layer only
+    tree.mkfile(tree.lower() + "/l"); // below it: never passthrough anyway
+
+    Inner h;
+    ASSERT_TRUE(h.init(tree));
+    h.inner.load_dir_entries(h.root_id, ".", h.config);
+    const std::optional<NodeId> u = h.child(h.root_id, "u");
+    const std::optional<NodeId> l = h.child(h.root_id, "l");
+    ASSERT_TRUE(u.has_value());
+    ASSERT_TRUE(l.has_value());
+
+    // No option: an upper-only file may passthrough, and stays the one
+    // candidate the copy-up rule leaves.
+    EXPECT_TRUE(h.inner.may_passthrough(*u, h.config));
+    EXPECT_FALSE(h.inner.may_passthrough(*l, h.config));
+
+    // max_upper_bytes: the meter must see every growth.
+    OverlayConfig capped = h.config;
+    capped.max_upper_bytes = 4u << 20;
+    capped.upperdir = tree.upper();
+    EXPECT_FALSE(h.inner.may_passthrough(*u, capped));
+    // The bound arms only with an upper directory (quota::init's condition),
+    // so without one there is nothing to meter and nothing to deny.
+    OverlayConfig unarmed = capped;
+    unarmed.upperdir.reset();
+    EXPECT_TRUE(h.inner.may_passthrough(*u, unarmed));
+
+    // trash: a file truncated in place is kept before the truncation
+    // (OverlayFs::trash_before_truncate), so the daemon must see it.
+    OverlayConfig trashed = h.config;
+    trashed.trash = std::string("/somewhere/trash");
+    EXPECT_FALSE(h.inner.may_passthrough(*u, trashed));
+    EXPECT_FALSE(h.inner.may_passthrough(*l, trashed));
+    // trash_max alone keeps nothing: the trash option is what acts.
+    OverlayConfig only_bounded = h.config;
+    only_bounded.trash_max = 1u << 20;
+    EXPECT_TRUE(h.inner.may_passthrough(*u, only_bounded));
+
+    // Both options: still denied.
+    OverlayConfig both = capped;
+    both.trash = trashed.trash;
+    EXPECT_FALSE(h.inner.may_passthrough(*u, both));
+}
+
+// A mount without an upper layer cannot be written at all, so no option has
+// a write to see and passthrough stays available on the read path.
+TEST(OverlayDirExtra, may_passthrough_allowed_without_an_upper_layer) {
+    Tree tree;
+    tree.mkfile(tree.lower() + "/l");
+
+    Inner h;
+    ASSERT_TRUE(h.init(tree, false));
+    h.inner.load_dir_entries(h.root_id, ".", h.config);
+
+    OverlayConfig capped = h.config;
+    capped.max_upper_bytes = 4u << 20;
+    capped.trash = std::string("/somewhere/trash");
+    const std::optional<NodeId> l = h.child(h.root_id, "l");
+    ASSERT_TRUE(l.has_value());
+    EXPECT_TRUE(h.inner.may_passthrough(*l, capped));
 }
 
 // An opaque upper directory hides the lower one: the layer scan stops at 0.

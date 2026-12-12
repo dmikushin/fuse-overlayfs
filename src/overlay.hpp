@@ -528,7 +528,18 @@ struct OverlayInner {
     /// survives copy-up, so `== 0` means the name exists on the top layer only
     /// and nothing can ever replace the file behind it.  A mount without an
     /// upper layer cannot copy up at all, so everything there qualifies.
-    bool may_passthrough(NodeId node_id) const;
+    ///
+    /// `config` is read for the options whose correctness depends on this
+    /// daemon handling the file's data writes (see
+    /// [`daemon_must_see_data_writes`]): a mount that meters or keeps those
+    /// writes must not hand them to the kernel.
+    ///
+    /// C++: the `config` parameter is the one divergence from overlay.rs
+    /// 04ca1ff `may_passthrough(&self, node_id)`, which reads `self.config`.
+    /// It makes the option rule one function that a unit test can drive
+    /// without a mount (tests/unit/overlay_dir_extra_test.cpp), instead of
+    /// one that only a root mount can exercise.
+    bool may_passthrough(NodeId node_id, const OverlayConfig& config) const;
 
     /// Ensure a node is on the upper layer (copy-up if needed).
     std::expected<void, FsError> get_node_up(NodeId node_id);
@@ -550,6 +561,17 @@ struct OverlayInner {
                                                                         const sys::Stat& st,
                                                                         bool is_dir);
 };
+
+/// Whether an active option needs this daemon to handle the data writes of a
+/// file it serves -- write(2), ftruncate(2), fallocate(2), copy_file_range(2)
+/// -- because it meters them or keeps what they replace.
+///
+/// A FUSE passthrough handle defeats such an option: the kernel sends that
+/// handle's read(2)/write(2) and mmap(2) to the backing file itself
+/// (Documentation/filesystems/fuse-passthrough.rst), so the daemon never sees
+/// the growth or the truncation. Defined in src/overlay/dir.cpp, next to the
+/// one decision that uses it.
+bool daemon_must_see_data_writes(const OverlayConfig& config);
 
 /// The slot a [`fuse::Notifier`] is published through once the session
 /// exists (Rust `OnceLock<fuser::Notifier>`: written once in main, read by
