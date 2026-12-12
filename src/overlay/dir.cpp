@@ -704,8 +704,38 @@ std::expected<void, FsError> OverlayInner::hide_node(NodeId node_id, bool unlink
             if (needs_whiteout) {
                 if (parent_id.has_value()) {
                     std::string parent_path = this->node_path(*parent_id);
+                    // C++: the fallback places a .wh.<name> whiteout and never a
+                    // 0,0 char device, which diverges from the Rust oracle on
+                    // purpose.  The oracle passed can_mknod here, so when the
+                    // renameat2(RENAME_WHITEOUT) above failed the mknod hit the
+                    // name this very node still occupies and answered EEXIST:
+                    // get_node_up left the file in the upper layer, so the name
+                    // is taken, and a same-named whiteout cannot be created
+                    // before the rename into the workdir (the C original had no
+                    // such conflict: its whiteout was a .wh.<name> file too,
+                    // commit 4dd791a).  Measured 2026-12-12 with upperdir on an
+                    // overlayfs, which answers EINVAL for every RENAME_WHITEOUT
+                    // combination: `rm` through the mount replied EEXIST for a
+                    // lower file, for an upper file, for a file in a lower
+                    // directory and for a file a rename had just produced.
+                    //
+                    // The .wh. form is also the only one available there: mknod
+                    // of a 0,0 char device through an overlayfs upper answers
+                    // EPERM inside a user namespace, even when that overlay's
+                    // own upper is a tmpfs of the same namespace.  And it does
+                    // not need the name free, which is what keeps this order
+                    // crash-safe: the whiteout exists BEFORE the file leaves its
+                    // name, so an interruption at any point leaves either the
+                    // file or its whiteout at the name and never uncovers the
+                    // lower entry.  If the rename below then fails, the reply
+                    // carries the error while the next scan reports the name
+                    // deleted (the data stays in the upper layer); the reverse
+                    // order would leave the name free, which is the revival this
+                    // one prevents.  A same-named char device could only be
+                    // placed atomically by RENAME_WHITEOUT itself -- the
+                    // operation that just failed here.
                     auto r = whiteout::create_whiteout(upper_fd, parent_path, node_name,
-                                                       this->can_mknod);
+                                                       /*can_mknod=*/false);
                     if (!r) {
                         return std::unexpected(r.error());
                     }
