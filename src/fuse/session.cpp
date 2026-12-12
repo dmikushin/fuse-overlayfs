@@ -656,20 +656,21 @@ std::expected<void, std::string> Session::run() {
         // C++ counterpart: event_loop returns std::expected and every call it
         // makes does too (AGENTS.md: no throwing code path).
     }
+    // A worker that never served is not a loop verdict (see above), and only
+    // "no worker at all" ends the session: the connection is open and nobody
+    // reads it. That verdict goes into REPLY rather than an early return, so
+    // the destroy() below runs exactly once whichever way the loop ended.
     if (could_not_start > 0) {
         if (started == 0) {
-            // No worker at all: the connection is open and nobody reads it, so
-            // the session fails. Session::run's caller logs this, the session
-            // unmounts on destruction, and main exits 1: a mount that fails
-            // cleanly instead of a daemon that aborts.
             LOG_ERROR("no FUSE worker could start ({} of {} failed to allocate their receive "
                       "buffers): the session ends",
                       could_not_start, threads.size());
-            return std::unexpected(std::string(kOutOfMemory));
+            reply = std::unexpected(std::string(kOutOfMemory));
+        } else {
+            LOG_WARN("{} of {} FUSE workers could not start (out of memory for their receive "
+                     "buffers); the session serves with the remaining {}",
+                     could_not_start, threads.size(), started);
         }
-        LOG_WARN("{} of {} FUSE workers could not start (out of memory for their receive "
-                 "buffers); the session serves with the remaining {}",
-                 could_not_start, threads.size(), started);
     }
 
     // let Some(filesystem) = Arc::get_mut(&mut filesystem) else { Err("BUG: must
