@@ -80,11 +80,16 @@ jobs:
         command -v fuse-overlayfs
 
     - name: Install dependencies
+      # The tools the tests themselves run, and not only the ones the runner
+      # image happens to ship: acl for setfacl (test-cap-recreate-5), strace
+      # (test-fix-F7, which skips explicitly without it), uidmap for newuidmap
+      # (test-cap-recreate-6, test-folder-1), attr for getfattr/setfattr, git
+      # and python3 for the trash classifier tests.
       run: |
         sudo apt-get update -q -y
-        sudo apt-get install -q -y attr fuse3 gcc make git python3 \
+        sudo apt-get install -q -y attr acl fuse3 gcc make git python3 \
           libdevmapper-dev btrfs-progs libbtrfs-dev go-md2man parallel wget pkg-config \
-          g++ python3-setuptools podman e2fsprogs fuse2fs bats
+          g++ python3-setuptools podman e2fsprogs fuse2fs bats strace uidmap
 
         sudo mkdir -p /lower /upper /mnt $GOPATH/src/github.com/containers
         sudo sh -c "cd $GOPATH/src/github.com/containers; git clone --depth=1 https://github.com/containers/storage"
