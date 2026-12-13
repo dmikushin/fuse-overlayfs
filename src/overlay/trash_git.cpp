@@ -863,8 +863,13 @@ git_run_impl(std::string_view gitdir, std::string_view worktree,
         }
         sys::kill(child->pid);
         (void)sys::wait(child->pid);
-        LOG_WARN("trash: git {} did not finish within {:?}; its entries stay unclassified",
-                 shown_args(args), dbg(duration_debug(GIT_LIMIT)));
+        // Rust: format!("trash: git {} did not finish within {:?}", args, GIT_LIMIT).
+        // duration_debug() already renders Rust's Debug of the Duration, so the
+        // spec is {}: dbg() would render a std::string the way Rust's {:?} of a
+        // str does, with quotes, which a Duration's Debug does not have -- and
+        // GCC 13/14 reject {:?} in a std::format string outright.
+        LOG_WARN("trash: git {} did not finish within {}; its entries stay unclassified",
+                 shown_args(args), duration_debug(GIT_LIMIT));
         out_thread.detach();
         err_thread.detach();
         return std::unexpected(std::optional<int>(std::nullopt));
