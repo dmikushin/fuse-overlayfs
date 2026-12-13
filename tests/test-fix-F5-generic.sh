@@ -3,7 +3,9 @@
 # (`worktree trash --empty`) and used a project xattr namespace.  Now the
 # refusal says what is full and by how much, the class xattr is
 # user.trash.class, and the expiry protocol is in the fork's man page.
-MAN=$(dirname "$(readlink -f "$0")")/../fuse-overlayfs.1.md
+# Read the man page now, relative to $0: review-lib.sh changes directory, and in
+# the CI namespace readlink -f cannot resolve the workspace (see review-lib.sh).
+MAN_TEXT=$(cat -- "$(dirname -- "$0")/../fuse-overlayfs.1.md")
 . "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
     echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
     exit 1
@@ -23,6 +25,7 @@ for _ in $(seq 50); do c=$(getfattr --only-values -n user.trash.class trash/* 2>
 getfattr -d -m - trash/* 2>/dev/null | grep -q overlayfs-pipeline && fail "xattr: a project namespace is used"
 ok generic_xattr
 umnt
-grep -q '^# TRASH' "$MAN" && grep -q 'expired.d' "$MAN" && grep -q 'user.trash.class' "$MAN" || fail "doc: the man page does not describe the trash and its expiry protocol"
+[ -n "$MAN_TEXT" ] || fail "doc: the man page could not be read relative to $0"
+grep -q '^# TRASH' <<<"$MAN_TEXT" && grep -q 'expired.d' <<<"$MAN_TEXT" && grep -q 'user.trash.class' <<<"$MAN_TEXT" || fail "doc: the man page does not describe the trash and its expiry protocol"
 ok documented
 echo "$pass passed"
