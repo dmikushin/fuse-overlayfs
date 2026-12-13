@@ -4,7 +4,10 @@
 # refusal says what is full and by how much, the class xattr is
 # user.trash.class, and the expiry protocol is in the fork's man page.
 MAN=$(dirname "$(readlink -f "$0")")/../fuse-overlayfs.1.md
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh; mnt "trash=$T/trash,trash_max=100000"
 head -c 80000 /dev/urandom > mnt/a; rm mnt/a

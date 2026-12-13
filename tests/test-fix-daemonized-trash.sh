@@ -5,7 +5,10 @@
 # stayed held in the daemon, and the first removal into the trash hung
 # forever (rm -rf through a worktree, overlayfs-pipeline worktree_lifecycle,
 # 2026-12-08). Every other test runs the daemon with -f and never saw it.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 command -v git >/dev/null || { echo "SKIP git not installed"; exit 0; }
 
 for round in 1 2 3 4 5; do

@@ -2,7 +2,10 @@
 # max_upper_bytes: creating a file name, removing it and creating the same
 # name again must give a writable file; then write, truncate, rename over and
 # unlink the new file.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh
 mnt "max_upper_bytes=8388608"

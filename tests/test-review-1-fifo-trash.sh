@@ -4,7 +4,10 @@
 # for reading and waits for a writer, holding the global inode lock, so every
 # other operation on the mount froze).  The removal finishes, the mount stays
 # responsive, and the trash keeps the FIFO itself.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh; mnt "trash=$T/trash"
 mkfifo mnt/p; ln mnt/p mnt/q

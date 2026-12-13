@@ -5,7 +5,10 @@
 # slice saw ENOSPC once with the earlier 3 s wait and six entries pending).
 # 20 rounds of 8 parallel removals must all succeed.  With classify_wait=0
 # and a git that hangs, the refusal names the pending entries.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 command -v git >/dev/null || { echo "SKIP git not installed"; exit 0; }
 
 R=$T/repo; mkdir -p $R; git -C $R init -q

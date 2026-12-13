@@ -4,7 +4,10 @@
 # mount, so after a remount on the same workdir the next removal renamed onto
 # the entry the previous mount left there and rm -rf failed with EEXIST
 # (one-folder feasibility experiment, overlayfs-pipeline, 2026-12).
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh
 for d in a b; do mkdir -p l1/$d/sub; echo x > l1/$d/sub/f; echo y > l1/$d/g; done

@@ -2,7 +2,10 @@
 # Harness: umnt on a busy mount (a process has its cwd in it, as git's
 # detached maintenance child has right after a commit inside the mount)
 # must FAIL promptly naming the holder, not wait forever for the daemon.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh
 mnt

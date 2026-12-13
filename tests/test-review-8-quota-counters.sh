@@ -10,7 +10,10 @@
 # 3244 ms).  What is asserted is the property: with 200k upper inodes the
 # mount is no slower than the empty-upper mount and a refused write is no
 # slower than an in-cap write (a walk would be tens of times slower).
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh
 # Baseline 1: mount of an empty upper under the same cap.

@@ -3,7 +3,10 @@
 # upper-only name and a name hiding a lower directory) must hold writable
 # files; a file created where the directory was must be writable; the new
 # directory can be renamed over and removed.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh
 mkdir -p l1/low/sub; echo lower > l1/low/f

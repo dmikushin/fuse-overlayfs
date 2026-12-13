@@ -6,7 +6,10 @@
 # squash), or umask 0022 and an agent's umask 0077 files came out 0644.
 # Checked for create, create over a removed name, mkdir, mkdir over a removed
 # name, mknod (fifo) and copy-up, with the cap set.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 check() { # PATH WANT WHAT
     local m u; m=$(stat -c %a "mnt/$1"); u=$(stat -c %a "up/$1")

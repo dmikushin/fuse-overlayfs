@@ -6,7 +6,10 @@
 # deleted files are lost for nothing (engine scenario
 # review_trash_b_tracked_kept asserts the same: nothing is evicted when the
 # removal is refused).
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 command -v git >/dev/null || { echo "SKIP git not installed"; echo "$pass passed"; exit 0; }
 
 R=$T/repo; rm -rf $R; mkdir -p $R; git -C $R init -q

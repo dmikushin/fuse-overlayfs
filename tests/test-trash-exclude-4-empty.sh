@@ -1,7 +1,10 @@
 #!/bin/bash
 # trash_exclude: an empty prefix or one naming the mount root would exclude
 # everything; the mount is refused and says why. A valid value mounts.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh
 for v in "" "build::out" "build:" "/" "." "./"; do

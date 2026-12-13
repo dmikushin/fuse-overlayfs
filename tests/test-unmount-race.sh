@@ -8,8 +8,11 @@
 # deterministic here: daemon A is stopped, its mount unmounted, daemon B
 # mounts the same mountpoint, A is continued.  Now a daemon whose connection
 # the kernel ended exits without unmounting anything.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
-[ "$REVIEW_MODE" = daemonized ] || { echo "PASS skipped_in_foreground (the race needs two daemonized mounts)"; exit 0; }
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
+[ "$REVIEW_MODE" = daemonized ] || skip "the race needs two daemonized mounts; the daemonized mode runs it"
 fresh; echo x > l1/f
 mnt
 A=$DPID

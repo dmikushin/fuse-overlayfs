@@ -4,7 +4,10 @@
 # of 8 MiB survived a remount, no error reached the writer).  Growth must be
 # refused with ENOSPC when it is asked for (ftruncate, write), and whatever
 # the writer was told succeeded must survive a remount.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 # Twice: with FUSE passthrough negotiated (the kernel then never offers the
 # writeback cache) and without it (FUSE_OVERLAYFS_NO_PASSTHROUGH: the

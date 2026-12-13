@@ -3,7 +3,10 @@
 # so with trash= deleting a file freed nothing and an agent at the cap could
 # not help itself.  Now the trash has its own bound (trash_max) and deleting
 # a file gives its bytes back to max_upper_bytes at once.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh; mnt "trash=$T/trash,trash_max=104857600,max_upper_bytes=4194304"
 dd if=/dev/zero of=mnt/a bs=1M count=3 conv=fsync status=none || fail "write a"

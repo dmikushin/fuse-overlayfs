@@ -5,7 +5,10 @@
 # eviction path (with precious-only trash the base refuses without evicting,
 # so the intactness part passes there; the case pins the rule that a refusal
 # never evicts, combined with case 2).
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 wait_classified() {
     for _ in $(seq 200); do

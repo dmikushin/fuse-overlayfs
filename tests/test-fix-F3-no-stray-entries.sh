@@ -3,7 +3,10 @@
 # was kept left the entry in the trash, an exchange kept one although it
 # removes nothing, and a truncation refused by protect= (setattr, O_TRUNC)
 # still kept a copy.  A refused or failed operation puts nothing in the trash.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 entries() { ls trash | wc -l; }
 

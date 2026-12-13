@@ -2,7 +2,10 @@
 # Fix review scenario: 20 branch switches with deletions in a worktree with
 # trash_max must neither fill the trash with in-git versions nor half-apply
 # a checkout (fix-review 49d6407 failed at switch 12 with ENOSPC).
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 command -v git >/dev/null || { echo "SKIP git not installed"; exit 0; }
 
 fresh; R=$T/repo; mkdir -p $R; git -C $R init -q -b A
