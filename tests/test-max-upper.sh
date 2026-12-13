@@ -201,15 +201,24 @@ umnt
 # are reserved before they are made (review U-1: 20000 symlinks + 20000 dirs
 # took 78 MiB, 2000 x 60 KB xattrs were accepted under a 1 MiB cap). Each kind
 # on a fresh mount: deleting leaves whiteouts, which cost an inode each.
+#
+# The xattr kind cannot assume either the value size or the number of values
+# per inode: those are the UPPER filesystem's limits, not the daemon's.  ext4
+# without ea_inode refuses a 60000-byte value itself with ENOSPC (measured on
+# a fresh mkfs.ext4 image: 60000 -> ENOSPC, 3000 -> ok) and holds only a few
+# such values per inode, so the arm writes the largest value the upper accepts
+# (probed, below) into a file of its own, one per iteration.
 until_full() {
-    python3 - "$TESTDIR/merged" "$1" <<'PY'
+    python3 - "$TESTDIR/merged" "$1" "${2:-0}" <<'PY'
 import os, sys, errno
-m, kind = sys.argv[1:]
+m, kind, size = sys.argv[1], sys.argv[2], int(sys.argv[3])
+def xattr(i):
+    p = f'{m}/x{i}'
+    open(p, 'w').close()
+    os.setxattr(p, 'user.v', b'y' * size)
 make = {'symlink': lambda i: os.symlink('x' * 4000, f'{m}/s{i}'),
         'mkdir': lambda i: os.mkdir(f'{m}/d{i}'),
-        'xattr': lambda i: os.setxattr(f'{m}/x', f'user.v{i}', b'y' * 60000)}[kind]
-if kind == 'xattr':
-    open(f'{m}/x', 'w').close()
+        'xattr': xattr}[kind]
 for i in range(100000):
     try:
         make(i)
@@ -219,13 +228,53 @@ for i in range(100000):
         break
 PY
 }
-for kind in symlink:300 mkdir:1100 xattr:18; do
+# xattr_max: the largest user.* value the UPPER filesystem itself accepts,
+# measured on the upper directory before anything is mounted.  0 = none.
+xattr_max() {
+    python3 - "$TESTDIR/upper" <<'PY'
+import os, sys
+p = os.path.join(sys.argv[1], '.xattr-probe')
+open(p, 'w').close()
+ok = 0
+for n in (65536, 60000, 16384, 8192, 4096, 3000, 1024):
+    try:
+        os.setxattr(p, 'user.probe', b'y' * n)
+        ok = n
+        break
+    except OSError:
+        pass
+os.unlink(p)
+print(ok)
+PY
+}
+
+n_mkdir=
+for kind in symlink:300 mkdir:1100; do
     fresh; mnt "max_upper_bytes=$((1 * MiB))"
     n=$(until_full "${kind%%:*}")
     echo "${kind%%:*} made=$n (limit ${kind#*:})"
     [ -n "$n" ] && [ "$n" -gt 0 ] && [ "$n" -lt "${kind#*:}" ] || { echo "FAIL ${kind%%:*} not metered: made=$n"; exit 1; }
+    if [ "${kind%%:*}" = mkdir ]; then
+        n_mkdir=$n
+    fi
     umnt
 done
+
+# The per-inode cost the mkdir arm just measured; the xattr arm must fit
+# noticeably fewer files than that, by the value size, or the values are not
+# being charged (only the inodes are).
+size=$(xattr_max)
+[ -n "$size" ] && [ "$size" -ge 1024 ] ||
+    { echo "FAIL xattr: the upper filesystem accepts no user xattr of at least 1024 bytes (largest $size)"; exit 1; }
+fresh; mnt "max_upper_bytes=$((1 * MiB))"
+n=$(until_full xattr "$size")
+per_inode=$((MiB / n_mkdir))
+expect=$((MiB / (per_inode + size)))
+limit=$((3 * expect / 2))
+echo "xattr made=$n (value $size bytes, per-inode cost ~$per_inode, expected ~$expect, limit $limit, inode-only $n_mkdir)"
+[ -n "$n" ] && [ "$n" -gt 0 ] && [ "$n" -le "$limit" ] && [ "$n" -lt "$n_mkdir" ] ||
+    { echo "FAIL xattr bytes not metered: made=$n, expected <= $limit (inode-only would fit $n_mkdir)"; exit 1; }
+umnt
 ok metadata_metered
 
 echo "ALL $pass PASSED"
