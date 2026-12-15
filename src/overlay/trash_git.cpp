@@ -493,6 +493,9 @@ void trash_classifier(std::shared_ptr<TrashShared> shared) {
                     continue;
                 }
                 for (const std::pair<const std::string, TrashEntry> &e : *shared->entries) {
+                    if (!e.second.ready) {
+                        continue;
+                    }
                     if (!e.second.class_.has_value() ||
                         (recheck && e.second.class_ == TrashClass::Precious)) {
                         todo.emplace_back(e.first, e.second.rel);
@@ -575,10 +578,19 @@ trash_in_git(std::string_view gitdir, std::string_view trash,
     std::string input;
     for (std::size_t i = 0; i < todo.size(); ++i) {
         const std::string path = path_join(path_join(trash, todo[i].first), todo[i].second);
-        const bool regular = [&path] {
-            std::expected<struct ::stat, int> m = sys::stdfs::symlink_metadata(path);
-            return m.has_value() && S_ISREG(m->st_mode);
-        }();
+        const std::expected<struct ::stat, int> m = sys::stdfs::symlink_metadata(path);
+        if (!m.has_value() && (m.error() == ENOENT || m.error() == ENOTDIR)) {
+            // The entry is counted in the shared map before its directory and
+            // file are created (trash_stage), and it can be evicted while the
+            // classifier works.  A path that is not there is not precious: leave
+            // it unknown so it is retried once the file exists (or stays gone).
+            // Measured: with it classified precious, test-fix-F1-in-git.sh failed
+            // with ENOSPC ("3 precious entries (300002 bytes ...)" and "recording
+            // the class of ... failed (No such file or directory)").
+            out[i] = std::nullopt;
+            continue;
+        }
+        const bool regular = m.has_value() && S_ISREG(m->st_mode);
         if (!regular || path.find('\n') != std::string::npos) {
             continue;
         }

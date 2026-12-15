@@ -550,6 +550,7 @@ std::expected<Staged, int> OverlayFs::trash_stage(KeepPlan plan, bool may_wait) 
             .bytes = plan.size,
             .rel = plan.rel,
             .class_ = std::nullopt,
+            .ready = false,
         };
     }
     const std::string dir = trash + "/" + stamp;
@@ -600,6 +601,16 @@ std::expected<Staged, int> OverlayFs::trash_stage(KeepPlan plan, bool may_wait) 
         }
     }
     if (!made_err.has_value()) {
+        {
+            auto &shared = *trash_shared;
+            std::unique_lock lock(shared.entries_mutex);
+            if (shared.entries.has_value()) {
+                auto it = shared.entries->find(stamp);
+                if (it != shared.entries->end()) {
+                    it->second.ready = true;
+                }
+            }
+        }
         // Classified in the background (removal and truncation alike).
         this->trash_wake(false);
         return Staged{.plan = std::move(plan), .stamp = stamp};

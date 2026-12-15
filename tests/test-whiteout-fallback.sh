@@ -198,7 +198,18 @@ whiteout_at "$T/ovl/root/upper" ren-src
 mv "$T/mnt/ren-src-new" "$T/mnt/ren-dst" || fail "rename over a lower file"
 [ ! -e "$T/mnt/ren-src-new" ] || fail "the second rename source is still visible"
 grep -q to-be-renamed "$T/mnt/ren-dst" || fail "the destination does not hold the source content"
-whiteout_at "$T/ovl/root/upper" ren-src-new
+# ren-src-new never existed in the lower layer: it is the upper name the
+# first rename produced.  A whiteout is not needed to hide anything there.
+# The daemon writes one while the in-memory node still remembers its lower
+# origin (last_layer_idx > 0, the src_last_layer rule shared with the Rust
+# oracle); a directory reload between the two renames resets last_layer_idx
+# to 0 and then it writes none (measured: Debian 13 kernel 6.12 reloads,
+# host 7.2 did not, same binary).  Either form is accepted; what must hold is
+# that the name is gone and stays gone across the remount (step 5).
+[ ! -e "$T/mnt/ren-src-new" ] || fail "ren-src-new is visible through the mount"
+if [ -e "$T/ovl/root/upper/ren-src-new" ] || [ -e "$T/ovl/root/upper/.wh.ren-src-new" ]; then
+    whiteout_at "$T/ovl/root/upper" ren-src-new
+fi
 
 # ========================================
 # 4. RENAME_EXCHANGE: nothing is hidden, no whiteout may appear
