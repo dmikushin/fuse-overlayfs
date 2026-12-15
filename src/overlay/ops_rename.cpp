@@ -431,7 +431,7 @@ void OverlayFs::rename(const Request & /*req*/, INodeNo parent, std::string_view
             std::optional<Staged> staged;
             if (upper_file(*inner, *target)) {
                 std::expected<std::optional<Staged>, std::optional<int>> kept =
-                    trash_keep_locked(*inner, *target, std::move(**pre));
+                    trash_keep_locked(*inner, *target, std::move(*pre));
                 // C++: `Err(None)` is an error value of None (start again),
                 // `Err(Some(e))` an error value of the errno (refuse).
                 if (!kept.has_value()) {
