@@ -88,6 +88,16 @@ cleanup() {
 }
 trap cleanup EXIT
 cd "$T"
+# Git reads $HOME/.config/git/{ignore,attributes} in every command.  On a CI
+# runner HOME is /home/runner, owned by the unprivileged runner user; the
+# re-exec above runs as root of a user namespace that maps only uid 0, so the
+# directory is unreadable and git writes `warning: unable to access
+# '/home/runner/.config/git/ignore': Permission denied` to stderr (measured
+# 2026-12-15, CI run 49530918419: 6 tests, 80 warnings; test-fix-branch-switch
+# checks that checkout's stderr is empty and failed on it).  Keep git's HOME
+# inside the test's own directory.
+mkdir -p "$T/home"
+export HOME="$T/home"
 
 fresh() {
     [ -n "$DPID" ] && umnt
