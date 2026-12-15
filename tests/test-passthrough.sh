@@ -4,6 +4,20 @@ set -e
 
 BIN=$(command -v fuse-overlayfs || echo ../fuse-overlayfs)
 
+# A daemonized daemon exits after its mount is unmounted; until it does, its
+# passthrough references keep the backing fuse2fs filesystem busy.  Retry
+# the backing unmounts instead of racing the daemon's exit (measured: one
+# "umount: ext2: target is busy" in a VM run, all assertions passed).
+umount_retry()
+{
+  local n=0
+  until umount "$1" 2>/dev/null; do
+    n=$((n + 1))
+    [ "$n" -lt 100 ] || { echo "umount $1: still busy after 2 s"; return 1; }
+    sleep 0.02
+  done
+}
+
 cleanup()
 {
   umount mnt || true
@@ -109,7 +123,7 @@ echo "PASSED"
 
 umount mnt
 
-umount ext1
+umount_retry ext1
 rmdir ext1
 rm ext2/upper
 
@@ -167,9 +181,9 @@ test_d_ino
 echo "PASSED"
 umount mnt
 
-umount mupper
-umount mlower
-umount ext2
+umount_retry mupper
+umount_retry mlower
+umount_retry ext2
 
 rm -fr lower upper mnt img1 img2 ext1 ext2 mupper mlower
 
