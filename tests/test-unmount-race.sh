@@ -25,7 +25,15 @@
 # killed, and stays only if the kernel holds it in an uninterruptible wait).
 unmount_bounded() {
     local ms=$1 mnt=$2 err=$3 p rc
-    ( fusermount3 -u "$mnt" 2>/dev/null || umount "$mnt" ) 2>"$err" &
+    # A plain umount of a FUSE mount whose daemon is stopped can wait in the
+    # kernel for the connection to end; the runner's kernel 6.8 does (CI run
+    # 49608936205: "unmount of A (daemon A stopped) did not return within
+    # 10 s"), kernel 7.2 here does not.  fusermount3 -u also fails inside the
+    # runner's user namespace ("Permission denied"), so the fallback -l
+    # (MNT_DETACH) is what runs there: it detaches at once and still ends
+    # daemon A's connection (measured here: umount -l 0.006 s, A exits on
+    # SIGCONT, B mounts the same path).
+    ( fusermount3 -u "$mnt" 2>/dev/null || umount -l "$mnt" ) 2>"$err" &
     p=$!
     if ! finishes_within "$ms" "$p"; then
         kill -9 "$p" 2>/dev/null
