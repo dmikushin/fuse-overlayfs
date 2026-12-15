@@ -22,7 +22,17 @@ for round in 1 2 3 4 5; do
     rm -f mnt/u1 mnt/u2 mnt/u3 & r=$!
     finishes_within 5000 $r || { kill $r; kill_daemon; fail "round $round: rm into the trash of a daemonized mount still running after 5 s"; }
     [ "$(ls trash | wc -l)" -eq 3 ] || fail "round $round: $(ls trash | wc -l) trash entries, expected 3"
-    fusermount3 -u "$T/mnt"; while kill -0 "$DPID" 2>/dev/null; do sleep 0.02; done; DPID=
+    # fusermount3 -u inside the review-lib user namespace (root of a namespace
+    # that maps only uid 0) fails with Permission denied on GitHub's runner
+    # (measured 2026-12-15, run 49558776173: the mount stayed and the old
+    # unbounded `while kill -0 $DPID` then hung the job for an hour until it
+    # was cancelled).  Use the same fallback as review-lib's umnt, and bound
+    # the wait for the daemon so a failed unmount fails the test.
+    if ! fusermount3 -u "$T/mnt" 2>"$T/u.err" && ! umount "$T/mnt" 2>>"$T/u.err"; then
+        fail "round $round: unmount of a daemonized mount failed: $(tr '\n' ' ' < "$T/u.err")"
+    fi
+    finishes_within 5000 "$DPID" || { kill_daemon; fail "round $round: the daemonized daemon did not exit within 5 s of the unmount"; }
+    DPID=
     flock -x "$T/lk.alive" true
 done
 ok daemonized_trash_removal
