@@ -42,6 +42,16 @@ elapsed() {
     echo "$(($(date +%s%N) / 1000000 - $1))"
 }
 
+# finishes_within MS PID: 0 when PID exits within MS milliseconds.
+finishes_within() {
+    local deadline=$(( $(date +%s%3N) + $1 ))
+    while kill -0 "$2" 2>/dev/null; do
+        [ "$(date +%s%3N)" -ge "$deadline" ] && return 1
+        sleep 0.02
+    done
+    return 0
+}
+
 # chunk_end COUNT NPROC WORKER_INDEX
 # Returns END for a worker, ensuring last worker covers remainder
 chunk_end() {
@@ -1385,13 +1395,23 @@ T0=$(($(date +%s%N) / 1000000))
         done
     done
 ) &
+reader=$!
 
 # Deleter: remove files
 for i in $(seq 1 $((200 * SCALE))); do
     rm "merged/ru_$i"
 done
 
-wait
+# The reader only reads files that are already gone, so it never waits on
+# anything but the daemon: a bounded wait names a hung request instead of
+# hanging the job (CI runs 49574909851 and 49590050542 stayed here for hours,
+# inside the 5th round of this loop).
+if ! finishes_within 30000 "$reader"; then
+    kill -9 "$reader" 2>/dev/null
+    echo "FAIL Test 35: the reader was still running 30 s after the rm loop (read during unlink answered no lookup)"
+    exit 1
+fi
+wait "$reader"
 
 MS=$(elapsed $T0)
 echo "Read during unlink finished in ${MS}ms"

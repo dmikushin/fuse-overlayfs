@@ -71,7 +71,11 @@ cleanup() {
         fusermount3 -u "$T/mnt" 2>/dev/null || umount -l "$T/mnt" 2>/dev/null
         kill "$DPID" 2>/dev/null
         wait "$DPID" 2>/dev/null
-        while kill -0 "$DPID" 2>/dev/null; do sleep 0.02; done
+        if ! finishes_within 5000 "$DPID"; then
+            echo "FAIL $(basename -- "$0"): daemon $DPID still present 5 s after cleanup sent it SIGTERM"
+            kill -9 "$DPID" 2>/dev/null
+            finishes_within 2000 "$DPID" || true
+        fi
     fi
     umount -l "$T/mnt" 2>/dev/null
     umount -l "$T/trash" 2>/dev/null
@@ -158,7 +162,12 @@ umnt() {
         fail "umnt: unmount refused: $(tr '\n' ' ' < "$T/umnt.err") holders: $(find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -lname "$T/mnt*" -printf '%p ' 2>/dev/null)"
     fi
     if [ "$REVIEW_MODE" = daemonized ]; then
-        while kill -0 "$DPID" 2>/dev/null; do sleep 0.02; done
+        if ! finishes_within 10000 "$DPID"; then
+            local gone=$DPID
+            DPID=
+            kill -9 "$gone" 2>/dev/null
+            fail "umnt: daemon $gone still present 10 s after the unmount of $T/mnt"
+        fi
     else
         wait "$DPID"
     fi
@@ -170,7 +179,9 @@ umnt() {
 kill_daemon() {
     kill -9 "$DPID" 2>/dev/null
     wait "$DPID" 2>/dev/null
-    while kill -0 "$DPID" 2>/dev/null; do sleep 0.02; done
+    if ! finishes_within 5000 "$DPID"; then
+        echo "FAIL $(basename -- "$0"): daemon $DPID did not disappear within 5 s of SIGKILL"
+    fi
     umount -l "$T/mnt" 2>/dev/null
     DPID=
 }
