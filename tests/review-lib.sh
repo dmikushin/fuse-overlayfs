@@ -96,8 +96,17 @@ cd "$T"
 # 2026-12-15, CI run 49530918419: 6 tests, 80 warnings; test-fix-branch-switch
 # checks that checkout's stderr is empty and failed on it).  Keep git's HOME
 # inside the test's own directory.
-mkdir -p "$T/home"
+# The same goes for XDG_CONFIG_HOME and friends: on GitHub's ubuntu runner
+# /etc/environment sets XDG_CONFIG_HOME=/home/runner/.config for every user
+# (runner-images issues 2954, 11409), so changing HOME alone is not enough -
+# git reads $XDG_CONFIG_HOME/git/{ignore,attributes} as well, and under
+# sudo/root the path stays /home/runner/.config, unreadable in the namespace
+# (reproduced 2026-12-15 with XDG_CONFIG_HOME=<0700 dir of an unmapped uid>:
+# same warnings and the same test-fix-branch-switch failure).
+mkdir -p "$T/home/.config" "$T/home/.cache" "$T/home/.local/share" "$T/home/.local/state"
 export HOME="$T/home"
+export XDG_CONFIG_HOME="$T/home/.config" XDG_CACHE_HOME="$T/home/.cache" \
+       XDG_DATA_HOME="$T/home/.local/share" XDG_STATE_HOME="$T/home/.local/state"
 
 fresh() {
     [ -n "$DPID" ] && umnt
