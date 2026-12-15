@@ -1485,10 +1485,18 @@ mkdir -p layer2/common
 for i in $(seq 1 10); do
     echo "override_$i" > "layer2/common/file_$i"
 done
-# Create whiteouts for files 15-20
+# Create whiteouts for files 15-20.  A whiteout in a lower layer is the
+# character device 0:0; where mknod is refused (a filesystem owned by a user
+# namespace whose CAP_MKNOD this process lacks, e.g. a rootless container
+# without a private /tmp tmpfs) the setup cannot run: say so here instead of
+# silently skipping it and failing later on file_15 still being visible.
 for i in $(seq 15 20); do
-    mknod "layer2/common/.wh.file_$i" c 0 0 2>/dev/null || true
+    if ! mknod "layer2/common/.wh.file_$i" c 0 0 2>wh.err; then
+        echo "=== Test 38: FAIL: cannot create the whiteout layer2/common/.wh.file_$i: $(cat wh.err); the layer filesystem must allow mknod of a character device 0:0" >&2
+        exit 1
+    fi
 done
+rm -f wh.err
 
 # Layer 1 (top lower): adds new files
 mkdir -p layer1/common
