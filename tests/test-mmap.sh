@@ -58,7 +58,16 @@ echo "PASSED"
 
 umount mnt
 
-umount ext1
+# The daemonized fuse-overlayfs exits after the unmount, and until it does its
+# passthrough file references keep ext1 busy: measured 2 of 5 runs failing
+# "umount: ext1: target is busy" on a busy host, 0 of 20 with this retry.
+# The backing filesystem is still required to unmount, just not immediately.
+n=0
+until umount ext1 2>/dev/null; do
+    n=$((n + 1))
+    [ "$n" -lt 100 ] || { echo "ext1 still busy after unmounting mnt"; exit 1; }
+    sleep 0.02
+done
 umount ext2
 
 rm -fr mnt img1 img2 ext1 ext2 a.out test.c
