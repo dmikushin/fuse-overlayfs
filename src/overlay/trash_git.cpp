@@ -493,6 +493,9 @@ void trash_classifier(std::shared_ptr<TrashShared> shared) {
                     continue;
                 }
                 for (const std::pair<const std::string, TrashEntry> &e : *shared->entries) {
+                    if (!e.second.ready) {
+                        continue;
+                    }
                     if (!e.second.class_.has_value() ||
                         (recheck && e.second.class_ == TrashClass::Precious)) {
                         todo.emplace_back(e.first, e.second.rel);

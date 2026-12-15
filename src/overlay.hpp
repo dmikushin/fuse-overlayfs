@@ -166,6 +166,11 @@ struct TrashEntry {
     /// next round): precious until then.
     /// C++: the Rust field `class` is a C++ keyword.
     std::optional<TrashClass> class_;
+    /// False while trash_stage is still making the entry's directory and file
+    /// (the entry is counted in the map before they exist, to reserve its
+    /// bytes): the classifier must not hash a missing or half-written file and
+    /// bake in Precious.
+    bool ready = true;
 };
 
 /// The trash's entries by stamp: the mount's own accounting.
