@@ -132,7 +132,7 @@ elapsed() { python3 -c "print(f'{$2-$1:.1f}')"; }
 SSH_OPTS=()
 init_ssh_opts() {
     SSH_OPTS=(-i "$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
-              -o LogLevel=ERROR -o ConnectTimeout=2 -o BatchMode=yes
+              -o LogLevel=ERROR -o ConnectTimeout=10 -o BatchMode=yes
               -o ControlMaster=no -o ControlPath=none -p "$PORT")
 }
 gssh() { ssh "${SSH_OPTS[@]}" "$VM_USER@127.0.0.1" "$@"; }
@@ -333,10 +333,24 @@ record() { # pass variant kind stage result rc seconds logfile
 run_stage() { # pass variant stage logname [timeout]
     local pass=$1 variant=$2 stage=$3 logname=$4
     local logfile="$LOGDIR/$pass/$logname.log"
-    local t0 t1 rc result
+    local t0 t1 rc result attempt=1
     t0=$(now)
-    remote_root "$variant" "$logfile"
-    rc=$?
+    while :; do
+        remote_root "$variant" "$logfile"
+        rc=$?
+        # A guest that has just finished swapping through a 4 GiB /dev/shm
+        # scratch (test-review-1) can take more than the ConnectTimeout to
+        # answer ssh; ssh exits 255 before the stage starts.  Retry only that
+        # transport failure, never a test's own exit status.
+        if [ $rc -eq 255 ] && [ $attempt -lt 3 ] &&
+           grep -qE "Connection timed out during banner exchange|kex_exchange_identification|ssh: connect to host|Connection refused|Connection reset by peer|Broken pipe" "$logfile"; then
+            say "retrying $stage on $variant after ssh transport failure (attempt $attempt)"
+            attempt=$((attempt + 1))
+            sleep 2
+            continue
+        fi
+        break
+    done
     t1=$(now)
     if [ $rc -eq 0 ]; then result=PASS; else result=FAIL; fi
     record "$pass" "$variant" test "$stage" "$result" "$rc" "$(elapsed "$t0" "$t1")" "$logfile"
@@ -349,7 +363,7 @@ guest_env_script() { # pass MEMVAR
     cat <<EOF
 set -e
 echo "=== guest: \$(. /etc/os-release; echo \$PRETTY_NAME) kernel=\$(uname -r) uid=\$(id -u) nproc=\$(nproc)"
-echo "rootfs type: \$(stat -f -c %T /)  tmp type: \$(stat -f -c %T /tmp)"
+echo "rootfs type: \$(findmnt -no FSTYPE /)  tmp type: \$(findmnt -no FSTYPE -T /tmp)"
 echo "memory:"; free -m | sed 's/^/  /'
 echo "mounts: \$(mount | grep -E ' on / | on /tmp | on /dev/shm ' | tr '\n' ';')"
 root_t=\$(findmnt -no FSTYPE /); tmp_t=\$(findmnt -no FSTYPE -T /tmp)
