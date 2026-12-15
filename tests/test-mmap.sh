@@ -58,8 +58,24 @@ echo "PASSED"
 
 umount mnt
 
-umount ext1
-umount ext2
+# The daemonized daemon exits after the unmount and until it has, it still
+# holds files of the lower layers (ext1, ext2); unmounting the fuse2fs mounts
+# right after `umount mnt` therefore races the daemon's exit ("umount: ext1:
+# target is busy" on GitHub's runner, run 49574909851).  Retry for a few
+# seconds, and if it stays busy name the holders.
+umount_wait() {
+  local mp=$1 deadline=$(( $(date +%s) + 10 ))
+  while ! umount "$mp" 2>/dev/null; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "FAIL umount $mp: still busy: $(find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -lname "$mp*" -printf '%p ' 2>/dev/null)" >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+}
+
+umount_wait ext1
+umount_wait ext2
 
 rm -fr mnt img1 img2 ext1 ext2 a.out test.c
 
