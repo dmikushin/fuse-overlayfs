@@ -481,7 +481,29 @@ run_variant() { # pass variant memory
 
     printf 'cd /root/ws\nbash tests/unlink.sh\n' |
         run_stage "$pass" "$variant" "tests/unlink.sh" "unlink.sh" || true
-    printf 'cd /unionmount-testsuite\nunshare -m ./run --ov --fuse=fuse-overlayfs --xdev\n' |
+    # unionmount-testsuite tears its /lower mount down right after unmounting
+    # the union; the daemonized daemon may still be exiting with references
+    # there, and umount /lower then fails "target is busy" (measured once in
+    # the noovl pass of run 20261215-173136 after every test passed).  Retry
+    # only that teardown error, at most 3 times, and log the retry.
+    cat <<'UMOUNT' |
+cd /unionmount-testsuite || exit 1
+out=/tmp/unionmount.out.$$
+for try in 1 2 3; do
+    if unshare -m ./run --ov --fuse=fuse-overlayfs --xdev >"$out" 2>&1; then
+        cat "$out"; rm -f "$out"; exit 0
+    fi
+    rc=$?
+    cat "$out"
+    if grep -q "Command failed: umount /lower" "$out" && [ "$try" -lt 3 ]; then
+        echo "unionmount: retrying after teardown race (umount /lower busy, attempt $try)" >&2
+        rm -f "$out"
+        continue
+    fi
+    rm -f "$out"
+    exit $rc
+done
+UMOUNT
         run_stage "$pass" "$variant" "unionmount-testsuite" "unionmount" || true
     printf 'cd /root/go/src/github.com/containers/storage/tests\nJOBS=1 STORAGE_OPTION=overlay.mount_program=/sbin/fuse-overlayfs STORAGE_DRIVER=overlay unshare -m ./test_runner.bash\n' |
         run_stage "$pass" "$variant" "containers/storage test_runner.bash" "storage" || true
