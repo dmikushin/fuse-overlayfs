@@ -814,7 +814,7 @@ git_run_impl(std::string_view gitdir, std::string_view worktree,
         }
         sys::kill(child->pid);
         (void)sys::wait(child->pid);
-        LOG_WARN("trash: git {} did not finish within {:?}; its entries stay unclassified",
+        LOG_WARN("trash: git {} did not finish within {}; its entries stay unclassified",
                  shown_args(args), dbg(duration_debug(GIT_LIMIT)));
         out_thread.detach();
         err_thread.detach();
