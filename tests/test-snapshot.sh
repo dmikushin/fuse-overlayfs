@@ -106,9 +106,14 @@ grep -q "not empty" err.txt || fail "restore over a full upper: $(cat err.txt)"
 ok restore_needs_empty_upper
 
 # max_upper_bytes after a restore: the snapshot's bytes count in the very first
-# request (big 5 MiB + sparse 9 MiB; cap 16 MiB, so 4 MiB more do not fit).
+# request (big 5 MiB + sparse 9 MiB + 40000 inodes of 1 KiB; cap 55 MiB, so 4 MiB
+# more do not fit). The inodes make a background measurement come too late.
+# control= keeps FUSE passthrough off, which a root daemon has.
+python3 -c 'import os
+os.mkdir("s1/many")
+for i in range(40000): os.mknod(f"s1/many/{i}")'
 rm -rf up; mkdir up
-mnt "restore=$T/s1,max_upper_bytes=16777216"
+mnt "control=$T/ctl,restore=$T/s1,max_upper_bytes=57671680"
 dd if=/dev/zero of=mnt/more bs=4M count=1 status=none 2>/dev/null && fail "the restored bytes were not counted"
 rm mnt/more; rm mnt/sparse; dd if=/dev/zero of=mnt/more bs=4M count=1 status=none || fail "freed bytes were not given back"
 ok restored_quota
