@@ -205,8 +205,9 @@ path in the daemon's mount namespace, not inside the mount or the upper). The
 copy is the upper at one instant between two operations of the mount: every
 operation that changes the upper waits while the copy is made; reads go on,
 unless waiting writers occupy all the worker threads. Stores into shared
-mappings made before the request are included, except into a file whose mode
-denies the daemon reading it.
+mappings made before the request are included, except into a file the daemon
+cannot open through the mount: its own mode denies reading, or the mode of a
+directory above it denies searching.
 
 The copy is exact: whiteouts, opaque markers, all xattrs, hard links, holes,
 FIFOs, socket nodes, owners, modes, modification times. Regular files share
@@ -221,7 +222,16 @@ The command prints one JSON line and exits 0:
 `{"ok": true, "entries": N, "copied_bytes": N, "reflinked_bytes": N, "paused_us": N, "total_us": N, "sockets": [...]}`.
 _paused_us_ is how long changes waited. _sockets_ lists the socket nodes: they
 are copied, but nobody listens on a copy. A failure prints
-`{"ok": false, "errno": N, "error": "..."}` and exits 1.
+`{"ok": false, "errno": N, "error": "..."}` and exits 1. When no answer comes at
+all (nobody listens on _socket_, or the daemon ended or dropped the request)
+there is no JSON line: a message goes to standard error, and the exit status is
+1 as well.
+
+An unprivileged daemon cannot read its own file of mode 000, nor search such a
+directory. For the time of the copy it adds the missing owner bits (read; read
+and search on a directory) to the entry in the upper, or in the snapshot when
+restoring, and takes them back before changes go on. A daemon killed during the
+copy leaves them added; group and others never gain access.
 
 A snapshot is an ordinary upper directory. **-o restore**=_dir_ copies it, so
 that it can be mounted again; the copy is made beside the upperdir
