@@ -34,6 +34,7 @@
 #include "sys/io.hpp"
 #include "sys/openat2.hpp"
 #include "sys/process.hpp"
+#include "sys/stdfs.hpp"
 #include "sys/xattr.hpp"
 
 namespace ovl {
@@ -287,6 +288,7 @@ private:
             }
             PASS_ON(make_readable(src, name, rel, st));
             STEP(sys::mkdirat(dst, name, 0700), "mkdir", rel);
+            STEP(sys::fchmodat(dst, name, 0700, 0), "chmod", rel); // whatever the umask left
             push({rel, st});
             return {};
         }
@@ -324,13 +326,15 @@ private:
                   const struct stat &st) {
         if (S_ISREG(st.st_mode)) {
             STEP(sys::mknodat(dst, name, S_IFREG | 0600, 0), "create", rel);
+            STEP(sys::fchmodat(dst, name, 0600, 0), "chmod", rel); // whatever the umask left
         } else if (S_ISLNK(st.st_mode)) {
             const auto target = sys::readlinkat(src, name);
             STEP(target, "readlink", rel);
             STEP(sys::symlinkat(*target, dst, name), "symlink", rel);
         } else {
             // FIFO, socket, device; a whiteout is the character device 0/0,
-            // the one device an unprivileged process may create.
+            // the one device an unprivileged process may create. Never opened
+            // here, so the umask does not matter: apply_meta sets the mode.
             STEP(sys::mknodat(dst, name, (st.st_mode & S_IFMT) | 0600, st.st_rdev), "mknod", rel);
             if (S_ISSOCK(st.st_mode)) {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -429,6 +433,34 @@ private:
 };
 
 } // namespace
+
+std::expected<void, int> remove_tree(const std::string &path) {
+    const auto top = sys::stdfs::symlink_metadata(path);
+    if (!top) {
+        return std::unexpected(top.error());
+    }
+    std::vector<std::string> dirs;
+    if (S_ISDIR(top->st_mode)) {
+        dirs.push_back(path);
+    }
+    while (!dirs.empty()) {
+        const std::string dir = std::move(dirs.back());
+        dirs.pop_back();
+        if (const auto r = sys::fchmodat(AT_FDCWD, dir, 0700, 0); !r) {
+            return std::unexpected(r.error().err);
+        }
+        const auto entries = sys::stdfs::read_dir(dir);
+        if (!entries) {
+            return std::unexpected(entries.error());
+        }
+        for (const auto &entry : *entries) {
+            if (entry.ok() && S_ISDIR(entry.metadata->st_mode)) {
+                dirs.push_back(entry.path);
+            }
+        }
+    }
+    return sys::stdfs::remove_dir_all(path);
+}
 
 std::expected<TreeCopyReport, TreeCopyError> copy_tree(int src_fd, int dst_fd, unsigned threads) {
     try {

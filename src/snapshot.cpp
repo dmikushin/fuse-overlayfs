@@ -83,8 +83,11 @@ class Partial {
 public:
     explicit Partial(const std::string &dir) : path_(dir + ".partial") {}
     ~Partial() {
-        if (fd_.is_valid()) {
-            (void)sys::stdfs::remove_dir_all(path_);
+        if (!created_) {
+            return;
+        }
+        if (auto r = remove_tree(path_); !r) {
+            LOG_WARN("snapshot: remove {}: {}", path_, sys::stdfs::io_error_text(r.error()));
         }
     }
     Partial(const Partial &) = delete;
@@ -92,11 +95,16 @@ public:
 
     std::expected<void, TreeCopyError> create() {
         // What an interrupted copy left under this name of ours.
-        if (auto r = sys::stdfs::remove_dir_all(path_); !r && r.error() != ENOENT) {
+        if (auto r = remove_tree(path_); !r && r.error() != ENOENT) {
             return failure(r.error(), "remove " + path_);
         }
         if (auto r = sys::mkdirat(AT_FDCWD, path_, 0700); !r) {
             return failure(r.error().err, "mkdir " + path_);
+        }
+        created_ = true;
+        // Whatever the umask left.
+        if (auto r = sys::fchmodat(AT_FDCWD, path_, 0700, 0); !r) {
+            return failure(r.error().err, "chmod " + path_);
         }
         auto fd = sys::open_trusted(path_, O_RDONLY | O_DIRECTORY, 0);
         if (!fd) {
@@ -124,7 +132,7 @@ public:
         if (auto r = sys::renameat2(AT_FDCWD, path_, AT_FDCWD, dir, rename_flags); !r) {
             return failure(r.error().err, "rename " + path_ + " to " + dir);
         }
-        fd_.reset();
+        created_ = false;
         if (auto r = sys::sync_dir(parent); !r) {
             return failure(r.error().err, "fsync " + parent);
         }
@@ -133,6 +141,8 @@ public:
 
 private:
     std::string path_;
+    /// path_ is ours to remove: made here, not renamed yet.
+    bool created_ = false;
     sys::UniqueFd fd_;
 };
 
@@ -149,8 +159,10 @@ std::expected<Taken, TreeCopyError> take(const Server &server, OverlayFs &fs,
         return failure(EINVAL, "not an absolute directory: " + std::string(target));
     }
     const auto [parent, dir] = split(target);
-    if (sys::fstatat(AT_FDCWD, dir, AT_SYMLINK_NOFOLLOW)) {
+    if (const auto st = sys::fstatat(AT_FDCWD, dir, AT_SYMLINK_NOFOLLOW); st) {
         return failure(EEXIST, dir);
+    } else if (st.error().err != ENOENT) {
+        return failure(st.error().err, "stat " + dir);
     }
     const auto parent_st = sys::fstatat(AT_FDCWD, parent, 0);
     if (!parent_st) {

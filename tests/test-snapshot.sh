@@ -88,6 +88,11 @@ snap "$T/mnt/in" > out.txt && fail "snapshot into the mount"; grep -q "inside th
 snap "$T/up/d/in" > out.txt && fail "snapshot into the upper"; grep -q "contain itself" out.txt || fail "into the upper: $(cat out.txt)"
 [ ! -e up/d/in.partial ] || fail "partial left in the upper"
 snap "$T/no/such" > out.txt && fail "missing parent"; grep -q '"errno": 2' out.txt || fail "missing parent: $(cat out.txt)"
+: > plainfile
+snap "$T/plainfile/x" > out.txt && fail "below a file"; grep -q '"errno": 20' out.txt || fail "below a file: $(cat out.txt)"
+snap "$T/$(printf 'n%.0s' $(seq 300))" > out.txt && fail "long name"; grep -q '"errno": 36' out.txt || fail "long name: $(cat out.txt)"
+"$BIN" --snapshot "$T/nobody" "$T/s3" > out.txt 2> err.txt && fail "no daemon: exit 0"
+[ ! -s out.txt ] && grep -q "No such file" err.txt || fail "no daemon: $(cat out.txt err.txt)"
 echo after > mnt/after || fail "the mount is not writable after refusals"; rm mnt/after
 ok refusals
 umnt

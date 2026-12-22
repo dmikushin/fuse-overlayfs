@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "gate.hpp"
+#include "snapshot.hpp"
 #include "tree_copy.hpp"
 
 namespace fs = std::filesystem;
@@ -108,6 +109,43 @@ TEST_F(TreeCopy, refuses_to_copy_into_itself) {
     ::close(d);
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error().err, EINVAL);
+}
+
+TEST_F(TreeCopy, a_closed_umask_changes_nothing) {
+    fs::create_directories(top / "src/d/e");
+    std::ofstream(top / "src/d/e/f") << "data";
+    std::ofstream(top / "src/large") << std::string(3 << 20, 'l');
+    ASSERT_EQ(::chmod((top / "src/d").c_str(), 0751), 0);
+    ASSERT_EQ(::chmod((top / "src/large").c_str(), 0640), 0);
+    fs::create_directory(top / "upper");
+    const mode_t old = ::umask(0777);
+    const auto r = ovl::snapshot::restore(top / "src", top / "upper");
+    ::umask(old);
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_EQ(at("upper/d").st_mode & 07777, 0751u);
+    EXPECT_EQ(at("upper/large").st_mode & 07777, 0640u);
+    EXPECT_EQ(at("upper/large").st_size, 3 << 20);
+    EXPECT_EQ(at("upper/d/e/f").st_size, 4);
+}
+
+// A copy interrupted before its rename already has its final modes: nobody but
+// root may remove an entry of such a directory as it is.
+TEST_F(TreeCopy, a_leftover_with_closed_directories_is_replaced) {
+    std::ofstream(top / "src/f") << "data";
+    fs::create_directory(top / "upper");
+    fs::create_directories(top / "upper.partial/ro/shut/in");
+    std::ofstream(top / "upper.partial/ro/junk") << "x";
+    fs::create_directory(top / "outside");
+    fs::create_directory_symlink(top / "outside", top / "upper.partial/ro/link");
+    ASSERT_EQ(::chmod((top / "outside").c_str(), 0500), 0);
+    ASSERT_EQ(::chmod((top / "upper.partial/ro/shut").c_str(), 0), 0);
+    ASSERT_EQ(::chmod((top / "upper.partial/ro").c_str(), 0555), 0);
+    const auto r = ovl::snapshot::restore(top / "src", top / "upper");
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_EQ(at("upper/f").st_size, 4);
+    EXPECT_FALSE(fs::exists(top / "upper/ro"));
+    EXPECT_FALSE(fs::exists(fs::symlink_status(top / "upper.partial")));
+    EXPECT_EQ(at("outside").st_mode & 07777, 0500u); // the link was not followed
 }
 
 TEST(WriteGate, closed_sees_no_operation_and_loses_none) {

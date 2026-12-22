@@ -42,7 +42,13 @@ struct TreeCopyError {
 ///
 /// An entry of SRC_FD whose owner took his own read permission away (chmod 0)
 /// gets it back for the duration of the copy when this process is that owner
-/// and not root; its mode is restored before copy_tree returns.
+/// and not root; its mode is restored before copy_tree returns. A process
+/// killed in between leaves the added owner bits (u+r, u+rx on a directory).
 std::expected<TreeCopyReport, TreeCopyError> copy_tree(int src_fd, int dst_fd, unsigned threads);
+
+/// Remove the copy at PATH, finished or not: like remove_dir_all, but the
+/// directories in it may already have modes that forbid their owner to remove
+/// an entry. The error is an errno; ENOENT when there is no PATH.
+std::expected<void, int> remove_tree(const std::string &path);
 
 } // namespace ovl

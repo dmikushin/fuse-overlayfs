@@ -60,10 +60,12 @@ std::expected<UniqueFd, FsError> unix_listen(std::string_view path) {
         }
     }
     UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
-    // The mode of the unbound socket is the mode bind(2) gives the node.
+    // bind(2) gives the node the mode of the unbound socket less the umask, so
+    // it is never wider than 0600; the chmod undoes the umask. Nobody can
+    // connect before listen(2).
     if (!fd.is_valid() || ::fchmod(fd.as_raw_fd(), 0600) != 0 ||
         ::bind(fd.as_raw_fd(), reinterpret_cast<const sockaddr *>(&*addr), sizeof(*addr)) != 0 ||
-        ::listen(fd.as_raw_fd(), 8) != 0) {
+        ::chmod(addr->sun_path, 0600) != 0 || ::listen(fd.as_raw_fd(), 8) != 0) {
         return std::unexpected(FsError::last());
     }
     return fd;
