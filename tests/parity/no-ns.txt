@@ -9,5 +9,7 @@
 #
 # test-cap-recreate-6-chown-no-fowner (tests/test-cap-recreate-6-chown-no-fowner.sh:7)
 # test-folder-1-squash-owner (tests/test-folder-1-squash-owner.sh:11)
+# test-snapshot-squash (the same REVIEW_UNSHARE)
 test-cap-recreate-6-chown-no-fowner
 test-folder-1-squash-owner
+test-snapshot-squash

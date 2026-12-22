@@ -11,16 +11,19 @@
 // The protocol is one request per connection: the client writes
 // "snapshot\0<absolute dir>", shuts its side down, and reads one JSON line.
 // {"ok": true, "entries": N, "copied_bytes": N, "reflinked_bytes": N,
-//  "paused_us": N, "total_us": N, "sockets": ["path", ...]}
+//  "paused_us": N, "total_us": N, "mapped_flushed": bool,
+//  "sockets": ["path", ...]}
 // or {"ok": false, "errno": N, "error": "text"}. Bytes of a path that are not
 // UTF-8 are written \udcXX, as Python's surrogateescape reads them.
 
 #pragma once
 
 #include <expected>
+#include <memory>
 #include <string>
 #include <string_view>
 
+#include "fuse/barrier.hpp"
 #include "overlay.hpp"
 #include "sys/mod.hpp"
 
@@ -32,6 +35,8 @@ struct Server {
     /// The upper layer's root.
     sys::UniqueFd upper;
     std::string mountpoint;
+    /// Of the mount's session, which does not exist yet when open() is called.
+    std::shared_ptr<fuse::RequestBarrier> barrier;
 
     /// Open the socket and the upper; the error is a message.
     static std::expected<Server, std::string>

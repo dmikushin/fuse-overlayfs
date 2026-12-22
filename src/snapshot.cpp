@@ -40,6 +40,8 @@ constexpr std::string_view REQUEST{"snapshot\0", 9};
 constexpr int REQUEST_SECS = 5;
 /// The threads of one copy.
 constexpr unsigned COPY_THREADS = 8;
+/// How long to wait for the write-backs in progress; writers go on meanwhile.
+constexpr std::chrono::milliseconds SETTLE_LIMIT{5000};
 
 std::unexpected<TreeCopyError> failure(int err, std::string what) {
     return std::unexpected(TreeCopyError{err, std::move(what)});
@@ -150,6 +152,7 @@ struct Taken {
     TreeCopyReport copy;
     int64_t paused_us;
     int64_t total_us;
+    bool mapped_flushed;
 };
 
 std::expected<Taken, TreeCopyError> take(const Server &server, OverlayFs &fs,
@@ -169,13 +172,8 @@ std::expected<Taken, TreeCopyError> take(const Server &server, OverlayFs &fs,
         return failure(parent_st.error().err, "stat " + parent);
     }
     {
-        // Through the mount, so before the gate closes: the other threads must
-        // serve what this asks for.
-        const auto mount = sys::open_trusted(server.mountpoint, O_RDONLY | O_DIRECTORY, 0);
-        if (!mount) {
-            return failure(mount.error().err, "open " + server.mountpoint);
-        }
-        const auto mount_st = sys::fstat(*mount);
+        // A stat asks nothing of the root's mode, which may deny this process.
+        const auto mount_st = sys::fstatat(AT_FDCWD, server.mountpoint, 0);
         if (!mount_st) {
             return failure(mount_st.error().err, "stat " + server.mountpoint);
         }
@@ -183,7 +181,11 @@ std::expected<Taken, TreeCopyError> take(const Server &server, OverlayFs &fs,
             // The copy would write into the mount it holds back: for ever.
             return failure(EINVAL, dir + " is inside the mount");
         }
-        fs.flush_mapped(*mount);
+    }
+    // Before the gate closes: the other threads must serve the write-backs.
+    const bool mapped_flushed = fs.flush_mapped(*server.barrier, SETTLE_LIMIT);
+    if (!mapped_flushed) {
+        LOG_WARN("snapshot: {}: stores into shared mappings may be missing", dir);
     }
     Partial partial(dir);
     if (auto r = partial.create(); !r) {
@@ -202,7 +204,7 @@ std::expected<Taken, TreeCopyError> take(const Server &server, OverlayFs &fs,
     if (auto r = partial.publish(parent, dir, RENAME_NOREPLACE); !r) {
         return std::unexpected(r.error());
     }
-    return Taken{std::move(*copy), paused_us, micros(Clock::now() - started)};
+    return Taken{std::move(*copy), paused_us, micros(Clock::now() - started), mapped_flushed};
 }
 
 std::string answer(const std::expected<Taken, TreeCopyError> &taken) {
@@ -217,9 +219,9 @@ std::string answer(const std::expected<Taken, TreeCopyError> &taken) {
     }
     return std::format("{{\"ok\": true, \"entries\": {}, \"copied_bytes\": {}, "
                        "\"reflinked_bytes\": {}, \"paused_us\": {}, \"total_us\": {}, "
-                       "\"sockets\": [{}]}}\n",
+                       "\"mapped_flushed\": {}, \"sockets\": [{}]}}\n",
                        taken->copy.entries, taken->copy.copied_bytes, taken->copy.reflinked_bytes,
-                       taken->paused_us, taken->total_us, sockets);
+                       taken->paused_us, taken->total_us, taken->mapped_flushed, sockets);
 }
 
 void serve_one(const Server &server, OverlayFs &fs) {
@@ -263,7 +265,7 @@ std::expected<Server, std::string> Server::open(const std::string &socket,
         return std::unexpected(
             std::format("listen on {}: {}", socket, listener.error().to_string()));
     }
-    return Server{std::move(*listener), std::move(*upper), mountpoint};
+    return Server{std::move(*listener), std::move(*upper), mountpoint, nullptr};
 }
 
 void start(Server server, OverlayFs &fs) {

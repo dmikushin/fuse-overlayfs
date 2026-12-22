@@ -426,6 +426,9 @@ int main(int argc, char **argv) {
     // Make the notifier available to the filesystem for cache invalidation.
     // Rust: let _ = notifier_lock.set(session.notifier());
     ovl::set_notifier(notifier_lock, session->notifier());
+    if (control) {
+        control->barrier = session->barrier();
+    }
     // Our own copy of the connection's descriptor: when the session loop
     // ends, it tells whether the kernel already ended the connection.
     std::optional<ovl::sys::UniqueFd> fuse_fd;

@@ -43,6 +43,7 @@ class Mount;
 } // namespace ovl::fuse::mnt
 
 #include "error.hpp"
+#include "fuse/barrier.hpp"
 #include "fuse/channel.hpp"
 #include "fuse/dev_fuse.hpp"
 #include "fuse/fuse.hpp" // Config, MountOption, SessionACL, Filesystem, INodeNo
@@ -191,6 +192,8 @@ public:
     SessionUnmounter unmount_callable();
     // fuser: Session::notifier()
     Notifier notifier() const { return Notifier(session_channel_.sender()); }
+    // Not fuser: see fuse/barrier.hpp. Shared: it outlives the Session's moves.
+    std::shared_ptr<RequestBarrier> barrier() const { return barrier_; }
     // Rust: AsFd for Session: the channel's descriptor.
     int as_fd() const { return session_channel_.as_fd(); }
 
@@ -213,6 +216,7 @@ private:
     uint32_t session_owner_ = 0;
     std::optional<Version> proto_version_;
     Config config_;
+    std::shared_ptr<RequestBarrier> barrier_;
 };
 
 // fuser session.rs 495-509: a thread-safe handle that can unmount the
@@ -262,6 +266,10 @@ struct SessionEventLoop {
     // loop allocates it before the thread exists (see Session::run) and the
     // loop only slices it.
     FuseReadBuf read_buf;
+    // Not fuser: the session's barrier and this loop's place in it; none in the
+    // unit tests' loops.
+    RequestBarrier *barrier = nullptr;
+    size_t index = 0;
 
     // fuser: SessionEventLoop::event_loop(): requests from the kernel until
     // the connection ends.

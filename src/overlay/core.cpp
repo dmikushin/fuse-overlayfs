@@ -24,7 +24,6 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -584,36 +583,30 @@ std::shared_ptr<sys::UniqueFd> OverlayFs::get_file(uint64_t fh) const {
     return it->second.fd;
 }
 
-void OverlayFs::flush_mapped(int mount_fd) const {
-    std::set<uint64_t> inos;
+bool OverlayFs::flush_mapped(fuse::RequestBarrier& barrier, std::chrono::milliseconds limit) const {
+    std::vector<uint64_t> inos;
     {
         std::lock_guard<std::mutex> guard(open_files_mutex);
         for (const auto& [fh, file] : open_files) {
-            inos.insert(file.ino);
+            // mmap(2): a shared mapping that can be written needs O_RDWR.
+            if (sys::access_mode(file.fd->as_raw_fd()) == O_RDWR) {
+                inos.push_back(file.ino);
+            }
         }
     }
-    auto path_of = [this](uint64_t ino) -> std::optional<std::string> {
-        auto locked = inner.read();
-        const auto id = locked->lookup_node_id(ino);
-        return id ? std::optional(locked->node_path(*id)) : std::nullopt;
-    };
+    const auto kernel = notifier_get(notifier);
+    if (!kernel) {
+        return inos.empty();
+    }
+    std::sort(inos.begin(), inos.end());
+    inos.erase(std::unique(inos.begin(), inos.end()), inos.end());
     for (const uint64_t ino : inos) {
-        for (auto path = path_of(ino); path;) {
-            // The close(2) of FILE, at the end of this iteration, does the work.
-            const auto file =
-                sys::safe_openat(mount_fd, *path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0);
-            if (file) {
-                break;
-            }
-            // Renamed since: once more by its new name. Unlinked: not in the
-            // upper any more. Unreadable for its owner: see the declaration.
-            auto now = path_of(ino);
-            if (now == path) {
-                break;
-            }
-            path = std::move(now);
+        if (const auto r = kernel->inval_inode(INodeNo(ino), 0, 0); !r) {
+            LOG_WARN("snapshot: inval_inode {}: {}", ino, r.error().to_string());
+            return false;
         }
     }
+    return barrier.settle(std::move(inos), limit);
 }
 
 // ---- OverlayInner: node, attribute and path helpers (overlay.rs 1271-1696) ----

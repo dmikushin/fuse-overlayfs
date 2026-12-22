@@ -47,6 +47,16 @@ Notification Notification::new_inval_inode(INodeNo ino, int64_t offset, int64_t 
     return from_struct(r);
 }
 
+Notification Notification::new_retrieve(uint64_t unique, INodeNo ino, uint64_t offset,
+                                        uint32_t size) {
+    abi::fuse_notify_retrieve_out r{};
+    r.notify_unique = unique;
+    r.nodeid = uint64_t(ino);
+    r.offset = offset;
+    r.size = size;
+    return from_struct(r);
+}
+
 std::expected<Notification, int> Notification::new_store(INodeNo ino, uint64_t offset,
                                                          std::string_view data) {
     if (!fits_u32(data.size())) {

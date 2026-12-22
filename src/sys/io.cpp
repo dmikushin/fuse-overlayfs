@@ -93,6 +93,11 @@ std::expected<void, FsError> fsync(int fd) {
     return {};
 }
 
+int access_mode(int fd) {
+    const int flags = ::fcntl(fd, F_GETFL);
+    return flags < 0 ? -1 : flags & O_ACCMODE;
+}
+
 // Safe wrapper for syncfs(2). Through syscall(2): bionic has no wrapper below API 28.
 std::expected<void, FsError> syncfs(int fd) {
     if (::syscall(SYS_syncfs, fd) < 0) {

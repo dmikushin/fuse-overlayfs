@@ -205,9 +205,10 @@ path in the daemon's mount namespace, not inside the mount or the upper). The
 copy is the upper at one instant between two operations of the mount: every
 operation that changes the upper waits while the copy is made; reads go on,
 unless waiting writers occupy all the worker threads. Stores into shared
-mappings made before the request are included, except into a file the daemon
-cannot open through the mount: its own mode denies reading, or the mode of a
-directory above it denies searching.
+mappings made before the request are included, whoever owns the files and
+whatever their modes: the kernel is told to write them back first. If it does
+not finish within 5 seconds, or refuses, the snapshot is taken nevertheless and
+its answer says `"mapped_flushed": false`: such stores may be missing.
 
 The copy is exact: whiteouts, opaque markers, all xattrs, hard links, holes,
 FIFOs, socket nodes, owners, modes, modification times. Regular files share
@@ -219,7 +220,7 @@ its filesystem and renames it, so _dir_ exists only when it is complete and on
 disk.
 
 The command prints one JSON line and exits 0:
-`{"ok": true, "entries": N, "copied_bytes": N, "reflinked_bytes": N, "paused_us": N, "total_us": N, "sockets": [...]}`.
+`{"ok": true, "entries": N, "copied_bytes": N, "reflinked_bytes": N, "paused_us": N, "total_us": N, "mapped_flushed": true, "sockets": [...]}`.
 _paused_us_ is how long changes waited. _sockets_ lists the socket nodes: they
 are copied, but nobody listens on a copy. A failure prints
 `{"ok": false, "errno": N, "error": "..."}` and exits 1. When no answer comes at
@@ -232,6 +233,12 @@ directory. For the time of the copy it adds the missing owner bits (read; read
 and search on a directory) to the entry in the upper, or in the snapshot when
 restoring, and takes them back before changes go on. A daemon killed during the
 copy leaves them added; group and others never gain access.
+
+A daemon killed while the kernel writes shared mappings back for a snapshot can
+stay as a zombie that holds the mount and _lockfile_.alive, because the kernel
+waits for an answer nobody will give. Writing 1 to
+/sys/fs/fuse/connections/_N_/abort (_N_: the minor device number of the mount)
+ends it.
 
 A snapshot is an ordinary upper directory. **-o restore**=_dir_ copies it, so
 that it can be mounted again; the copy is made beside the upperdir

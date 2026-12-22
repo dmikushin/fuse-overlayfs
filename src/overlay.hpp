@@ -60,6 +60,7 @@
 #include "copyup.hpp"
 #include "datasource.hpp"
 #include "error.hpp"
+#include "fuse/barrier.hpp"
 #include "fuse/fuse.hpp"
 #include "gate.hpp"
 #include "layer.hpp"
@@ -596,16 +597,13 @@ public:
     /// Get a clone of an open file's Arc<OwnedFd>.
     std::shared_ptr<sys::UniqueFd> get_file(uint64_t fh) const;
 
-    /// Bring every store into a shared mapping made so far to the upper, by
-    /// opening and closing each open file through the mount (MOUNT_FD, its
-    /// root): FUSE's flush on close(2) writes the dirty pages back and waits
-    /// for the answers of every write-back of the inode. An open handle outlives
-    /// its mappings and its write-backs, so no file is missed. syncfs(2) on the
-    /// mount does not do it: it returns while the FUSE_WRITEs it caused are
-    /// still queued (Linux 6.12: 17 of 100 snapshots taken with it missed a
-    /// store, 0 of 100 with this).
-    /// Not covered: a mapped file whose mode denies this process reading it.
-    void flush_mapped(int mount_fd) const;
+    /// Have the kernel write back every dirty page of the files open for reading
+    /// and writing (a shared mapping that can be written needs such a handle,
+    /// and keeps it), and wait for it: inval_inode. It needs no access to the
+    /// files, which the client a mount is squashed to may deny this process.
+    /// BARRIER waits for the write-backs that had already begun. False when the
+    /// kernel refused, or BARRIER had to give up after LIMIT.
+    bool flush_mapped(fuse::RequestBarrier& barrier, std::chrono::milliseconds limit) const;
 
     /// Try to open a file with FUSE passthrough; fall back to normal open.
     /// Reuses BackingId for the same FUSE inode (kernel requires same backing

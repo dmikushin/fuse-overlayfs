@@ -360,6 +360,8 @@ public:
         SessionACL allowed = SessionACL::Owner;
         uint32_t session_owner = 0;
         std::expected<void, std::string> *result = nullptr;
+        RequestBarrier *barrier = nullptr;
+        size_t index = 0;
     };
 
     static std::expected<Worker, int> spawn(const Startup *startup) {
@@ -411,6 +413,8 @@ private:
         (void)::pthread_setname_np(::pthread_self(), startup->name.c_str());
         SessionEventLoop event_loop(startup->name, std::move(startup->ch), startup->filesystem,
                                     startup->allowed, startup->session_owner, FuseReadBuf());
+        event_loop.barrier = startup->barrier;
+        event_loop.index = startup->index;
         *startup->result = event_loop.event_loop();
         return nullptr;
     }
@@ -505,7 +509,7 @@ std::expected<void, std::string> Session::run() {
         // allocation fuser's event_loop makes first.
         startups.emplace_back(Worker::Startup{"fuser-" + std::to_string(i), channels[i],
                                               &filesystem_, allowed, session_owner,
-                                              &loop_results[i]});
+                                              &loop_results[i], barrier_.get(), i});
         const auto create_start = trace_spawn ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point();
         auto worker = Worker::spawn(&startups.back());
@@ -700,6 +704,9 @@ std::expected<void, std::string> Session::handshake() {
                   (init.capabilities() & config->requested()).bits(), config->max_readahead(),
                   config->max_write());
 
+        barrier_ =
+            std::make_shared<RequestBarrier>(session_channel_.sender(), config_.n_threads.value_or(1));
+        barrier_->set_max_background(config->max_background());
         send_response(session_channel_.sender(), request->unique().v, init.reply(*config));
 
         return {};
@@ -761,7 +768,17 @@ std::expected<void, std::string> SessionEventLoop::event_loop() {
             send_bytes(ch.sender(), response_header(req->request.unique().v, 0, nullptr, 0));
             return {};
         }
-        req->dispatch(*this);
+        if (barrier == nullptr) {
+            req->dispatch(*this);
+            continue;
+        }
+        barrier->begin();
+        if (req->request.header_().opcode == uint32_t(ll::FuseOpcode::FUSE_NOTIFY_REPLY)) {
+            barrier->reply(req->request.unique().v);
+        } else {
+            req->dispatch(*this);
+        }
+        barrier->end(index);
     }
 }
 

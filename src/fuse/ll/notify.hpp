@@ -112,6 +112,10 @@ public:
     // fuser: Notification::new_inval_inode
     static Notification new_inval_inode(INodeNo ino, int64_t offset, int64_t len);
 
+    // Not in fuser: FUSE_NOTIFY_RETRIEVE, answered with a FUSE_NOTIFY_REPLY
+    // whose unique is UNIQUE.
+    static Notification new_retrieve(uint64_t unique, INodeNo ino, uint64_t offset, uint32_t size);
+
     // fuser: Notification::new_store
     static std::expected<Notification, int> new_store(INodeNo ino, uint64_t offset,
                                                       std::string_view data);

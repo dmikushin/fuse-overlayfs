@@ -154,6 +154,12 @@ std::expected<void, int> OverlayFs::init(const Request & /*req*/, KernelConfig &
         (void)config.set_max_stack_depth(2);
         passthrough = config.capabilities().contains(InitFlags::FUSE_PASSTHROUGH_);
     }
+    if (this->config.control) {
+        // Room between what is usually in work and the point where the kernel
+        // holds write-backs back, which a snapshot has to rule out
+        // (fuse/barrier.hpp).
+        (void)config.set_max_background(1024);
+    }
     // max_upper_bytes: no writeback cache. With it a buffered write() or
     // a store into a shared mapping reaches this daemon only at
     // writeback, after the writer was told it succeeded: a refusal there
