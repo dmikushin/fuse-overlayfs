@@ -118,6 +118,13 @@ struct OverlayConfig {
     /// taking the lock. The daemon never waits for it nor fails an open
     /// because of it.
     std::optional<std::string> lockfile;
+    /// A unix socket, made by the daemon with mode 0600, that takes snapshot
+    /// requests (snapshot.hpp). The writeback cache and FUSE passthrough are
+    /// off while it is set: with either, a write() that already returned may
+    /// be in the kernel only, where the daemon can neither see nor pause it.
+    std::optional<std::string> control;
+    /// A snapshot to fill the (empty) upperdir from before mounting.
+    std::optional<std::string> restore;
 
     // Boolean flags
     bool debug;

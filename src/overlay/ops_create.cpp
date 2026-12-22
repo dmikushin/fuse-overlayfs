@@ -44,6 +44,7 @@ inline Errno errno_from(const FsError &e) { return Errno::from_i32(e.err); }
 // Create a device or fifo on the upper layer, through the workdir.
 void OverlayFs::mknod(const Request &req, INodeNo parent, std::string_view name, uint32_t mode,
                       uint32_t umask, uint32_t rdev, ReplyEntry reply) {
+    const auto pass = gate.enter();
     // max_upper_bytes (quota.rs): the inode/xattr this adds, reserved first.
     [[maybe_unused]] auto held =
         quota::hold(quota::INODE_COST + static_cast<uint64_t>(name.size()));
@@ -138,6 +139,7 @@ void OverlayFs::mknod(const Request &req, INodeNo parent, std::string_view name,
 // Create a directory on the upper layer, through the workdir.
 void OverlayFs::mkdir(const Request &req, INodeNo parent, std::string_view name, uint32_t mode,
                       uint32_t umask, ReplyEntry reply) {
+    const auto pass = gate.enter();
     // max_upper_bytes (quota.rs): the inode/xattr this adds, reserved first.
     [[maybe_unused]] auto held =
         quota::hold(quota::INODE_COST + static_cast<uint64_t>(name.size()));
@@ -251,6 +253,7 @@ void OverlayFs::mkdir(const Request &req, INodeNo parent, std::string_view name,
 // Create a symbolic link on the upper layer, through the workdir.
 void OverlayFs::symlink(const Request &req, INodeNo parent, std::string_view link_name,
                         std::string_view target, ReplyEntry reply) {
+    const auto pass = gate.enter();
     // fuser: symlink(&self, req, parent, link_name: &OsStr, target: &Path); the
     // adapter hands both as byte views, so the Rust `name` is link_name and the
     // Rust `link` is target here.
@@ -342,6 +345,7 @@ void OverlayFs::symlink(const Request &req, INodeNo parent, std::string_view lin
 // Rust: fn link(&self, _req: &Request, ino, newparent, newname, reply)
 void OverlayFs::link(const Request & /*_req*/, INodeNo ino, INodeNo newparent,
                      std::string_view newname, ReplyEntry reply) {
+    const auto pass = gate.enter();
     if (whiteout_name(newname) || protected_inode(static_cast<uint64_t>(ino)) ||
         protected_new(static_cast<uint64_t>(newparent), newname, false)) {
         reply.error(Errno::EPERM_);
@@ -431,6 +435,7 @@ void OverlayFs::link(const Request & /*_req*/, INodeNo ino, INodeNo newparent,
 // Create a regular file and open it.
 void OverlayFs::create(const Request &req, INodeNo parent, std::string_view name, uint32_t mode,
                        uint32_t umask, int32_t flags, ReplyCreate reply) {
+    const auto pass = gate.enter();
     // max_upper_bytes (quota.rs): the inode/xattr this adds, reserved first.
     [[maybe_unused]] auto held =
         quota::hold(quota::INODE_COST + static_cast<uint64_t>(name.size()));
@@ -576,7 +581,7 @@ void OverlayFs::create(const Request &req, INodeNo parent, std::string_view name
             busy_hold.keep();
             {
                 std::lock_guard lk(open_files_mutex);
-                open_files.insert_or_assign(fh, owned_fd);
+                open_files.insert_or_assign(fh, OpenFile{owned_fd, fuse_ino});
             }
             {
                 std::lock_guard lk(fh_to_ino_mutex);
@@ -592,7 +597,7 @@ void OverlayFs::create(const Request &req, INodeNo parent, std::string_view name
         STAT_PASSTHROUGH.store(false, std::memory_order_relaxed);
     }
 
-    const uint64_t fh = alloc_fh(std::move(owned_fd), busy_hold);
+    const uint64_t fh = alloc_fh(std::move(owned_fd), fuse_ino, busy_hold);
     reply.created(timeout(), attr, Generation(0), FileHandle(fh), fuse_flags);
 }
 

@@ -93,6 +93,14 @@ std::expected<void, FsError> fsync(int fd) {
     return {};
 }
 
+// Safe wrapper for syncfs(2). Through syscall(2): bionic has no wrapper below API 28.
+std::expected<void, FsError> syncfs(int fd) {
+    if (::syscall(SYS_syncfs, fd) < 0) {
+        return std::unexpected(FsError::last());
+    }
+    return {};
+}
+
 // Safe wrapper for libc::fdatasync.
 std::expected<void, FsError> fdatasync(int fd) {
     int ret = ::fdatasync(fd);

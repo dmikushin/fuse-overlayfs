@@ -47,6 +47,12 @@ void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen
     LOG_DEBUG("open(ino={}, flags={:#x})", static_cast<uint64_t>(ino), flags_raw);
     // Counted before any lock (BusyLock::hold never waits or fails).
     BusyHold busy = this->busy.hold();
+    const bool needs_write = (flags_raw & (O_APPEND | O_RDWR | O_WRONLY | O_CREAT | O_TRUNC)) != 0;
+    // An open for writing copies up or truncates.
+    std::optional<WriteGate::Pass> pass;
+    if (needs_write) {
+        pass.emplace(gate);
+    }
     // A truncating open of the caller's own (upper-only) file keeps its
     // old content in the trash first (copy-on-truncate); an open that
     // fails below discards it.
@@ -78,7 +84,16 @@ void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen
         open_flags &= ~O_APPEND;
     }
 
-    const bool needs_write = (flags_raw & (O_APPEND | O_RDWR | O_WRONLY | O_CREAT | O_TRUNC)) != 0;
+    // The upper is changed and the inode lock given back: let the gate go,
+    // then tell the kernel what a truncation did (gate.hpp).
+    auto finish = [&] {
+        pass.reset();
+        if ((flags_raw & O_TRUNC) != 0) {
+            if (auto nt = notifier_get(this->notifier)) {
+                std::ignore = nt->inval_inode(INodeNo(ino), -1, 0);
+            }
+        }
+    };
 
     // FAST PATH: read lock when no copy-up is needed (read-only or already on upper).
     // C++: Rust `drop(inner)` (overlay.rs 4097) runs before the reply; a C++
@@ -119,16 +134,12 @@ void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen
             }
             fast_fd = std::make_shared<sys::UniqueFd>(std::move(*opened).into_owned());
             trunc_release(before, fast_fd->as_raw_fd());
-            if ((flags_raw & O_TRUNC) != 0) {
-                if (auto nt = notifier_get(this->notifier)) {
-                    std::ignore = nt->inval_inode(INodeNo(ino), -1, 0);
-                }
-            }
             fast_may_passthrough = inner->may_passthrough(*node_id);
             fast_go = true;
         }
     }
     if (fast_go) {
+        finish();
         this->reply_open_maybe_passthrough(ino, std::move(fast_fd), fast_may_passthrough, busy,
                                            std::move(reply));
         return;
@@ -170,13 +181,9 @@ void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen
         }
         slow_fd = std::make_shared<sys::UniqueFd>(std::move(*opened).into_owned());
         trunc_release(before, slow_fd->as_raw_fd());
-        if ((flags_raw & O_TRUNC) != 0) {
-            if (auto nt = notifier_get(this->notifier)) {
-                std::ignore = nt->inval_inode(INodeNo(ino), -1, 0);
-            }
-        }
         slow_may_passthrough = inner->may_passthrough(*node_id);
     }
+    finish();
     this->reply_open_maybe_passthrough(ino, std::move(slow_fd), slow_may_passthrough, busy,
                                        std::move(reply));
 }
@@ -217,6 +224,7 @@ void OverlayFs::write(const Request /*req*/ &, INodeNo /*ino*/, FileHandle fh, u
                       const void *data, size_t data_len, fuse::WriteFlags write_flags,
                       OpenFlags /*flags*/, std::optional<LockOwner> /*lock_owner*/,
                       ReplyWrite reply) {
+    const auto pass = gate.enter();
     // C++: std::string_view(nullptr, 0) is undefined; a zero-length data with a
     // null pointer is a legal (empty) Rust slice.
     const std::string_view data_view =
@@ -340,6 +348,7 @@ void OverlayFs::fsync(const Request /*req*/ &, INodeNo /*ino*/, FileHandle fh, b
 
 void OverlayFs::fallocate(const Request /*req*/ &, INodeNo /*ino*/, FileHandle fh, uint64_t offset,
                           uint64_t length, int32_t mode, ReplyEmpty reply) {
+    const auto pass = gate.enter();
     LOG_DEBUG("fallocate(fh={}, offset={}, length={}, mode={})", static_cast<uint64_t>(fh), offset,
               length, mode);
     auto fd = this->get_file(fh);
@@ -394,6 +403,7 @@ void OverlayFs::copy_file_range(const Request /*req*/ &, INodeNo /*ino_in*/, Fil
                                 uint64_t offset_in, INodeNo /*ino_out*/, FileHandle fh_out,
                                 uint64_t offset_out, uint64_t len, CopyFileRangeFlags /*flags*/,
                                 ReplyWrite reply) {
+    const auto pass = gate.enter();
     LOG_DEBUG("copy_file_range(fh_in={}, fh_out={}, len={})", static_cast<uint64_t>(fh_in),
               static_cast<uint64_t>(fh_out), len);
     auto fd_in = this->get_file(fh_in);
@@ -447,6 +457,10 @@ void OverlayFs::ioctl(const Request /*req*/ &, INodeNo ino, FileHandle fh, Ioctl
         reply.error(Errno::ENOSYS_);
         return;
     }
+
+    // FS_IOC_SETFLAGS/SETVERSION change the upper; a GET passes too, for one
+    // place to decide in.
+    const auto pass = gate.enter();
 
     auto inner = this->inner.write();
 

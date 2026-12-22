@@ -50,6 +50,7 @@
 #include "node.hpp"
 #include "overlay.hpp"
 #include "quota.hpp"
+#include "snapshot.hpp"
 #include "sys/fs.hpp"
 #include "sys/io.hpp"
 #include "sys/openat2.hpp"
@@ -189,6 +190,11 @@ int main(int argc, char **argv) {
     for (int i = 0; i < argc; ++i) {
         args.emplace_back(argv[i] == nullptr ? "" : argv[i]);
     }
+    if (args.size() == 4 && args[1] == "--snapshot") {
+        // The daemon resolves the directory: relative to the caller, not to /.
+        const auto dir = make_absolute(args[3]);
+        return ovl::snapshot::client(args[2], dir ? *dir : args[3]);
+    }
     // Rust: --help/-h and --version/-V print and exit 0 INSIDE parse_args's
     // argv loop, in order with every other element (config.rs 243-251), so the
     // first element that exits or fails decides: `-o max_upper_bytes=abc
@@ -311,6 +317,14 @@ int main(int argc, char **argv) {
     }
     const int workdir_raw_fd = workdir_fd ? workdir_fd->as_raw_fd() : -1;
 
+    // Before anything opens the upper: restore replaces the directory.
+    if (config.restore) {
+        if (auto r = ovl::snapshot::restore(*config.restore, *config.upperdir); !r) {
+            LOG_ERROR("restore {}: {}; not mounting {}", *config.restore, r.error(), mountpoint);
+            std::exit(1);
+        }
+    }
+
     // Initialize layers
     auto layers = ovl::layer::init_layers(
         lowerdir,
@@ -383,8 +397,23 @@ int main(int argc, char **argv) {
     // struct takes only the Arc handle, set once after the session exists.
     auto notifier_lock = std::make_shared<ovl::NotifierSlot>();
     ovl::quota::init(config.max_upper_bytes, config.upperdir ? &*config.upperdir : nullptr);
-    ovl::OverlayFs fs(std::move(config), std::move(*layers), workdir_raw_fd, notifier_lock,
-                      ovl::BusyLock(std::move(busy_fd)));
+    if (config.restore) {
+        ovl::quota::measure_now();
+    }
+    std::optional<ovl::snapshot::Server> control;
+    if (config.control) {
+        auto server =
+            ovl::snapshot::Server::open(*config.control, *config.upperdir, mountpoint);
+        if (!server) {
+            LOG_ERROR("control: {}; not mounting {}", server.error(), mountpoint);
+            std::exit(1);
+        }
+        control.emplace(std::move(*server));
+    }
+    // Never destroyed: the control thread uses it until the process ends.
+    static ovl::OverlayFs &fs =
+        *new ovl::OverlayFs(std::move(config), std::move(*layers), workdir_raw_fd, notifier_lock,
+                            ovl::BusyLock(std::move(busy_fd)));
 
     // Mount the filesystem (this creates the FUSE session and mounts)
     LOG_INFO("mounting on {} with {} threads", mountpoint, n_threads);
@@ -417,6 +446,9 @@ int main(int argc, char **argv) {
     setup_sigusr1();
     // Threads of our own start only now, for the same reason.
     ovl::quota::start();
+    if (control) {
+        ovl::snapshot::start(std::move(*control), fs);
+    }
 
     // Run the FUSE event loop (spawns worker threads internally)
     auto spawned = session->spawn();

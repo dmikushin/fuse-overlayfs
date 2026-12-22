@@ -298,6 +298,14 @@ std::expected<OverlayConfig, ParseExit> parse_args(const std::vector<std::string
         config.writeback = false;
     }
 
+    // control: see the option's declaration.
+    if (config.control) {
+        config.writeback = false;
+    }
+    if ((config.control || config.restore) && !config.upperdir) {
+        return std::unexpected(ParseMessage{"control and restore need an upperdir"});
+    }
+
     // Parse timeout from string if provided
     // (the C code stores it as a string via fuse_opt, then calls atof)
 
@@ -508,6 +516,12 @@ std::expected<void, std::string> parse_single_option(std::string_view opt, Overl
                     std::format("invalid lockfile value: {} (an absolute path)", value));
             }
             config.lockfile = value;
+        } else if (key == "control" || key == "restore") {
+            if (!value.starts_with('/')) {
+                return std::unexpected(
+                    std::format("invalid {} value: {} (an absolute path)", key, value));
+            }
+            (key == "control" ? config.control : config.restore) = value;
         } else if (key == "trash_max") {
             const auto v = parse_uint<uint64_t>(value);
             if (!v) {
@@ -732,6 +746,8 @@ void print_help(std::string_view program) {
     println("    -o max_upper_bytes=N       bytes the upper may allocate; growth beyond fails with "
             "ENOSPC (0: no limit)");
     println("    -o workdir=DIR             work directory");
+    println("    -o control=SOCKET          take snapshot requests on this unix socket");
+    println("    -o restore=DIR             fill the empty upperdir from this snapshot first");
     println("    -o uidmapping=A:B:C[:...]  UID mapping");
     println("    -o gidmapping=A:B:C[:...]  GID mapping");
     println("    -o timeout=SECS            entry/attr timeout (default: 1000000000)");
@@ -752,6 +768,7 @@ void print_help(std::string_view program) {
     println("    -o xino=off|auto|on        NFS file handles mode");
     println("    -o volatile                disable fsync");
     println("    -o plugins=PATH            plugin shared objects");
+    println("    --snapshot SOCKET DIR      copy the upper of the mount with control=SOCKET to DIR");
     println("    -f                         foreground mode");
     println("    -d, --debug                debug mode");
     println("    -h, --help                 show this help");

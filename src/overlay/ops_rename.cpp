@@ -128,6 +128,8 @@ void OverlayFs::do_rm(uint64_t parent, std::string_view name, bool is_dir, Reply
     // and starts again when it is not.
     // let mut outcome = Err(libc::EAGAIN);
     std::expected<std::optional<uint64_t>, int> outcome = [&]() {
+        // Given back before the inval_inode below (gate.hpp).
+        const auto pass = gate.enter();
         for (int round = 0; round < 8; ++round) {
             // let pre = if is_dir { None } else { match self.trash_prestage(parent, name) { .. } };
             std::optional<Staged> pre;
@@ -364,6 +366,7 @@ void OverlayFs::rmdir(const Request & /*req*/, INodeNo parent, std::string_view 
 void OverlayFs::rename(const Request & /*req*/, INodeNo parent, std::string_view name,
                        INodeNo newparent, std::string_view newname, fuse::RenameFlags flags,
                        ReplyEmpty reply) {
+    const auto pass = gate.enter();
     if (whiteout_name(newname)) {
         reply.error(Errno::EPERM_);
         return;

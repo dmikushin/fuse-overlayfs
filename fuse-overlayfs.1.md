@@ -150,6 +150,18 @@ use, open _path_.busy and query with fcntl **F_OFD_GETLK**: the query never
 takes the lock, so it cannot disturb the daemon. The daemon never waits for
 that lock and never fails an open because another process holds one.
 
+**-o control**=_socket_
+:   Take snapshot requests on this unix socket (absolute, at most 107 bytes),
+created with mode 0600: see SNAPSHOTS. Whoever can connect to it can make the
+daemon write a copy of the upper anywhere the daemon can, so keep it out of
+reach of the mount's clients. The writeback cache and FUSE passthrough are off
+while it is set, because with them the kernel holds writes the daemon has not
+seen.
+
+**-o restore**=_dir_
+:   Before mounting, fill **upperdir**, which must exist and be empty, with a
+copy of the snapshot _dir_: see SNAPSHOTS.
+
 **-o protect**=_path_[_:path..._]
 :   Paths below the root that, with everything below them, cannot be created,
 removed, renamed, replaced, written, truncated, chmod/chown'ed or have their
@@ -184,6 +196,38 @@ fsmonitor, no lazy fetch from a promisor remote and no replace refs.
 
 **-V**, **--version**
 :   Show versions of fuse-overlayfs and FUSE.
+
+# SNAPSHOTS
+
+**fuse-overlayfs --snapshot** _socket_ _dir_ asks the daemon mounted with
+**-o control**=_socket_ to copy its upper layer to the new directory _dir_ (a
+path in the daemon's mount namespace, not inside the mount or the upper). The
+copy is the upper at one instant between two operations of the mount: every
+operation that changes the upper waits while the copy is made; reads go on,
+unless waiting writers occupy all the worker threads. Stores into shared
+mappings made before the request are included, except into a file whose mode
+denies the daemon reading it.
+
+The copy is exact: whiteouts, opaque markers, all xattrs, hard links, holes,
+FIFOs, socket nodes, owners, modes, modification times. Regular files share
+their data with the upper (FICLONE) where the filesystem can. What cannot be
+copied fails the request with the entry's name; nothing is left out. The trash
+and the workdir are not part of a snapshot, nor are files that are open but
+unlinked. The daemon writes _dir_.partial (replacing one that is there), syncs
+its filesystem and renames it, so _dir_ exists only when it is complete and on
+disk.
+
+The command prints one JSON line and exits 0:
+`{"ok": true, "entries": N, "copied_bytes": N, "reflinked_bytes": N, "paused_us": N, "total_us": N, "sockets": [...]}`.
+_paused_us_ is how long changes waited. _sockets_ lists the socket nodes: they
+are copied, but nobody listens on a copy. A failure prints
+`{"ok": false, "errno": N, "error": "..."}` and exits 1.
+
+A snapshot is an ordinary upper directory. **-o restore**=_dir_ copies it, so
+that it can be mounted again; the copy is made beside the upperdir
+(_upperdir_.partial) and renamed over it, so an interrupted restore leaves the
+upperdir empty. The upperdir must not be a mount point itself. With
+**max_upper_bytes** the restored bytes are counted before the mount appears.
 
 # TRASH
 

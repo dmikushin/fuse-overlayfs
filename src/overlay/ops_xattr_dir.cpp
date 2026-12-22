@@ -133,6 +133,7 @@ void OverlayFs::statfs(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*/,
 void OverlayFs::setxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, std::string_view name,
                          const void *value, size_t value_len, int32_t flags, uint32_t /*_position*/,
                          fuse::ReplyEmpty reply) {
+    const auto pass = gate.enter();
     // max_upper_bytes (quota.rs): the inode/xattr this adds, reserved first.
     auto _held = quota::hold(static_cast<uint64_t>(name.size()) + value_len);
     if (!_held) {
@@ -290,6 +291,7 @@ void OverlayFs::listxattr(const fuse::Request & /*_req*/, fuse::INodeNo ino, uin
 
 void OverlayFs::removexattr(const fuse::Request & /*_req*/, fuse::INodeNo ino,
                             std::string_view name, fuse::ReplyEmpty reply) {
+    const auto pass = gate.enter();
     quota::freed();
     if (this->protected_inode(static_cast<uint64_t>(ino))) {
         reply.error(fuse::Errno::EPERM_);

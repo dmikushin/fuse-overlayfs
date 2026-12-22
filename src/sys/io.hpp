@@ -59,6 +59,9 @@ std::expected<size_t, FsError> copy_file_range(int fd_in, int64_t *off_in, int f
 /// Safe wrapper for libc::fsync.
 std::expected<void, FsError> fsync(int fd);
 
+/// Safe wrapper for syncfs(2): the whole filesystem FD is on.
+std::expected<void, FsError> syncfs(int fd);
+
 /// Safe wrapper for libc::fdatasync.
 std::expected<void, FsError> fdatasync(int fd);
 

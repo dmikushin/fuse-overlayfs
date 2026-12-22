@@ -136,13 +136,15 @@ std::expected<void, int> OverlayFs::init(const Request & /*req*/, KernelConfig &
     // Prefer passthrough when available (direct kernel I/O, zero FUSE overhead).
     // C++: `this->` because the parameter `config` shadows the member, as in Rust.
     const bool no_passthrough =
-        std::getenv("FUSE_OVERLAYFS_NO_PASSTHROUGH") != nullptr || this->config.verify_cost;
+        std::getenv("FUSE_OVERLAYFS_NO_PASSTHROUGH") != nullptr || this->config.verify_cost ||
+        this->config.control.has_value();
     // Passthrough bypasses FUSE for data I/O, so the FUSE fsync handler is
     // never called.  When fsync=0 (volatile mode) we rely on FUSE returning
     // ENOSYS to suppress fsyncs.  Passthrough would defeat that optimisation.
     bool passthrough;
     if (no_passthrough) {
-        LOG_INFO("FUSE passthrough disabled by FUSE_OVERLAYFS_NO_PASSTHROUGH");
+        LOG_INFO("FUSE passthrough disabled by FUSE_OVERLAYFS_NO_PASSTHROUGH, verify_cost or "
+                 "control");
         passthrough = false;
     } else if (!this->config.fsync) {
         LOG_INFO("FUSE passthrough disabled: incompatible with volatile (fsync=0) mode");
@@ -372,6 +374,7 @@ void OverlayFs::setattr(const Request & /*req*/, INodeNo ino, std::optional<uint
                         std::optional<fuse::Instant> /*chgtime*/,
                         std::optional<fuse::Instant> /*bkuptime*/,
                         std::optional<BsdFileFlags> /*flags*/, ReplyAttr reply) {
+    const auto pass = gate.enter();
     // The mount root's own mode and owner: a chmod 0 of the root made
     // the whole upper unreadable (the protected entries with it).
     if (!this->config.protect.empty() && ino_u64(ino) == 1 && (mode || uid || gid)) {

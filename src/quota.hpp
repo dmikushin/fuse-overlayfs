@@ -142,6 +142,11 @@ void init(uint64_t cap, const std::string *upperdir);
 /// state mutex: every growth then waits forever).
 void start();
 
+/// Measure the upper now, instead of start()'s first background measurement:
+/// after a restore the counter is exact before the first request. Called
+/// before start().
+void measure_now();
+
 bool active();
 
 /// The data charge of `st`: for a regular file its size rounded up to whole

@@ -414,6 +414,18 @@ void start() {
     }
 }
 
+void measure_now() {
+    UpperQuota *q = get();
+    if (q == nullptr) {
+        return;
+    }
+    const uint64_t total = measure(q->roots);
+    std::lock_guard<std::mutex> guard(q->state_mutex);
+    q->state.used = total;
+    q->state.measured = true;
+    q->state.wanted = false;
+}
+
 bool active() { return get() != nullptr; }
 
 uint64_t allocated(const struct stat &st) {
