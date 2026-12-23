@@ -334,6 +334,17 @@ private:
     // parameter name is not kept because -Wunused-parameter would fire.
     register_broken_hardlink(NodeId node_id, InodeKey, uint32_t mode);
 
+    /// Register a node under a fresh, never-reused synthetic Fuse inode
+    /// (key {fuse_ino, UINT64_MAX}, mapped from node_id through node_map so
+    /// every later register_node/lookup_registered for the same node returns
+    /// the same number).  Used when no underlying inode identity exists
+    /// (ino == 0): one per node, so unknown-inode nodes never share an inode.
+    /// `underlying_hardlink` is true only for register_broken_hardlink, which
+    /// forces a zero entry timeout; an unknown inode has no shared raw number
+    /// to hide, so it keeps the normal timeout.
+    std::optional<std::pair<uint64_t, InodeKey>>
+    register_synthetic(NodeId node_id, uint32_t mode, bool underlying_hardlink);
+
     /// Map from (ino, dev) key to a heap-allocated OvlIno.
     std::unordered_map<InodeKey, std::unique_ptr<OvlIno>, FxHash<InodeKey>> table;
     /// Reverse map from FUSE inode number to InodeKey.

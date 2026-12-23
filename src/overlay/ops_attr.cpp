@@ -284,24 +284,37 @@ void OverlayFs::lookup(const Request & /*req*/, INodeNo parent, std::string_view
     }
     const uint64_t tmp_ino = (*node)->tmp_ino;
     const uint64_t tmp_dev = (*node)->tmp_dev;
-    const bool is_dir = (*node)->is_dir();
     const bool is_lower = inner->layers[(*node)->layer_idx].low;
 
-    uint64_t fuse_ino;
-    if (tmp_ino != 0 || is_dir) {
-        OverlayInner &oi = *inner;
-        auto registered = oi.inodes.register_node(oi.nodes, node_id, tmp_ino, tmp_dev,
-                                                  static_cast<uint32_t>(st->st_mode), is_lower);
-        if (registered) {
-            oi.inodes.inc_lookup(registered->second);
-            fuse_ino = registered->first;
-        } else {
-            reply.error(Errno::ENOMEM_);
-            return;
-        }
-    } else {
-        fuse_ino = INodeNo::ROOT;
+    // Register unconditionally.  The Rust oracle this was translated from fell
+    // back to `fuse_ino = INodeNo::ROOT` when tmp_ino == 0 and the node was
+    // not a directory; that hands the kernel a reserved nodeid in an entry
+    // reply.  fs/fuse/dir.c fuse_lookup_name(): "Zero nodeid is same as
+    // -ENOENT, but with valid timeout" -- a zero nodeid leaves a negative
+    // dentry that fuse_dentry_revalidate keeps valid for the entry timeout
+    // (1e9 s by default), so the name stays ENOENT forever; nodeid
+    // FUSE_ROOT_ID marks the root inode FUSE_I_BAD in fuse_iget() and
+    // fuse_lookup() then answers EIO.  A node can have tmp_ino == 0 (the layer
+    // reported d_ino 0, or the scan's statat failed and fell back to d_ino; see
+    // load_dir_impl in src/overlay/dir.cpp); InodeTable::register_node gives
+    // such a node its own synthetic Fuse inode, and every path through it
+    // yields a value >= 2 (compute_fuse_ino maps 0/1 away and the loops skip
+    // them), so the invariant holds here without a reserved-id branch.
+    OverlayInner &oi = *inner;
+    auto registered = oi.inodes.register_node(oi.nodes, node_id, tmp_ino, tmp_dev,
+                                              static_cast<uint32_t>(st->st_mode), is_lower);
+    if (!registered) {
+        reply.error(Errno::ENOMEM_);
+        return;
     }
+    const uint64_t fuse_ino = registered->first;
+    if (fuse_ino == 0 || fuse_ino == INodeNo::ROOT.v) {
+        // Unreachable by construction (register_node never returns 0 or 1);
+        // refuse rather than send the kernel a reserved nodeid.
+        reply.error(Errno::EIO_);
+        return;
+    }
+    oi.inodes.inc_lookup(registered->second);
 
     const std::chrono::nanoseconds entry_ttl =
         inner->inodes.is_underlying_hardlink(fuse_ino) ? std::chrono::nanoseconds::zero() : timeout;

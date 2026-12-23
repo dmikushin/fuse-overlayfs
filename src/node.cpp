@@ -273,6 +273,21 @@ std::optional<std::pair<uint64_t, InodeKey>> InodeTable::register_node(const Nod
         }
     }
 
+    if (ino == 0) {
+        // No underlying inode identity: `ino == 0` is what a layer reports
+        // when it has none (sys/statx passes st_ino through; a readdir entry
+        // with d_ino 0 or a scan whose statat failed and fell back to d_ino
+        // gives a node with tmp_ino 0, see src/overlay/dir.cpp load_dir_impl).
+        // Keying such a node under {0, dev} would make every unknown-inode
+        // node one "hardlink" of all the others -- they would all share one
+        // FUSE inode, and two distinct directories would get the same nodeid
+        // (a directory is registered even with tmp_ino 0). Give the node its
+        // own monotonic FUSE inode instead, as a broken lower hardlink gets,
+        // but with the normal entry timeout (`underlying_hardlink` false: the
+        // number is unique and never reused).
+        return register_synthetic(node_id, mode, false);
+    }
+
     InodeKey key{ino, dev};
 
     // Break lower-layer hardlinks eagerly.  A lower-layer non-directory with
@@ -389,6 +404,11 @@ std::optional<std::pair<uint64_t, InodeKey>> InodeTable::register_node(const Nod
 /// on copy-up.
 std::optional<std::pair<uint64_t, InodeKey>>
 InodeTable::register_broken_hardlink(NodeId node_id, InodeKey, uint32_t mode) {
+    return register_synthetic(node_id, mode, true);
+}
+
+std::optional<std::pair<uint64_t, InodeKey>>
+InodeTable::register_synthetic(NodeId node_id, uint32_t mode, bool underlying_hardlink) {
     // Always allocate from the monotonic fallback counter, never from the
     // raw inode number.  The raw number is shared by every hardlink alias
     // and is recyclable once forgotten; using it here would let a freed
@@ -413,7 +433,7 @@ InodeTable::register_broken_hardlink(NodeId node_id, InodeKey, uint32_t mode) {
     ino_entry->nodes.insert(node_id);
     ino_entry->mode = mode;
     ino_entry->fuse_ino = fuse_ino;
-    ino_entry->underlying_hardlink = true;
+    ino_entry->underlying_hardlink = underlying_hardlink;
 
     STAT_INODES.fetch_add(1, std::memory_order_relaxed);
     fuse_map.insert_or_assign(fuse_ino, synthetic_key);

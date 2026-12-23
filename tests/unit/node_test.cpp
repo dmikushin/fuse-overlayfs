@@ -578,3 +578,58 @@ TEST(Node, test_hardlink_removal_still_finds_live_node) {
     // C++: `assert_eq!(live_node, Some(perl536_id))` -- an Option<NodeId> pair.
     EXPECT_EQ(live_node, NodeIdOpt(perl536_id)) << "should find the remaining live node";
 }
+
+// C++ deviation from the Rust oracle: a node whose underlying inode is
+// unknown (ino == 0) has no natural key.  The oracle keyed it under {0, dev},
+// so two such nodes shared one Fuse inode as "hardlinks" (and the lookup
+// fallback in ops_attr.cpp refused to register a non-directory at all and
+// replied nodeid FUSE_ROOT_ID).  register_node gives each unknown-inode node
+// its own synthetic Fuse inode now (src/node.cpp register_synthetic), stable
+// across repeated registrations via node_map, and never 0 or FUSE_ROOT_ID.
+TEST(Node, test_inode_table_unknown_ino_unique_per_node) {
+    InodeTable table;
+    NodeArena arena;
+
+    OvlNode file1(bytes("a"), 0, 0, 1, false);
+    NodeId id1 = arena.insert(std::move(file1));
+    OvlNode file2(bytes("b"), 0, 0, 1, false);
+    NodeId id2 = arena.insert(std::move(file2));
+    OvlNode dir1(bytes("d1"), 0, 0, 1, true);
+    NodeId did1 = arena.insert(std::move(dir1));
+    OvlNode dir2(bytes("d2"), 0, 0, 1, true);
+    NodeId did2 = arena.insert(std::move(dir2));
+
+    auto r1 = table.register_node(arena, id1, 0, 1, 0100644, false);
+    ASSERT_TRUE(r1.has_value());
+    auto r2 = table.register_node(arena, id2, 0, 1, 0100644, false);
+    ASSERT_TRUE(r2.has_value());
+    auto rd1 = table.register_node(arena, did1, 0, 1, 0040755, false);
+    ASSERT_TRUE(rd1.has_value());
+    auto rd2 = table.register_node(arena, did2, 0, 1, 0040755, false);
+    ASSERT_TRUE(rd2.has_value());
+
+    for (uint64_t ino : {r1->first, r2->first, rd1->first, rd2->first}) {
+        EXPECT_GE(ino, 2u) << "entry nodeid must not be 0 or FUSE_ROOT_ID";
+    }
+    EXPECT_NE(r1->first, r2->first) << "unknown-inode files must not share an inode";
+    EXPECT_NE(rd1->first, rd2->first) << "unknown-inode directories must not share an inode";
+    EXPECT_NE(r1->first, rd1->first);
+    EXPECT_FALSE(table.is_underlying_hardlink(r1->first))
+        << "an unknown inode keeps the normal entry timeout";
+
+    // Same node, same number on every registration and through the fast path.
+    auto r1_again = table.register_node(arena, id1, 0, 1, 0100644, false);
+    ASSERT_TRUE(r1_again.has_value());
+    EXPECT_EQ(r1_again->first, r1->first);
+    auto found = table.lookup_registered(id1, 0, 1);
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(found->first, r1->first);
+
+    // forget() drops the synthetic mapping; a later lookup gets a fresh number.
+    table.inc_lookup(r1->second);
+    EXPECT_TRUE(table.forget(r1->first, 1));
+    auto r1_new = table.register_node(arena, id1, 0, 1, 0100644, false);
+    ASSERT_TRUE(r1_new.has_value());
+    EXPECT_GE(r1_new->first, 2u);
+    EXPECT_NE(r1_new->first, r1->first);
+}
