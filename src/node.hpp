@@ -35,6 +35,8 @@
 #include "fuse/fuse.hpp"
 // Filesystem error type (owner: leaf).
 #include "error.hpp"
+// Open-addressing table replacing std::unordered_map for the hot maps below.
+#include "fxhash_map.hpp"
 
 namespace ovl {
 
@@ -67,6 +69,12 @@ struct InodeKey {
 // FxHashSet iterate over names (std::string); the Rust maps they replace keyed
 // by NodeId or InodeKey belong to the arena and the inode table, which take
 // FxHash as their hasher.
+// The hash itself is the oracle's: the Rust maps are rustc_hash::FxHashMap,
+// i.e. FxHasher over the key's u64 fields (fxhash::add in fxhash_map.hpp).
+// The port's previous specializations used std::hash<uint64_t> (the identity
+// on libstdc++) and ino*31+dev; measured on the stat workload the node-based
+// std::unordered_map built on them took NodeArena::get 30-32% of the daemon's
+// user cycles (cycles:u profiles, reports/hashtbl.md).
 // The primary template inherits a deleted-pair type, so a key without its own
 // specialization is a compile error instead of a silent std::hash fallback: the
 // libstdc++ fallback for a non-hashable key type is an integral conversion and
@@ -80,14 +88,16 @@ template <typename T> struct hash_disabled {
 
 template <typename T> struct hash_impl : hash_disabled<T> {};
 
+template <> struct hash_impl<uint64_t> {
+    size_t operator()(uint64_t v) const noexcept { return ovl::fxhash::one(v); }
+};
+
 template <> struct hash_impl<ovl::NodeId> {
-    size_t operator()(ovl::NodeId v) const noexcept { return std::hash<uint64_t>{}(v.value); }
+    size_t operator()(ovl::NodeId v) const noexcept { return ovl::fxhash::one(v.value); }
 };
 
 template <> struct hash_impl<ovl::InodeKey> {
-    size_t operator()(ovl::InodeKey v) const noexcept {
-        return std::hash<uint64_t>{}(v.ino) * 31u + std::hash<uint64_t>{}(v.dev);
-    }
+    size_t operator()(ovl::InodeKey v) const noexcept { return ovl::fxhash::two(v.ino, v.dev); }
 };
 } // namespace node_hash
 
@@ -136,10 +146,11 @@ extern std::atomic<uint64_t> STAT_INODES;
 extern std::atomic<bool> STAT_PASSTHROUGH;
 
 /// Arena that owns all OvlNode instances. Nodes are accessed by NodeId.
-// C++: FxHashMap<NodeId, OvlNode> -> std::unordered_map<NodeId,
-// std::unique_ptr<OvlNode>>. Rust's arena stores nodes by value and hands out
+// C++: FxHashMap<NodeId, OvlNode> -> FlatMap<NodeId, std::unique_ptr<OvlNode>,
+// FxHash<NodeId>> (the oracle's hashbrown table in open-addressing form; see
+// fxhash_map.hpp). Rust's arena stores nodes by value and hands out
 // &OvlNode/&mut OvlNode; the nodes are boxed here so that a reference stays
-// valid while the node sits in its slot, whatever the map does to its buckets
+// valid while the node sits in its slot, whatever the map does to its slots
 // (OvlNode holds move-only child maps, and a lookup or insertion elsewhere
 // must not relocate the node a caller is looking at).
 // Ids come from a monotonic counter and are never reused: overlay's
@@ -169,7 +180,7 @@ public:
     bool contains_key(const NodeId &id) const;
 
 private:
-    std::unordered_map<NodeId, std::unique_ptr<OvlNode>, FxHash<NodeId>> map;
+    FlatMap<NodeId, std::unique_ptr<OvlNode>, FxHash<NodeId>> map;
     uint64_t next_id = 1;
 };
 
@@ -335,11 +346,14 @@ private:
     register_broken_hardlink(NodeId node_id, InodeKey, uint32_t mode);
 
     /// Map from (ino, dev) key to a heap-allocated OvlIno.
-    std::unordered_map<InodeKey, std::unique_ptr<OvlIno>, FxHash<InodeKey>> table;
+    /// The last three mirror the oracle's FxHashMap fields (node.rs:311-315):
+    /// open-addressing FlatMap with the FxHash the Rust side uses, instead of
+    /// std::unordered_map's node-based buckets (reports/locks.md section 8).
+    FlatMap<InodeKey, std::unique_ptr<OvlIno>, FxHash<InodeKey>> table;
     /// Reverse map from FUSE inode number to InodeKey.
-    std::unordered_map<uint64_t, InodeKey> fuse_map;
+    FlatMap<uint64_t, InodeKey, FxHash<uint64_t>> fuse_map;
     /// Reverse map from NodeId to InodeKey (for broken hardlinks).
-    std::unordered_map<NodeId, InodeKey, FxHash<NodeId>> node_map;
+    FlatMap<NodeId, InodeKey, FxHash<NodeId>> node_map;
     /// Whether all layers are on the same device.
     bool same_device = false;
     /// Fallback counter for collision resolution.
