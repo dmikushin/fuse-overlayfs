@@ -48,6 +48,11 @@ foreach(test_source IN LISTS OVL_UNIT_TESTS)
     # allocator there; see the top-level CMakeLists.txt).
     target_link_libraries(${test_target} PRIVATE "$<LINK_GROUP:RESCAN,ovl,fuseproto>"
                           GTest::gtest GTest::gtest_main ${OVL_JEMALLOC_TARGET})
+    if(test_stem STREQUAL "fuse_session_test")
+        # session's worker spawn failure (pthread_create EAGAIN) is deterministic
+        # through a wrapper around the symbols it calls; see the test file.
+        target_link_options(${test_target} PRIVATE "-Wl,--wrap=pthread_create")
+    endif()
     set_target_properties(${test_target} PROPERTIES
                           RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     add_dependencies(unit_tests ${test_target})
