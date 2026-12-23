@@ -4,7 +4,10 @@
 # trash entry and retried, then refused the rm anyway.  A failed keep must
 # leave the existing entries alone and refuse only that removal, with the
 # errno of the failure.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh
 mount -t tmpfs none trash || fail "mount tmpfs on trash"

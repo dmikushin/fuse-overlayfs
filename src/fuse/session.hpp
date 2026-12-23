@@ -208,8 +208,9 @@ private:
 
     std::expected<void, std::string> handshake();
 
-    // fuser session.rs 125-141, same fields.
-    FilesystemHolder filesystem_;
+    // fuser session.rs 125-141, same fields. The holder is shared with the
+    // detached workers (see SessionEventLoop::filesystem).
+    std::shared_ptr<FilesystemHolder> filesystem_;
     Channel session_channel_;
     UmountOnDrop mount_;
     SessionACL allowed_ = SessionACL::Owner;
@@ -236,30 +237,29 @@ private:
 // it after Session and SessionUnmounter; so does this header).
 struct SessionEventLoop {
     // fuser: SessionEventLoop { thread_name, filesystem: filesystem.clone(), ch,
-    // allowed, session_owner }. The holder is borrowed through the POINTER the
-    // member stores: a reference parameter cannot take a FilesystemHolder*,
-    // and a reference member made the object unassignable for the fixture.
-    SessionEventLoop(std::string name, Channel channel, FilesystemHolder *holder, SessionACL acl,
-                     uint32_t owner, FuseReadBuf receive_buffer = FuseReadBuf())
-        : thread_name(std::move(name)), ch(std::move(channel)), filesystem(holder), allowed(acl),
-          session_owner(owner), read_buf(std::move(receive_buffer)) {}
+    // allowed, session_owner }. The holder is the same one shared_ptr the
+    // Session holds: Rust's Arc<FilesystemHolder> clone.
+    SessionEventLoop(std::string name, Channel channel, std::shared_ptr<FilesystemHolder> holder,
+                     SessionACL acl, uint32_t owner, FuseReadBuf receive_buffer = FuseReadBuf())
+        : thread_name(std::move(name)), ch(std::move(channel)), filesystem(std::move(holder)),
+          allowed(acl), session_owner(owner), read_buf(std::move(receive_buffer)) {}
 
     // Cache thread name for faster `debug!`.
     std::string thread_name;
     Channel ch;
     // fuser: `filesystem: Arc<FilesystemHolder<FS>>` -- a SHARED reference.
-    // C++ deviation (measured defect): with `filesystem` a SessionEventLoop,
-    // each loop owned a FilesystemHolder and each worker's destructor called
-    // destroy() (9 calls at unmount against the oracle's 1).
-    //
-    // C++: a NON-OWNING POINTER, not FilesystemHolder&: the loop borrows the
-    // session's one holder (only Session::run(), fuser session.rs 321-327,
-    // destroys the filesystem, exactly once), and a pointer keeps the loop
-    // assignable, which dispatch's request-test fixture needs (it fills the
-    // fields one by one; with a reference, assigning the field wrote through
-    // the reference and 8 of its 10 tests segfaulted -- measured by review2).
+    // The session and every loop hold the ONE holder through a shared_ptr, so
+    // a detached worker (fuser session.rs 288-304: a failed spawn drops the
+    // JoinHandles of the workers already started) keeps the holder and its
+    // filesystem alive; destroy() runs exactly once, when the last reference
+    // drops. Earlier shapes were measured defects: each loop OWNING a
+    // FilesystemHolder called destroy() 9 times at unmount against the
+    // oracle's 1, and a non-owning `FilesystemHolder *` let a detached worker
+    // read the holder inside the destroyed Session (prlimit --as: empty
+    // worker names, binary garbage inside a log record, SIGSEGV --
+    // reports/logflip.md).
     // request.cpp reads it as `se.filesystem` (nullptr or a valid holder).
-    FilesystemHolder *filesystem = nullptr;
+    std::shared_ptr<FilesystemHolder> filesystem;
     SessionACL allowed = SessionACL::Owner;
     uint32_t session_owner = 0;
     // fuser allocates the receive buffer inside event_loop(); here the pool
@@ -268,7 +268,7 @@ struct SessionEventLoop {
     FuseReadBuf read_buf;
     // Not fuser: the session's barrier and this loop's place in it; none in the
     // unit tests' loops.
-    RequestBarrier *barrier = nullptr;
+    std::shared_ptr<RequestBarrier> barrier;
     size_t index = 0;
 
     // fuser: SessionEventLoop::event_loop(): requests from the kernel until

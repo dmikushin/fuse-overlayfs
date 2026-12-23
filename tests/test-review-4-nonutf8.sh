@@ -2,7 +2,10 @@
 # Review defect 4: trash paths went through from_utf8_lossy, so unlinking
 # b"a\xff" kept the file named "a\u{FFFD}" (another file) or failed and wiped
 # the trash.  The trash entry keeps the original name bytes.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh; mnt "trash=$T/trash"
 python3 - "$T/mnt" <<'PY' || fail "nonutf8_twin: unlink failed"

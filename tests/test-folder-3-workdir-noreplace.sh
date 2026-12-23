@@ -5,7 +5,10 @@
 # renameat2(RENAME_NOREPLACE), mkdirat, mknodat, symlinkat or O_EXCL and takes
 # the next number on EEXIST. Entries are planted after the mount, on exactly
 # the numbers the daemon is about to use, and must come out untouched.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh
 mkdir -p l1/rmd/sub l1/cpd; echo x > l1/rmd/sub/f; echo lower > l1/rmf; echo c > l1/cpf

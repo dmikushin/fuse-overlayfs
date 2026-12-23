@@ -2,7 +2,10 @@
 # control= / --snapshot / restore=: a snapshot of a running mount's upper is
 # whole, exact and of one instant; mounting it gives the same view, with
 # max_upper_bytes counted before the first request.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 snap() { "$BIN" --snapshot "$T/ctl" "$1"; }
 

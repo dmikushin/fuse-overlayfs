@@ -33,10 +33,12 @@
 // wait for it), and again after a refusal or a release that could not be
 // measured exactly, at most once per RECONCILE, to correct what the counter
 // cannot see (writers bypassing the mount, whiteouts, copied-up
-// directories). Growth admitted while a measurement runs is added to its
-// result (a file counted twice is corrected by the next measurement; one
-// missed never is). Until the first measurement completes, growth is
-// admitted while the growth since start fits in N.
+// directories). Releases made while a measurement runs cancel growth admitted
+// during the same walk, and are not overwritten by the walk's result (a file
+// counted twice is corrected by the next measurement; one missed never is;
+// after the first measurement the deltas apply over the larger of the walk's
+// total and the counter at its start). Until the first measurement completes,
+// growth is admitted while the growth since start fits in N.
 //
 // An upper already above N at mount is accepted as is: nothing is deleted,
 // every growth fails until it shrinks.
@@ -72,10 +74,18 @@ struct State {
     uint64_t inflight;
     /// The first measurement completed.
     bool measured;
-    /// A measurement is running: growth settled meanwhile, added to its
-    /// result.
+    /// A measurement is running: growth and releases settled meanwhile alter
+    /// its result.
     bool scanning;
+    /// `used` when the running measurement started: its base, so that deltas
+    /// observed during the walk are applied to a known state.
+    uint64_t scan_base;
     uint64_t grown_during_scan;
+    uint64_t released_during_scan;
+    /// Growth settled during the running measurement not yet canceled by a
+    /// release (the first measurement has no baseline counter to fall back
+    /// on: it adds only this to the walk's total).
+    uint64_t pending_growth;
     /// A measurement was asked for (refusal, or a release not measured).
     bool wanted;
     /// When <upperdir>.quota was last written.
@@ -171,6 +181,7 @@ void apply(uint64_t reserved, uint64_t actual) {
     s.used = saturating_add(s.used, actual);
     if (s.scanning) {
         s.grown_during_scan = saturating_add(s.grown_during_scan, actual);
+        s.pending_growth = saturating_add(s.pending_growth, actual);
     }
 }
 
@@ -323,33 +334,104 @@ void cobble_libstop(UpperQuota &q) {
             std::lock_guard<std::mutex> guard(q.state_mutex);
             q.state.wanted = false;
             q.state.scanning = true;
+            q.state.scan_base = q.state.used;
             q.state.grown_during_scan = 0;
+            q.state.released_during_scan = 0;
+            q.state.pending_growth = 0;
         }
-        const auto started = std::chrono::steady_clock::now();
-        const uint64_t total = measure(q.roots);
-        std::lock_guard<std::mutex> guard(q.state_mutex);
-        State &s = q.state;
-        const bool first = !s.measured;
-        const uint64_t grown = s.grown_during_scan;
-        s.used = saturating_add(total, grown);
-        LOG_INFO("max_upper_bytes: measured {} bytes over {} in {} ms ({} bytes grown meanwhile)",
-                 total, ovl::dbg(q.roots),
-                 std::chrono::duration_cast<std::chrono::milliseconds>(
-                     std::chrono::steady_clock::now() - started)
-                     .count(),
-                 grown);
-        // Growth during the walk may be counted twice (seen by the walk and
-        // settled): measure again to correct it.
-        if (s.grown_during_scan > 0) {
-            s.wanted = true;
-        }
-        s.scanning = false;
-        s.measured = true;
-        last = std::chrono::steady_clock::now();
-        if (first && s.used > q.cap) {
-            LOG_WARN("max_upper_bytes: {} charge {} bytes, above the cap {}; growth fails with "
-                     "ENOSPC until it shrinks",
-                     ovl::dbg(q.roots), s.used, q.cap);
+        // The walk allocates (its directory stack, the path strings, the set of
+        // seen inodes). A thread body may not let that exception out: it would
+        // reach the std::thread entry point and terminate the daemon, mounted
+        // filesystem and all. A round that could not be measured is retried:
+        // wanted is re-armed, scanning cleared, and the next wake re-walks.
+        try {
+            const auto started = std::chrono::steady_clock::now();
+            const uint64_t total = measure(q.roots);
+            std::lock_guard<std::mutex> guard(q.state_mutex);
+            State &s = q.state;
+            const bool first = !s.measured;
+            const uint64_t grown = s.grown_during_scan;
+            const uint64_t released = s.released_during_scan;
+            const uint64_t pending = s.pending_growth;
+            if (!s.measured) {
+                // First measurement: `used` holds only the growth since start
+                // (no baseline), so it cannot be a base. The walk's total is
+                // the baseline, plus the growth admitted during the walk that
+                // no release canceled: bytes created and deleted during the
+                // walk (the fill file of test-review-8, the measured failure
+                // described below) leave nothing, and a release of pre-existing
+                // bytes is not subtracted again (the walk may already have
+                // missed the file).
+                s.used = saturating_add(total, pending);
+            } else if (released == 0) {
+                s.used = saturating_add(total, grown);
+            } else {
+                // C++: the Rust formula `s.used = total + grown_during_scan` is
+                // wrong when a release runs during the walk: release() only
+                // subtracted from `used`, which the walk's result overwrote,
+                // and the growth of bytes created and then deleted during the
+                // walk stayed added. Measured: CI run 49577102878,
+                // test-review-8-quota-counters (no-ovl-whiteouts, daemonized),
+                // the first measurement of a 200k-inode upper ran while the
+                // test wrote and deleted the fill file: "measured 205004800
+                // bytes ... (304094239 bytes grown meanwhile)" set used =
+                // 509099039 over a 300000000 cap and the next write was refused
+                // with "charge 509099039 bytes" (reproduced locally with the
+                // same numbers; unit test quota_reconcile_test).
+                //
+                // The walk's total is a snapshot taken over time, so it may
+                // include or omit a file released during it. The larger of the
+                // total and `used` at the walk's start (`scan_base`) is the
+                // base: a total that saw the deleted file is not lowered twice,
+                // and a total that missed it does not lose bytes the counter
+                // already held. Growth and releases observed during the walk
+                // are then applied as the net delta the mount itself made.
+                const uint64_t base = total > s.scan_base ? total : s.scan_base;
+                s.used = saturating_sub(saturating_add(base, grown), released);
+            }
+            LOG_INFO(
+                "max_upper_bytes: measured {} bytes over {} in {} ms ({} bytes grown, {} bytes "
+                "released meanwhile)",
+                total, ovl::dbg(q.roots),
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started)
+                    .count(),
+                grown, released);
+            // Growth during the walk may be counted twice (seen by the walk and
+            // settled): measure again to correct it.
+            if (s.grown_during_scan > 0) {
+                s.wanted = true;
+            }
+            s.scanning = false;
+            s.measured = true;
+            last = std::chrono::steady_clock::now();
+            if (first && s.used > q.cap) {
+                LOG_WARN("max_upper_bytes: {} charge {} bytes, above the cap {}; growth fails with "
+                         "ENOSPC until it shrinks",
+                         ovl::dbg(q.roots), s.used, q.cap);
+            }
+        } catch (const std::exception &e) {
+            {
+                std::lock_guard<std::mutex> guard(q.state_mutex);
+                q.state.scanning = false;
+                // The cap keeps being enforced on the growth since start; the
+                // next refusal asks for another round.
+                q.state.wanted = true;
+            }
+            // last keeps the loop's RECONCILE back-off, so an exhausted heap is
+            // not walked again in a tight loop.
+            last = std::chrono::steady_clock::now();
+            LOG_WARN("max_upper_bytes: measuring {}: {}; the counter is not corrected this round",
+                     ovl::dbg(q.roots), e.what());
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> guard(q.state_mutex);
+                q.state.scanning = false;
+                q.state.wanted = true;
+            }
+            last = std::chrono::steady_clock::now();
+            LOG_WARN("max_upper_bytes: measuring {} failed; the counter is not corrected this round",
+                     ovl::dbg(q.roots));
         }
     }
 }
@@ -380,7 +462,10 @@ void init(uint64_t cap, const std::string *upperdir) {
     s.inflight = 0;
     s.measured = false;
     s.scanning = false;
+    s.scan_base = 0;
     s.grown_during_scan = 0;
+    s.released_during_scan = 0;
+    s.pending_growth = 0;
     s.wanted = true;
     s.reported = std::nullopt;
     // Rust: QUOTA.set(q) -- absent so far (checked above), so this sets it.
@@ -407,7 +492,11 @@ void start() {
     try {
         reconciler_thread = std::thread([q] { cobble_libstop(*q); });
         reconciler_thread.detach();
-    } catch (const std::system_error &e) {
+    } catch (const std::exception &e) {
+        // std::exception, not std::system_error: creating a thread throws the
+        // former for a refused thread (EAGAIN) and the latter's sibling
+        // std::bad_alloc for the state object it allocates, and both mean the
+        // same thing here -- no measuring thread.
         LOG_ERROR("max_upper_bytes: starting the measuring thread failed ({}); the counter is "
                   "never corrected",
                   e.what());
@@ -481,6 +570,10 @@ void release(uint64_t bytes) {
     if (UpperQuota *q = get(); q != nullptr) {
         std::lock_guard<std::mutex> guard(q->state_mutex);
         q->state.used = saturating_sub(q->state.used, bytes);
+        if (q->state.scanning) {
+            q->state.released_during_scan = saturating_add(q->state.released_during_scan, bytes);
+            q->state.pending_growth = saturating_sub(q->state.pending_growth, bytes);
+        }
     }
 }
 

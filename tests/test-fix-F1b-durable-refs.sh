@@ -3,7 +3,10 @@
 # the kept content equals the blob that the tree of HEAD (or of a ref named
 # by -o git_refs) records at that path.  A blob merely present in the object
 # store (dangling: `git gc` may drop it) is precious and never evicted.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 command -v git >/dev/null || { echo "SKIP git not installed"; exit 0; }
 
 class_of() { # NAME: the class of the trash entry keeping NAME, polled

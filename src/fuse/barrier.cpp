@@ -84,7 +84,8 @@ bool RequestBarrier::settle(std::vector<uint64_t> inodes, std::chrono::milliseco
         const auto idle = [&] {
             size_t n = 0;
             for (size_t i = 0; i < workers_; ++i) {
-                n += done_[i].load() == before[i] ? 1 : 0;
+                const uint64_t done = done_[i].load();
+                n += done == before[i] && done != RETIRED ? 1 : 0;
             }
             return n;
         };

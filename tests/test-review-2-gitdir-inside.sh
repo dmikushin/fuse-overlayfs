@@ -4,7 +4,10 @@
 # FUSE requests that waited for that lock: rm and any unrelated stat
 # deadlocked.  Now git never runs under the lock and a gitdir inside the
 # mount is never handed to git (its entries count as tracked, never evicted).
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 command -v git >/dev/null || { echo "SKIP git not installed"; exit 0; }
 
 fresh; mnt "trash=$T/trash,trash_max=100000"

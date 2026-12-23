@@ -22,15 +22,41 @@
 
 set -u
 
+# skip REASON: this test (or this mode of it) cannot run its checks in this
+# environment, and says so.  Usable from the outer shell too, before the
+# namespace re-exec: a test that probes the host for what it needs (a
+# subordinate id range, a tool) calls it there.  Never a PASS, and the "ran no
+# check" guard at the end of an inner run accepts it as a reason.
+skips=0
+skip() { echo "SKIP $*"; skips=$((skips + 1)); exit 0; }
+
 if [ -z "${REVIEW_IN_NS:-}" ]; then
     rc=0
     for mode in ${REVIEW_MODES:-foreground daemonized}; do
         echo "== mode $mode"
+        # "$0", not an absolute path: on a CI runner the tests run as root, and
+        # `unshare -r` maps only uid 0, so inside the new namespace the
+        # workspace is owned by an unmapped uid.  The inherited cwd stays
+        # usable (its directory is pinned and its own entries are searchable),
+        # but traversing to it from / is not, and getcwd() fails.  Starting the
+        # script by a relative path is therefore the only form that works
+        # there; every file this harness opens is opened relative to $0 or to
+        # $T, which is absolute.
         REVIEW_IN_NS=1 REVIEW_MODE=$mode ${REVIEW_UNSHARE:-unshare -rm} "$0" "$@" || rc=1
     done
     exit $rc
 fi
 REVIEW_MODE=${REVIEW_MODE:-foreground}
+
+# The re-exec runs as namespace root.  On a CI runner that namespace maps only
+# uid 0, the workspace belongs to an unmapped uid, and getcwd() fails there:
+# nothing in this harness may canonicalize a path with readlink -f (it printed
+# nothing, review-lib.sh was not found, and every test passed vacuously with
+# " passed" -- measured 2026-12-12, GitHub run 49032857355).  Say so once, when
+# it is the case, so a harness running in that environment is visible in the
+# log instead of silently doing nothing.
+inner_pwd=$(pwd 2>/dev/null) ||
+    { echo "review: uid=$(id -u): the cwd is not resolvable in this namespace; using relative paths only"; inner_pwd=; }
 
 BIN=${FUSE_OVERLAYFS:-fuse-overlayfs}
 BIN=$(command -v "$BIN" || echo "$BIN")
@@ -39,19 +65,52 @@ DPID=
 pass=0
 
 cleanup() {
+    rc=$?
     cd /
     if [ -n "$DPID" ] && kill -0 "$DPID" 2>/dev/null; then
         fusermount3 -u "$T/mnt" 2>/dev/null || umount -l "$T/mnt" 2>/dev/null
         kill "$DPID" 2>/dev/null
         wait "$DPID" 2>/dev/null
-        while kill -0 "$DPID" 2>/dev/null; do sleep 0.02; done
+        if ! finishes_within 5000 "$DPID"; then
+            echo "FAIL $(basename -- "$0"): daemon $DPID still present 5 s after cleanup sent it SIGTERM"
+            kill -9 "$DPID" 2>/dev/null
+            finishes_within 2000 "$DPID" || true
+        fi
     fi
     umount -l "$T/mnt" 2>/dev/null
     umount -l "$T/trash" 2>/dev/null
     rm -rf "$T"
+    # A run that made no check did nothing, whatever its exit status says: it
+    # must never be counted as a PASS (measured 2026-12-12: every review-lib
+    # test on the CI runner printed " passed" and exited 0 without running a
+    # single assertion).
+    if [ "${pass:-0}" -eq 0 ] && [ "${skips:-0}" -eq 0 ]; then
+        echo "FAIL $(basename -- "$0"): the test ran no check (pass=0, skips=0)"
+        exit 1
+    fi
+    exit "$rc"
 }
 trap cleanup EXIT
 cd "$T"
+# Git reads $HOME/.config/git/{ignore,attributes} in every command.  On a CI
+# runner HOME is /home/runner, owned by the unprivileged runner user; the
+# re-exec above runs as root of a user namespace that maps only uid 0, so the
+# directory is unreadable and git writes `warning: unable to access
+# '/home/runner/.config/git/ignore': Permission denied` to stderr (measured
+# 2026-12-15, CI run 49530918419: 6 tests, 80 warnings; test-fix-branch-switch
+# checks that checkout's stderr is empty and failed on it).  Keep git's HOME
+# inside the test's own directory.
+# The same goes for XDG_CONFIG_HOME and friends: on GitHub's ubuntu runner
+# /etc/environment sets XDG_CONFIG_HOME=/home/runner/.config for every user
+# (runner-images issues 2954, 11409), so changing HOME alone is not enough -
+# git reads $XDG_CONFIG_HOME/git/{ignore,attributes} as well, and under
+# sudo/root the path stays /home/runner/.config, unreadable in the namespace
+# (reproduced 2026-12-15 with XDG_CONFIG_HOME=<0700 dir of an unmapped uid>:
+# same warnings and the same test-fix-branch-switch failure).
+mkdir -p "$T/home/.config" "$T/home/.cache" "$T/home/.local/share" "$T/home/.local/state"
+export HOME="$T/home"
+export XDG_CONFIG_HOME="$T/home/.config" XDG_CACHE_HOME="$T/home/.cache" \
+       XDG_DATA_HOME="$T/home/.local/share" XDG_STATE_HOME="$T/home/.local/state"
 
 fresh() {
     [ -n "$DPID" ] && umnt
@@ -103,7 +162,12 @@ umnt() {
         fail "umnt: unmount refused: $(tr '\n' ' ' < "$T/umnt.err") holders: $(find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -lname "$T/mnt*" -printf '%p ' 2>/dev/null)"
     fi
     if [ "$REVIEW_MODE" = daemonized ]; then
-        while kill -0 "$DPID" 2>/dev/null; do sleep 0.02; done
+        if ! finishes_within 10000 "$DPID"; then
+            local gone=$DPID
+            DPID=
+            kill -9 "$gone" 2>/dev/null
+            fail "umnt: daemon $gone still present 10 s after the unmount of $T/mnt"
+        fi
     else
         wait "$DPID"
     fi
@@ -115,7 +179,9 @@ umnt() {
 kill_daemon() {
     kill -9 "$DPID" 2>/dev/null
     wait "$DPID" 2>/dev/null
-    while kill -0 "$DPID" 2>/dev/null; do sleep 0.02; done
+    if ! finishes_within 5000 "$DPID"; then
+        echo "FAIL $(basename -- "$0"): daemon $DPID did not disappear within 5 s of SIGKILL"
+    fi
     umount -l "$T/mnt" 2>/dev/null
     DPID=
 }

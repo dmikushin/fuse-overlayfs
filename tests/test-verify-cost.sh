@@ -6,7 +6,10 @@
 # removed through the mount disappears from a fresh stat at once (within one
 # second). Without the option (defaults) the same checks pass too; the point
 # of the test is that verify_cost keeps them passing.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 check_coherency() {
     python3 - <<'PY' || fail "coherency broken under verify_cost"

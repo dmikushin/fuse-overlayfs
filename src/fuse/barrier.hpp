@@ -44,6 +44,8 @@ public:
     void begin() { read_.fetch_add(1); }
     void reply(uint64_t unique);
     void end(size_t worker) { done_[worker].fetch_add(1); }
+    /// WORKER exits without having read a request, and never will.
+    void retire(size_t worker) { done_[worker].store(RETIRED); }
 
     /// Whether every write-back queued before the call for one of the regular
     /// files INODES was answered within LIMIT. The kernel takes the question for
@@ -57,9 +59,11 @@ private:
     /// Send one question, dropping the INODES the kernel does not know.
     Asked ask(std::vector<uint64_t> &inodes);
 
+    static constexpr uint64_t RETIRED = ~uint64_t{0};
+
     ChannelSender sender_;
     const size_t workers_;
-    /// Requests each worker has dealt with, and all have read.
+    /// Requests each worker has dealt with (or RETIRED), and all have read.
     std::unique_ptr<std::atomic<uint64_t>[]> done_;
     std::atomic<uint64_t> read_{0};
     /// The last FUSE_NOTIFY_RETRIEVE sent and the last one replied to.

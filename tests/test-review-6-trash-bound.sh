@@ -9,7 +9,10 @@
 #   remain in the trash;
 # - anything else that does not fit is refused with ENOSPC, and the daemon
 #   log says what is full and by how much.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh; mnt "trash=$T/trash,trash_max=1048576"
 head -c 2097152 /dev/urandom > mnt/big.log; cp mnt/big.log want1

@@ -4,7 +4,10 @@
 # through the mount (file, file over a removed name, dir, dir over a removed
 # name, fifo) must get the same mode and ACL as the same operation on the
 # backing filesystem directly (the reference directory ref/), with the cap.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 command -v setfacl > /dev/null || fail "setfacl not installed"
 
 fresh

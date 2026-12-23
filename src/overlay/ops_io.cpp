@@ -134,7 +134,7 @@ void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen
             }
             fast_fd = std::make_shared<sys::UniqueFd>(std::move(*opened).into_owned());
             trunc_release(before, fast_fd->as_raw_fd());
-            fast_may_passthrough = inner->may_passthrough(*node_id);
+            fast_may_passthrough = inner->may_passthrough(*node_id, this->config);
             fast_go = true;
         }
     }
@@ -181,7 +181,7 @@ void OverlayFs::open(const Request &req, INodeNo ino, OpenFlags flags, ReplyOpen
         }
         slow_fd = std::make_shared<sys::UniqueFd>(std::move(*opened).into_owned());
         trunc_release(before, slow_fd->as_raw_fd());
-        slow_may_passthrough = inner->may_passthrough(*node_id);
+        slow_may_passthrough = inner->may_passthrough(*node_id, this->config);
     }
     finish();
     this->reply_open_maybe_passthrough(ino, std::move(slow_fd), slow_may_passthrough, busy,

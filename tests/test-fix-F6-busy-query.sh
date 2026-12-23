@@ -4,7 +4,10 @@
 # LOCK_EX), so probing raced the mount and an agent could make its own
 # worktree unusable.  Now the daemon holds an OFD write lock on its own open
 # file description while a handle is open; clients query with F_OFD_GETLK.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh; echo x > l1/f
 mnt ""

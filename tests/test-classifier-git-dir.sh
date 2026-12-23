@@ -5,7 +5,10 @@
 # ran the client's command as the daemon's user.  With git_dir= the root
 # `.git` is never read: git runs only on the named service-owned directory,
 # with no global or system config, no hooks, no fsmonitor and no lazy fetch.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 command -v git >/dev/null || { echo "SKIP git not installed"; exit 0; }
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 evil() { # $1: directory; a repository whose config runs a command on a lazy fetch

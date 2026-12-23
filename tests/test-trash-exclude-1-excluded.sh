@@ -3,7 +3,10 @@
 # prefix makes no trash entry and succeeds although the bounded trash is
 # full of precious entries (the sixth rebuild of a project hit ENOSPC with
 # trash_max=1 MiB because every rebuild moved its build outputs there).
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh; mnt "trash=$T/trash,trash_max=1048576,trash_exclude=build:out/obj"
 # A precious entry (no repository) of 900000 bytes nearly fills the trash.

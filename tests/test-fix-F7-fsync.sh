@@ -3,7 +3,10 @@
 # the original was removed or truncated, so after an unclean reset a kept
 # version could be empty.  Checked with strace: the copy and its directory
 # are fsynced before the original is unlinked or truncated.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 command -v strace >/dev/null || { echo "SKIP strace not installed"; exit 0; }
 
 REAL=$BIN

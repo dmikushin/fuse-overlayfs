@@ -5,6 +5,8 @@
 // -o lowerdir=/nonexistent-lower /nonexistent-mnt" produced
 // "[2026-12-11T10:33:42Z WARN  fuse_overlayfs::direct] cannot resolve ...").
 
+#include <format>
+#include <new>
 #include <string>
 #include <string_view>
 
@@ -174,5 +176,77 @@ TEST(Log, test_write_filters_by_target) {
     }
     ::close(fds[0]);
     EXPECT_EQ(got, "fuse-overlayfs: shown\nfuse-overlayfs: now-shown\n");
+    ovl::log::reset_for_test();
+}
+
+// ---------------------------------------------------------------------------
+// The logger never throws (log.hpp OVL_LOG_): every site that reports an
+// allocation failure logs from inside its handler, so a std::format that runs
+// out of memory must degrade the record, not replace the handler with
+// std::terminate.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A type whose formatter throws, as std::format does when its own buffer
+// cannot be allocated. Used through the real macro, so what is tested is the
+// macro's handler and not a copy of it.
+struct ThrowingValue {};
+
+} // namespace
+
+template <> struct std::formatter<ThrowingValue> {
+    constexpr auto parse(std::format_parse_context &ctx) { return ctx.begin(); }
+    // The return type is spelled out: the formatter must look like a formatter
+    // (its result is format_context's iterator) for std::format to accept the
+    // type at all, and this one never returns one.
+    std::format_context::iterator format(const ThrowingValue &, std::format_context &) const {
+        throw std::bad_alloc();
+    }
+};
+
+TEST(Log, test_log_macro_does_not_throw_when_formatting_runs_out_of_memory) {
+    int fds[2] = {-1, -1};
+    ASSERT_EQ(::pipe(fds), 0);
+    ovl::log::reset_for_test();
+    ovl::log::set_level(ovl::log::Level::Error);
+    ovl::log::set_format(ovl::log::Format::Prefix);
+    ovl::log::set_sink(fds[1]);
+
+    EXPECT_NO_THROW(LOG_ERROR("value {}", ThrowingValue{}));
+
+    ::close(fds[1]);
+    std::string got;
+    char buf[256];
+    ssize_t n = 0;
+    while ((n = ::read(fds[0], buf, sizeof(buf))) > 0) {
+        got.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fds[0]);
+    // The record's text is replaced by the constant, not lost and not fatal.
+    EXPECT_EQ(got, "fuse-overlayfs: log record dropped: out of memory\n");
+    ovl::log::reset_for_test();
+}
+
+TEST(Log, test_write_literal_appends_without_formatting) {
+    int fds[2] = {-1, -1};
+    ASSERT_EQ(::pipe(fds), 0);
+    ovl::log::reset_for_test();
+    ovl::log::set_sink(fds[1]);
+
+    ovl::log::write_literal(ovl::log::Level::Error, "raw\n");
+    // Level::Off and a disabled level: write_literal is the last resort of an
+    // ENABLED record, but it still respects Off, which means "no records".
+    ovl::log::write_literal(ovl::log::Level::Off, "off\n");
+
+    ::close(fds[1]);
+    std::string got;
+    char buf[256];
+    ssize_t n = 0;
+    while ((n = ::read(fds[0], buf, sizeof(buf))) > 0) {
+        got.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fds[0]);
+    EXPECT_EQ(got, "raw\n");
     ovl::log::reset_for_test();
 }

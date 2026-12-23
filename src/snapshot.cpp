@@ -15,7 +15,6 @@
 #include <exception>
 #include <format>
 #include <optional>
-#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -279,7 +278,7 @@ void start(Server server, OverlayFs &fs) {
                 }
             }
         }).detach();
-    } catch (const std::system_error &e) {
+    } catch (const std::exception &e) {
         LOG_ERROR("control: starting the thread failed ({}); no snapshots can be taken", e.what());
     }
 }

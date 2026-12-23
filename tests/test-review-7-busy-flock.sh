@@ -4,7 +4,10 @@
 # the same uid holding that lock froze the whole mount.  Now the daemon
 # never waits for that lock (nor fails an open because of it): a process
 # holding locks on the file changes nothing for the mount.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh; mkdir l1/d; echo x > l1/f
 mnt ""

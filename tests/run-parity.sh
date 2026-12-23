@@ -20,6 +20,11 @@
 # unprivileged: they find their own daemon in /proc with a pattern that also
 # matches another test's daemon. Those run alone.
 #
+# tests/parity/known-oracle-defects.txt lists defects of the Rust oracle that
+# the C++ binary has fixed (measured on its own tests): a test that fails on
+# the oracle and passes on the candidate there is "fixed", not a parity defect,
+# and the C++ side must not be changed back to the oracle's behaviour.
+#
 # Logs: <scratch>/logs/parity/<label>/<test>.log, one TMPDIR per test under
 # <scratch>/parity-tmp/<label>/<test>/tmp. The tests store user.* xattrs of
 # 60 KB, which the filesystem of <scratch> here (bcachefs) refuses with ERANGE

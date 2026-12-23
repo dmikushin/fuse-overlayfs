@@ -97,13 +97,35 @@ std::string timestamp_seconds();
 /// Test/initialisation helper: forget the filter directives and the sink.
 void reset_for_test();
 
+/// Put LITERAL on the sink without touching the allocator, the filter or a
+/// lock: the last resort of OVL_LOG_ when the record's own formatting ran out
+/// of memory (see the macro below). A record that cannot be formatted is
+/// replaced by LITERAL, so an out-of-memory failure stays visible instead of
+/// turning into a std::terminate from inside a log call (measured: the 16 MiB
+/// receive buffer's bad_alloc escaped through a LOG_ERROR in a worker's catch
+/// block and aborted the daemon). No-op for Level::Off.
+void write_literal(Level level, std::string_view literal) noexcept;
+
 } // namespace ovl::log
 
+// Logging never throws. `std::format` (and the record's own std::string)
+// allocates, and every site that reports an allocation failure logs from
+// inside its handler: a logger that can throw would replace that handler with
+// std::terminate exactly when memory is short. The catch writes a constant
+// instead (::ovl::log::write_literal allocates nothing), so the record is
+// degraded, never fatal. The static target string may itself fail to
+// initialize on the first record and is retried on the next.
 #define OVL_LOG_(level_, ...)                                                                      \
     do {                                                                                           \
-        if (::ovl::log::enabled(level_)) {                                                         \
-            static const ::std::string ovl_log_target_ = ::ovl::log::target_for_file(__FILE__);    \
-            ::ovl::log::write(level_, ovl_log_target_, ::std::format(__VA_ARGS__));                \
+        try {                                                                                      \
+            if (::ovl::log::enabled(level_)) {                                                     \
+                static const ::std::string ovl_log_target_ =                                       \
+                    ::ovl::log::target_for_file(__FILE__);                                         \
+                ::ovl::log::write(level_, ovl_log_target_, ::std::format(__VA_ARGS__));            \
+            }                                                                                      \
+        } catch (...) {                                                                            \
+            ::ovl::log::write_literal(level_,                                                      \
+                                      "fuse-overlayfs: log record dropped: out of memory\n");      \
         }                                                                                          \
     } while (0)
 

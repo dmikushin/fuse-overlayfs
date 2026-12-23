@@ -569,7 +569,13 @@ void OverlayFs::create(const Request &req, INodeNo parent, std::string_view name
         fuse_flags |= FopenFlags::FOPEN_KEEP_CACHE;
     }
 
-    if (passthrough_enabled.load(std::memory_order_relaxed)) {
+    // C++: Rust defect (overlay.rs 04ca1ff) fixed here -- the create reply
+    // granted passthrough without asking may_passthrough, so a file created
+    // under max_upper_bytes was written through a backing file and its
+    // growth never reached the meter (tests/test-max-upper.sh case 1, as
+    // root). The decision is the open path's, made once in may_passthrough.
+    if (inner->may_passthrough(created->first, config) &&
+        passthrough_enabled.load(std::memory_order_relaxed)) {
         auto backing = reply.open_backing(owned_fd->as_raw_fd());
         if (backing) {
             const uint64_t fh = next_fh.fetch_add(1, std::memory_order_relaxed);

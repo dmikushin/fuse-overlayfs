@@ -8,7 +8,10 @@
 # to a protected path cannot become a symlink, and no directory or symlink
 # can be renamed there, so nothing prepared elsewhere appears under a
 # protected name.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 P='config:commondir:hooks:objects/info/alternates:modules/**/config:modules/**/commondir'
 fresh

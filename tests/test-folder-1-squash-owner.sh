@@ -10,7 +10,17 @@
 # uid (1000) of a subordinate-id mapped namespace, and squash names it.
 REVIEW_UNSHARE="unshare --map-auto -rm"
 REVIEW_WRAP="setpriv --bounding-set=-chown,-fowner,-dac_override,-dac_read_search --"
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
+
+# The namespace this test runs in is id-mapped from the caller's subordinate
+# range (unshare --map-auto).  A user without one -- root on a host whose
+# /etc/subuid has no entry for root -- cannot map it, and the test cannot run
+# there: say so and skip, instead of failing in newuidmap.
+unshare --map-auto -rm true 2>/dev/null ||
+    skip "unshare --map-auto is not available to uid $(id -u): $(unshare --map-auto -rm true 2>&1 | head -1)"
 
 U=1000; G=1000
 as_user() { setpriv --reuid=$U --regid=$G --clear-groups -- "$@"; }

@@ -25,6 +25,23 @@ fail()
 
 trap cleanup EXIT
 
+# The daemonized daemon exits after `umount mnt` and until it has, it still
+# holds files of the lower layers (ext1, ext2) and of mupper/mlower; unmounting
+# them right away races the daemon's exit ("umount: ext1: target is busy" on
+# GitHub's runner, run 49590050542).  Retry for a few seconds, and if the
+# mount stays busy name the holders.
+umount_wait() {
+  local mp=$1 deadline=$(( $(date +%s) + 10 ))
+  while ! umount "$mp" 2>/dev/null; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "FAIL umount $mp: still busy: $(find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -lname "$mp*" -printf '%p ' 2>/dev/null)" >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+}
+
+
 rm -fr lower upper mnt img1 img2 ext1 ext2 mupper mlower
 
 mkdir -p lower/dir/dirl
@@ -109,7 +126,7 @@ echo "PASSED"
 
 umount mnt
 
-umount ext1
+umount_wait ext1
 rmdir ext1
 rm ext2/upper
 
@@ -167,9 +184,9 @@ test_d_ino
 echo "PASSED"
 umount mnt
 
-umount mupper
-umount mlower
-umount ext2
+umount_wait mupper
+umount_wait mlower
+umount_wait ext2
 
 rm -fr lower upper mnt img1 img2 ext1 ext2 mupper mlower
 

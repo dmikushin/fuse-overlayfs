@@ -597,6 +597,28 @@ std::optional<const OvlLayer *> OverlayInner::upper_layer() const {
     return &this->layers.front();
 }
 
+// Whether an active option needs this daemon to see the file's data writes.
+//
+// - max_upper_bytes: the meter reserves every growth of the upper layer in
+//   the call that asks for it (write, ftruncate, fallocate,
+//   copy_file_range, copy-up), so that call must reach us; a passthrough
+//   handle grows the backing file behind the meter's back.  The bound arms
+//   only with an upper directory -- the condition quota::init() applies to
+//   the same two fields (src/main.cpp passes config.upperdir).
+// - trash: a file of the upper layer truncated in place is kept before the
+//   truncation (OverlayFs::trash_before_truncate, called from setattr and
+//   from an O_TRUNC open), so the daemon must see the truncation.
+//
+// verify_cost and fsync=0 (volatile) are not here: OverlayFs::init decides
+// them for the whole mount, before the first request, by not negotiating
+// FUSE_PASSTHROUGH at all (src/overlay/ops_attr.cpp).
+bool daemon_must_see_data_writes(const OverlayConfig& config) {
+    if (config.max_upper_bytes != 0 && config.upperdir.has_value()) {
+        return true;
+    }
+    return config.trash.has_value();
+}
+
 // Whether the file behind `node_id` may be handed to the kernel as a
 // FUSE passthrough backing.
 //
@@ -613,9 +635,25 @@ std::optional<const OvlLayer *> OverlayInner::upper_layer() const {
 // survives copy-up, so `== 0` means the name exists on the top layer only
 // and nothing can ever replace the file behind it.  A mount without an
 // upper layer cannot copy up at all, so everything there qualifies.
-bool OverlayInner::may_passthrough(NodeId node_id) const {
+//
+// C++: Rust defect (overlay.rs 04ca1ff) fixed here -- the answer ignored the
+// options that need the daemon to handle the data writes, and the create
+// reply (overlay.rs 4726, src/overlay/ops_create.cpp) never asked this
+// question at all, so a file *created* under max_upper_bytes was given a
+// passthrough backing and its writes never reached the meter.  Measured by
+// the coordinator with sudo: tests/test-max-upper.sh case 1 fails on the
+// Rust binary and on this port alike with
+// "write beyond cap: expected ENOSPC, got: ok", and both pass 12/12 with
+// FUSE_OVERLAYFS_NO_PASSTHROUGH=1.  Unprivileged the kernel refuses
+// passthrough, which is why every non-root run passed.
+bool OverlayInner::may_passthrough(NodeId node_id, const OverlayConfig& config) const {
     if (!this->upper_layer().has_value()) {
+        // Nothing can be written into a mount without an upper layer, so no
+        // option has a write to see: keep passthrough there.
         return true;
+    }
+    if (daemon_must_see_data_writes(config)) {
+        return false;
     }
     const OvlNode *n = this->nodes.get(node_id);
     return n != nullptr && n->last_layer_idx == 0;
@@ -704,8 +742,38 @@ std::expected<void, FsError> OverlayInner::hide_node(NodeId node_id, bool unlink
             if (needs_whiteout) {
                 if (parent_id.has_value()) {
                     std::string parent_path = this->node_path(*parent_id);
+                    // C++: the fallback places a .wh.<name> whiteout and never a
+                    // 0,0 char device, which diverges from the Rust oracle on
+                    // purpose.  The oracle passed can_mknod here, so when the
+                    // renameat2(RENAME_WHITEOUT) above failed the mknod hit the
+                    // name this very node still occupies and answered EEXIST:
+                    // get_node_up left the file in the upper layer, so the name
+                    // is taken, and a same-named whiteout cannot be created
+                    // before the rename into the workdir (the C original had no
+                    // such conflict: its whiteout was a .wh.<name> file too,
+                    // commit 4dd791a).  Measured 2026-12-12 with upperdir on an
+                    // overlayfs, which answers EINVAL for every RENAME_WHITEOUT
+                    // combination: `rm` through the mount replied EEXIST for a
+                    // lower file, for an upper file, for a file in a lower
+                    // directory and for a file a rename had just produced.
+                    //
+                    // The .wh. form is also the only one available there: mknod
+                    // of a 0,0 char device through an overlayfs upper answers
+                    // EPERM inside a user namespace, even when that overlay's
+                    // own upper is a tmpfs of the same namespace.  And it does
+                    // not need the name free, which is what keeps this order
+                    // crash-safe: the whiteout exists BEFORE the file leaves its
+                    // name, so an interruption at any point leaves either the
+                    // file or its whiteout at the name and never uncovers the
+                    // lower entry.  If the rename below then fails, the reply
+                    // carries the error while the next scan reports the name
+                    // deleted (the data stays in the upper layer); the reverse
+                    // order would leave the name free, which is the revival this
+                    // one prevents.  A same-named char device could only be
+                    // placed atomically by RENAME_WHITEOUT itself -- the
+                    // operation that just failed here.
                     auto r = whiteout::create_whiteout(upper_fd, parent_path, node_name,
-                                                       this->can_mknod);
+                                                       /*can_mknod=*/false);
                     if (!r) {
                         return std::unexpected(r.error());
                     }

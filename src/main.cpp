@@ -175,7 +175,15 @@ std::expected<void, std::string> wait_session_join(ovl::fuse::BackgroundSession 
 
 } // namespace
 
-int main(int argc, char **argv) {
+namespace {
+
+/// Rust: fn main() -- the daemon's own body, split out of main() so that an
+/// allocation failure inside it (the handshake's 16 MiB buffer, the argument
+/// vectors, the session) ends as a message and an exit code. main() is not a
+/// thread entry point, but an exception that reaches it is std::terminate
+/// exactly the same -- and by then the mount may already exist. Unwinding out
+/// of run_main destroys the Session, whose UmountOnDrop unmounts.
+int run_main(int argc, char **argv) {
     // Rust: the std runtime ignores SIGPIPE at process start (lang_start calls
     // rtinit before main), so a write to a pipe whose reader is gone returns
     // EPIPE instead of killing the process -- the trash classifier writes the
@@ -484,6 +492,25 @@ int main(int argc, char **argv) {
     return 0;
 }
 
+} // namespace
+
+/// The process entry point. Everything that reaches here is an exception no
+/// narrower handler expected; it is answered with a message and exit 1 rather
+/// than std::terminate, which would abort with the mount still in place
+/// (AGENTS.md "No crashes"). The message names the daemon, the cause and the
+/// exit, because a daemonized mount's stderr may only be the journal.
+int main(int argc, char **argv) {
+    try {
+        return run_main(argc, argv);
+    } catch (const std::bad_alloc &) {
+        std::fprintf(stderr, "fuse-overlayfs: out of memory; exiting\n");
+        return 1;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "fuse-overlayfs: %s; exiting\n", e.what());
+        return 1;
+    }
+}
+
 namespace {
 
 std::expected<void, std::string> wait_session_join(ovl::fuse::BackgroundSession &bg) {
@@ -595,27 +622,38 @@ void setup_sigusr1() {
                 if (n <= 0) {
                     return;
                 }
-                const uint64_t inodes = ovl::STAT_INODES.load(std::memory_order_relaxed);
-                const uint64_t nodes = ovl::STAT_NODES.load(std::memory_order_relaxed);
-                const bool passthrough = ovl::STAT_PASSTHROUGH.load(std::memory_order_relaxed);
-                std::string msg =
-                    "# INODES: " + std::to_string(inodes) + "\n# NODES: " + std::to_string(nodes) +
-                    "\n# PASSTHROUGH: " + (passthrough ? "enabled" : "disabled") + "\n";
-                const size_t len = msg.size();
-                size_t off = 0;
-                while (off < len) {
-                    const ssize_t w = ::write(log_fd, msg.data() + off, len - off);
-                    if (w < 0) {
-                        if (errno == EINTR) {
-                            continue;
+                // A thread body: the report allocates (its string), and an
+                // exception escaping here would end the process on SIGUSR1.
+                // A report that cannot be built is dropped; the signal is a
+                // diagnostic and the next one retries.
+                try {
+                    const uint64_t inodes = ovl::STAT_INODES.load(std::memory_order_relaxed);
+                    const uint64_t nodes = ovl::STAT_NODES.load(std::memory_order_relaxed);
+                    const bool passthrough = ovl::STAT_PASSTHROUGH.load(std::memory_order_relaxed);
+                    std::string msg = "# INODES: " + std::to_string(inodes) +
+                                      "\n# NODES: " + std::to_string(nodes) +
+                                      "\n# PASSTHROUGH: " + (passthrough ? "enabled" : "disabled") +
+                                      "\n";
+                    const size_t len = msg.size();
+                    size_t off = 0;
+                    while (off < len) {
+                        const ssize_t w = ::write(log_fd, msg.data() + off, len - off);
+                        if (w < 0) {
+                            if (errno == EINTR) {
+                                continue;
+                            }
+                            break;
                         }
-                        break;
+                        off += static_cast<size_t>(w);
                     }
-                    off += static_cast<size_t>(w);
+                } catch (...) {
+                    // Report dropped; nothing else in this thread allocates.
                 }
             }
         }).detach();
-    } catch (const std::system_error &e) {
+    } catch (const std::exception &e) {
+        // std::system_error for a refused thread, std::bad_alloc for the state
+        // object it allocates: either way there is no handler thread.
         LOG_WARN("cannot register SIGUSR1 handler: {}", e.what());
     }
 }

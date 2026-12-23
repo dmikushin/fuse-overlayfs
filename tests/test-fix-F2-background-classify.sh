@@ -3,7 +3,10 @@
 # git made each rm take 2 s and an unrelated stat 11.8 s), and an entry git
 # failed on was never retried in the daemon's life.  Now classification runs
 # on a background thread and failed entries are retried.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 command -v git >/dev/null || { echo "SKIP git not installed"; exit 0; }
 REALGIT=$(command -v git)
 

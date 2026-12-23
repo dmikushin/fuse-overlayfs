@@ -389,10 +389,15 @@ void OverlayFs::readdir(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*/, 
                         uint64_t offset, fuse::ReplyDirectory reply) {
     const uint64_t fh_u64 = static_cast<uint64_t>(fh);
     LOG_DEBUG("readdir(fh={}, offset={})", fh_u64, offset);
-    std::lock_guard<std::mutex> dirs(this->open_dirs_mutex);
+    // C++: Rust `let dirs = self.open_dirs.read();` -- the guard is held for
+    // the whole reply (Rust holds it there too), but a read lock lets the
+    // other readdirs and the data path's get_file proceed. With a std::mutex
+    // here every readdir of every directory waited for every other one's
+    // entry loop.
+    auto dirs = this->open_dirs.read();
     // C++: `dirs.get(&fh)` -- the map is unordered_map<uint64_t, shared_ptr<DirHandle>>.
-    auto it = this->open_dirs.find(fh_u64);
-    if (it == this->open_dirs.end()) {
+    auto it = dirs->find(fh_u64);
+    if (it == dirs->end()) {
         reply.error(fuse::Errno::EBADF_);
         return;
     }
@@ -418,10 +423,11 @@ void OverlayFs::readdirplus(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino
     // Collect entries we need to emit (clone to release dirs lock before taking inner lock)
     std::vector<ReaddirplusEntry> entries;
     {
-        // C++: the guard is a scope; Rust releases the same lock with drop(dirs).
-        std::lock_guard<std::mutex> dirs(this->open_dirs_mutex);
-        auto it = this->open_dirs.find(fh_u64);
-        if (it == this->open_dirs.end()) {
+        // C++: the guard is a scope; Rust releases the same lock with drop(dirs)
+        // (a shared read there, as here).
+        auto dirs = this->open_dirs.read();
+        auto it = dirs->find(fh_u64);
+        if (it == dirs->end()) {
             reply.error(fuse::Errno::EBADF_);
             return;
         }
@@ -500,8 +506,8 @@ void OverlayFs::releasedir(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino*
     // before the block runs, so the scope ends here.
     bool had_dir = false;
     {
-        std::lock_guard<std::mutex> dirs(this->open_dirs_mutex);
-        had_dir = this->open_dirs.erase(fh_u64) > 0;
+        auto dirs = this->open_dirs.write();
+        had_dir = dirs->erase(fh_u64) > 0;
     }
     if (had_dir) {
         this->busy.closed();

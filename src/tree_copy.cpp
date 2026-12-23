@@ -24,7 +24,6 @@
 #include <optional>
 #include <span>
 #include <string_view>
-#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -142,7 +141,7 @@ public:
         for (unsigned i = 1; i < threads; ++i) {
             try {
                 pool.emplace_back([this] { work(); });
-            } catch (const std::system_error &) {
+            } catch (const std::exception &) {
                 break; // no more threads to have: the ones running do the work
             }
         }

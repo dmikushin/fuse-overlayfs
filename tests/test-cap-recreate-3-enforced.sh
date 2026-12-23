@@ -2,7 +2,10 @@
 # max_upper_bytes: after create/remove/create of a name, writes to the new
 # file are still refused beyond the cap, and freeing the name returns its
 # charge (a name re-created many times does not leak the cap).
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh
 echo lower > l1/lf

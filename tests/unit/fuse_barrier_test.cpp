@@ -27,13 +27,15 @@ namespace abi = ovl::fuse::ll;
 class Kernel {
 public:
     /// ON_QUESTION(n): what else happens before the n-th question is answered.
-    explicit Kernel(std::function<void(ovl::fuse::RequestBarrier &, int)> on_question) {
+    /// Worker 0 of WORKERS answers; the others do nothing.
+    explicit Kernel(std::function<void(ovl::fuse::RequestBarrier &, int)> on_question,
+                    size_t workers = 1) {
         int fds[2] = {-1, -1};
         EXPECT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds), 0);
         device_ = std::make_shared<const ovl::fuse::DevFuse>(fds[0]);
         fd_ = fds[1];
-        barrier = std::make_unique<ovl::fuse::RequestBarrier>(
-            ovl::fuse::Channel(device_).sender(), 1);
+        barrier = std::make_unique<ovl::fuse::RequestBarrier>(ovl::fuse::Channel(device_).sender(),
+                                                              workers);
         thread_ = std::thread([this, on_question = std::move(on_question)] {
             char buf[256];
             while (::read(fd_, buf, sizeof buf) > 0) {
@@ -89,6 +91,16 @@ TEST(RequestBarrier, asks_again_while_max_background_requests_are_read) {
     EXPECT_TRUE(kernel.barrier->settle({7}, 5s));
     kernel.join();
     EXPECT_GE(kernel.questions, busy + 2);
+}
+
+// A worker that got no receive buffer exits and the session serves on without
+// it (Session::run): the barrier must not wait for it.
+TEST(RequestBarrier, a_worker_that_never_started_is_not_waited_for) {
+    Kernel kernel([](auto &, int) {}, 2);
+    kernel.barrier->set_max_background(16);
+    EXPECT_FALSE(kernel.barrier->settle({7}, 50ms)); // it may still be at work
+    kernel.barrier->retire(1);
+    EXPECT_TRUE(kernel.barrier->settle({7}, 5s));
 }
 
 // It never gets below max_background: "not flushed", at the limit.

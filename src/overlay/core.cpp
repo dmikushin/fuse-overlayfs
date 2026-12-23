@@ -402,7 +402,11 @@ void OverlayFs::trash_wake(bool recheck) {
             try {
                 std::thread t(trash_classifier, shared);
                 t.detach();
-            } catch (const std::system_error& e) {
+            } catch (const std::exception& e) {
+                // std::system_error for a refused thread, std::bad_alloc for
+                // the state object the thread allocates: both mean no
+                // classifying thread, and neither may leave the request that
+                // woke it (this runs under a request handler's call_once).
                 LOG_ERROR(
                     "trash: starting the classifying thread failed ({}); entries stay precious "
                     "(never evicted)",
@@ -417,7 +421,9 @@ void OverlayFs::trash_wake(bool recheck) {
 /// Reuses BackingId for the same FUSE inode (kernel requires same backing
 /// for concurrent opens of the same inode).
 /// `may_passthrough` must be false when a copy-up could still replace the
-/// file behind `ino`, see [`OverlayInner::may_passthrough`].
+/// file behind `ino`, and when an option needs this daemon to handle the
+/// data writes (max_upper_bytes, trash): both are part of
+/// [`OverlayInner::may_passthrough`], the one place that decides.
 void OverlayFs::reply_open_maybe_passthrough(uint64_t ino, std::shared_ptr<sys::UniqueFd> fd,
                                              bool may_passthrough, BusyHold& busy_hold,
                                              ReplyOpen reply) {
@@ -426,10 +432,10 @@ void OverlayFs::reply_open_maybe_passthrough(uint64_t ino, std::shared_ptr<sys::
         fuse_flags |= FopenFlags::FOPEN_KEEP_CACHE;
     }
 
-    // With max_upper_bytes every data write must reach write() to be
-    // metered; a passthrough fd would write the upper behind its back.
-    if (may_passthrough && !quota::active() &&
-        passthrough_enabled.load(std::memory_order_relaxed)) {
+    // C++: the max_upper_bytes test of overlay.rs 04ca1ff (`!quota::active()`)
+    // is not repeated here: it is one of the options may_passthrough weighs,
+    // and a second copy would be a second answer to the same question.
+    if (may_passthrough && passthrough_enabled.load(std::memory_order_relaxed)) {
         // Check if we already have a BackingId for this inode (concurrent open).
         // Use a single write lock to avoid TOCTOU race with concurrent release().
         {
@@ -567,8 +573,9 @@ uint64_t OverlayFs::alloc_dh(DirHandle handle, BusyHold& busy_hold) {
     const uint64_t dh = next_dh.fetch_add(1, std::memory_order_relaxed);
     busy_hold.keep();
     {
-        std::lock_guard<std::mutex> guard(open_dirs_mutex);
-        open_dirs[dh] = std::make_shared<DirHandle>(std::move(handle));
+        // Rust: `self.open_dirs.write().insert(dh, Arc::new(handle))`.
+        auto dirs = open_dirs.write();
+        (*dirs)[dh] = std::make_shared<DirHandle>(std::move(handle));
     }
     return dh;
 }

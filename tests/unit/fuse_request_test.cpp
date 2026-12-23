@@ -80,9 +80,13 @@ public:
 // and the test reads the kernel's side of the other.
 class KernelConnection {
 public:
-    KernelConnection() {
+    // SOCK_SEQPACKET keeps one packet per read, like /dev/fuse ("The kernel
+    // driver makes sure that we get exactly one request per read"); a stream
+    // socket coalesces back-to-back packets and is only enough for a test that
+    // sends one request.
+    explicit KernelConnection(int type = SOCK_STREAM) {
         int fds[2] = {-1, -1};
-        EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0) << ::strerror(errno);
+        EXPECT_EQ(::socketpair(AF_UNIX, type, 0, fds), 0) << ::strerror(errno);
         kernel_end_ = fds[0];
         // A reply is written synchronously inside dispatch, so the test's read
         // must never block forever: a timeout means "nothing was answered",
@@ -103,6 +107,18 @@ public:
 
     ChannelSender sender() const { return channel_.sender(); }
     Channel channel() const { return channel_; }
+
+    // The kernel end stops sending but keeps reading: the session's loop sees
+    // EOF after the packets already queued, and the replies it writes still
+    // arrive here. (close() would make the replies fail with EPIPE.)
+    void shutdown_write() { ::shutdown(kernel_end_, SHUT_WR); }
+
+    // The kernel's side of the connection: one request packet, as the kernel
+    // would write it.
+    void send(const std::vector<uint8_t> &bytes) {
+        const ssize_t n = ::write(kernel_end_, bytes.data(), bytes.size());
+        EXPECT_EQ(n, static_cast<ssize_t>(bytes.size()));
+    }
 
     // fuser's replies to the kernel are one write of one message; a stream
     // socketpair delivers the bytes in order, so read exactly `len` of them.
@@ -169,14 +185,14 @@ std::vector<uint8_t> lookup_packet(uint64_t unique, uint64_t nodeid, uint32_t ui
 class EventLoop {
 public:
     EventLoop(KernelConnection &conn, Filesystem &fs, SessionACL acl, uint32_t owner)
-        : holder_(FilesystemHolder(&fs)), loop_("test", conn.channel(), &holder_, acl, owner) {}
+        : holder_(std::make_shared<FilesystemHolder>(fs)),
+          loop_("test", conn.channel(), holder_, acl, owner) {}
     SessionEventLoop &get() { return loop_; }
 
 private:
-    // The session lends the loop its holder (SessionEventLoop::filesystem is a
-    // pointer); holder_ is declared first so it outlives loop_, and the loop
-    // never assigns through it.
-    FilesystemHolder holder_;
+    // The shared holder SessionEventLoop::filesystem holds (the session's
+    // shared_ptr clone); the loop and this fixture share the one holder.
+    std::shared_ptr<FilesystemHolder> holder_;
     SessionEventLoop loop_;
 };
 
@@ -368,6 +384,98 @@ TEST(FuseRequest, batch_forget_falls_back_to_forget_per_node) {
     EXPECT_EQ(fs.rec.forget_calls, 2) << "batch_forget did not fall back to forget";
     EXPECT_EQ(fs.rec.forget_nlookups, (std::vector<uint64_t>{5u, 7u}));
     EXPECT_TRUE(conn.read_reply(16).empty()) << "BatchForget must not be answered";
+}
+
+// ---------------------------------------------------------------------------
+// The dispatch layer's rule (PLAN): it catches everything and replies. In Rust
+// a failed allocation inside a filesystem method aborts the process; for a FUSE
+// daemon that means every container using the mount loses the filesystem.
+// ---------------------------------------------------------------------------
+
+// A filesystem whose lookup fails the way a real one does under memory
+// exhaustion: the std::string/vector its body allocates throws.
+class ThrowingFilesystem : public Filesystem {
+public:
+    explicit ThrowingFilesystem(bool bad_alloc) : bad_alloc_(bad_alloc) {}
+
+    int lookup_calls = 0;
+
+    void lookup(const Request & /*req*/, INodeNo /*parent*/, std::string_view /*name*/,
+                ReplyEntry /*reply*/) override {
+        ++lookup_calls;
+        if (bad_alloc_) {
+            throw std::bad_alloc();
+        }
+        throw std::runtime_error("the filesystem's body failed");
+    }
+
+private:
+    bool bad_alloc_;
+};
+
+// an allocation failure inside the filesystem: the request is answered, the
+// dispatch returns, and nothing reaches the worker's pthread entry point
+// (which would be std::terminate). The EIO is the reply object's own answer --
+// it is destroyed unused while the exception unwinds (reply.rs 139-149) -- and
+// dispatch does not write a second reply for the same unique.
+TEST(FuseRequest, dispatch_bad_alloc_in_the_filesystem_answers_eio_once) {
+    KernelConnection conn;
+    ThrowingFilesystem fs(/*bad_alloc=*/true);
+    EventLoop loop(conn, fs, SessionACL::All, 0);
+
+    auto req = parse(conn, lookup_packet(0x40, 7, 1000, "hello"));
+    ASSERT_TRUE(req.has_value());
+    EXPECT_NO_THROW(req->dispatch(loop.get()));
+
+    EXPECT_EQ(fs.lookup_calls, 1);
+    const OutHeader out = parse_out_header(conn.read_reply(16));
+    EXPECT_EQ(out.len, 16u);
+    EXPECT_EQ(out.unique, 0x40u);
+    EXPECT_EQ(out.error, -EIO);
+    EXPECT_TRUE(conn.read_reply(16).empty()) << "one request gets exactly one reply";
+}
+
+// ... and the same for any other exception out of a filesystem method.
+TEST(FuseRequest, dispatch_exception_in_the_filesystem_answers_eio_once) {
+    KernelConnection conn;
+    ThrowingFilesystem fs(/*bad_alloc=*/false);
+    EventLoop loop(conn, fs, SessionACL::All, 0);
+
+    auto req = parse(conn, lookup_packet(0x41, 7, 1000, "hello"));
+    ASSERT_TRUE(req.has_value());
+    EXPECT_NO_THROW(req->dispatch(loop.get()));
+
+    EXPECT_EQ(fs.lookup_calls, 1);
+    const OutHeader out = parse_out_header(conn.read_reply(16));
+    EXPECT_EQ(out.unique, 0x41u);
+    EXPECT_EQ(out.error, -EIO);
+    EXPECT_TRUE(conn.read_reply(16).empty());
+}
+
+// The loop above dispatch: a request whose handling fails is answered and the
+// loop goes on to the next one -- it is not the loop's verdict. The loop ends
+// at the end of the connection (EOF, "Invalid request"), and both replies were
+// written before that.
+TEST(FuseRequest, event_loop_keeps_serving_after_a_failed_request) {
+    // SEQPACKET: two requests queued back to back must stay two reads, as on
+    // /dev/fuse (a stream socket would deliver them as one).
+    KernelConnection conn(SOCK_SEQPACKET);
+    ThrowingFilesystem fs(/*bad_alloc=*/true);
+    EventLoop loop(conn, fs, SessionACL::All, 0);
+
+    conn.send(lookup_packet(0x42, 1, 1000, "a"));
+    conn.send(lookup_packet(0x43, 1, 1000, "b"));
+    conn.shutdown_write();
+
+    const std::expected<void, std::string> res = loop.get().event_loop();
+    EXPECT_FALSE(res.has_value()) << "the loop ends at the end of the connection";
+
+    EXPECT_EQ(fs.lookup_calls, 2) << "the loop stopped after the first failure";
+    for (const uint64_t unique : {uint64_t{0x42}, uint64_t{0x43}}) {
+        const OutHeader out = parse_out_header(conn.read_reply(16));
+        EXPECT_EQ(out.unique, unique);
+        EXPECT_EQ(out.error, -EIO);
+    }
 }
 
 // fuser request.rs 121-128 + 137-160: GETATTR carries the inode in the header,

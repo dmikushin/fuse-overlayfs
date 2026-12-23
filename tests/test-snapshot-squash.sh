@@ -7,9 +7,18 @@
 # The uids are those of test-folder-1-squash-owner.sh: the daemon is namespace
 # root without the capabilities a real service daemon lacks, the client uid 1000
 # of a subordinate-id mapped namespace.
+# Asked before review-lib.sh, which goes on inside that namespace: there a
+# second one cannot be mapped, and the test would always skip.
+if [ -z "${REVIEW_IN_NS:-}" ] && ! why=$(unshare --map-auto -rm true 2>&1); then
+    echo "SKIP unshare --map-auto is not available to uid $(id -u): $why"
+    exit 0
+fi
 REVIEW_UNSHARE="unshare --map-auto -rm"
 REVIEW_WRAP="setpriv --bounding-set=-chown,-fowner,-dac_override,-dac_read_search --"
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 U=1000
 chmod 755 "$T"

@@ -598,14 +598,34 @@ void OverlayFs::rename(const Request & /*req*/, INodeNo parent, std::string_view
 
         // let rename_result = if flags != 0 { sys::fs::renameat2(..) } else { sys::fs::renameat(..)
         // };
+        // The RENAME_NOREPLACE check (flags & 1) already ran above, under
+        // the write lock, against the logical destination: a name hidden by a
+        // whiteout is absent and may be replaced.  Pass the flag to the upper
+        // renameat2 and a char-device whiteout (the atomic form the daemon
+        // itself writes when the upper filesystem supports RENAME_WHITEOUT)
+        // physically occupies the name and the kernel answers EEXIST even
+        // though the destination is logically absent (measured: Debian 13
+        // coreutils 9.7 `mv` uses RENAME_NOREPLACE and intermittently fails
+        // test-fix-F1b with EEXIST; the Rust oracle passes the flag through
+        // the same way).  Strip it for the upper call; a plain rename
+        // replaces the whiteout atomically and keeps the lower entry hidden.
+        const uint32_t upper_flags = flags_raw & ~1u;
         std::expected<void, FsError> rename_result;
-        if (flags_raw != 0) {
-            rename_result = sys::renameat2(src_dirfd, c_old, dst_dirfd, c_new, flags_raw);
+        if (upper_flags != 0) {
+            rename_result = sys::renameat2(src_dirfd, c_old, dst_dirfd, c_new, upper_flags);
         } else {
             rename_result = sys::renameat(src_dirfd, c_old, dst_dirfd, c_new);
         }
         if (!rename_result.has_value()) {
             OPS_RENAME_BAIL(rename_result.error().err);
+        }
+        if ((flags_raw & 2) == 0) {
+            // A .wh.<name> whiteout at the destination does not occupy the
+            // name the rename needed, so the renameat above left it behind
+            // beside the new entry; remove it now that the name is ours.
+            const auto ignored =
+                whiteout::delete_whiteout(upper_fd, std::nullopt, dparent_path, newname);
+            (void)ignored;
         }
 
         // let src_last_layer = match inner.nodes.get(&src_id) { Some(n) => n.last_layer_idx, None

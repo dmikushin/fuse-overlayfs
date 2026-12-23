@@ -2,7 +2,10 @@
 # trash_exclude: one batch removing files inside and outside the excluded
 # prefixes with the trash nearly full: the excluded ones go without a trace,
 # the small outside one is kept, the large outside one is refused and stays.
-. "$(dirname "$(readlink -f "$0")")/review-lib.sh"
+. "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
+    echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
+    exit 1
+}
 
 fresh; mnt "trash=$T/trash,trash_max=1048576,trash_exclude=target:./dist/"
 head -c 900000 /dev/urandom > mnt/keep.bin; rm mnt/keep.bin || fail "setup: rm keep.bin"

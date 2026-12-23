@@ -37,6 +37,33 @@ namespace ovl::fuse {
 // request.cpp includes session.hpp for the members the dispatch reads.
 class SessionEventLoop;
 
+namespace detail {
+
+// Thread-local: does the dispatch running in this thread hold a reply object
+// for its request? Set by reply()/reply_sized() -- the only places the port
+// builds one -- and cleared at the start of every dispatch (ReplyInFlight).
+//
+// It decides what dispatch() does when an exception escapes, and the two cases
+// differ:
+//   - a reply object EXISTS: the exception unwinds through its destructor,
+//     which answers EIO (reply.rs 139-149, ReplyRaw's Drop). A second reply
+//     would answer a request the kernel has already released (it rejects the
+//     write and logs "Failed to send FUSE reply"), so dispatch() adds nothing;
+//   - no reply object yet (the exception came from the dispatch's own work:
+//     the operation parser, the ACL check, the debug record): nothing else can
+//     answer, so dispatch() sends the error reply itself.
+// One request, exactly one reply, either way.
+inline thread_local bool reply_in_flight = false;
+
+/// Clears reply_in_flight for the request about to be dispatched.
+struct ReplyInFlight {
+    ReplyInFlight() { reply_in_flight = false; }
+    ReplyInFlight(const ReplyInFlight &) = delete;
+    ReplyInFlight &operator=(const ReplyInFlight &) = delete;
+};
+
+} // namespace detail
+
 // fuser: pub(crate) struct RequestWithSender<'a> (request.rs 32-563)
 class RequestWithSender {
 public:
@@ -76,7 +103,25 @@ private:
     // fuser: RequestWithSender::reply, "Create a reply object for this request
     // that can be passed to the filesystem implementation and makes sure that a
     // request is replied exactly once"
-    template <class T> T reply() const { return T::new_(request.unique().v, ch_); }
+    template <class T> T reply() const {
+        T r = T::new_(request.unique().v, ch_);
+        detail::reply_in_flight = true;
+        return r;
+    }
+
+    // fuser: ReplyDirectory::new / ReplyDirectoryPlus::new (reply.rs 626-630,
+    // 673-677) build the directory reply with the buffer size the request
+    // carries, so dispatch_req cannot go through reply<T>() for them.
+    template <class T> T reply_sized(size_t size) const {
+        T r = T::new_(request.unique().v, ch_, size);
+        detail::reply_in_flight = true;
+        return r;
+    }
+
+    // The answer for a request whose dispatch threw: an error reply if the
+    // throw happened before a reply object existed (detail::reply_in_flight
+    // says which), nothing otherwise -- the unwound reply object answers EIO.
+    void reply_failed(ll::Errno err) const;
 
     // fuser: RequestWithSender::request_header
     Request request_header() const { return Request::from_header(request.header_()); }

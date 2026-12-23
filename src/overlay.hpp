@@ -168,6 +168,11 @@ struct TrashEntry {
     /// next round): precious until then.
     /// C++: the Rust field `class` is a C++ keyword.
     std::optional<TrashClass> class_;
+    /// False while trash_stage is still making the entry's directory and file
+    /// (the entry is counted in the map before they exist, to reserve its
+    /// bytes): the classifier must not hash a missing or half-written file and
+    /// bake in Precious.
+    bool ready = true;
 };
 
 /// The trash's entries by stamp: the mount's own accounting.
@@ -536,7 +541,18 @@ struct OverlayInner {
     /// survives copy-up, so `== 0` means the name exists on the top layer only
     /// and nothing can ever replace the file behind it.  A mount without an
     /// upper layer cannot copy up at all, so everything there qualifies.
-    bool may_passthrough(NodeId node_id) const;
+    ///
+    /// `config` is read for the options whose correctness depends on this
+    /// daemon handling the file's data writes (see
+    /// [`daemon_must_see_data_writes`]): a mount that meters or keeps those
+    /// writes must not hand them to the kernel.
+    ///
+    /// C++: the `config` parameter is the one divergence from overlay.rs
+    /// 04ca1ff `may_passthrough(&self, node_id)`, which reads `self.config`.
+    /// It makes the option rule one function that a unit test can drive
+    /// without a mount (tests/unit/overlay_dir_extra_test.cpp), instead of
+    /// one that only a root mount can exercise.
+    bool may_passthrough(NodeId node_id, const OverlayConfig& config) const;
 
     /// Ensure a node is on the upper layer (copy-up if needed).
     std::expected<void, FsError> get_node_up(NodeId node_id);
@@ -558,6 +574,17 @@ struct OverlayInner {
                                                                         const sys::Stat& st,
                                                                         bool is_dir);
 };
+
+/// Whether an active option needs this daemon to handle the data writes of a
+/// file it serves -- write(2), ftruncate(2), fallocate(2), copy_file_range(2)
+/// -- because it meters them or keeps what they replace.
+///
+/// A FUSE passthrough handle defeats such an option: the kernel sends that
+/// handle's read(2)/write(2) and mmap(2) to the backing file itself
+/// (Documentation/filesystems/fuse-passthrough.rst), so the daemon never sees
+/// the growth or the truncation. Defined in src/overlay/dir.cpp, next to the
+/// one decision that uses it.
+bool daemon_must_see_data_writes(const OverlayConfig& config);
 
 /// The slot a [`fuse::Notifier`] is published through once the session
 /// exists (Rust `OnceLock<fuser::Notifier>`: written once in main, read by
@@ -860,19 +887,44 @@ public:
     mutable ovl::RwLock<OverlayInner> inner;
 
     /// Open file handles, separated from inner for concurrent I/O.
+    ///
+    /// C++: the oracle has `RwLock<FxHashMap<u64, Arc<OwnedFd>>>` here
+    /// (overlay.rs:166) and a `RwLock` is also what this table's traffic wants:
+    /// get_file, the data path's reader, is called once per read()/write().
+    /// MEASURED, and the reason this is still a mutex: on glibc a
+    /// std::shared_mutex costs 2x what a std::mutex costs for this table's
+    /// mix. bench/lockbench, 32 threads, 5 alternating rounds, one read of a
+    /// handle to three writes (alloc_fh of the create, alloc_fh of the stat
+    /// open, release -- exactly this table under the create workload):
+    /// mutex 3777929 ops/s, shared 1905539 ops/s (ratio 0.50, every round).
+    /// parking_lot's RwLock does not pay that; pthread_rwlock does. The day
+    /// the readers dominate this table (a read-heavy data path), the shared
+    /// lock wins -- see open_dirs below, measured the same way at ratio 1.52.
     mutable std::mutex open_files_mutex;
     std::unordered_map<uint64_t, OpenFile> open_files; // open_files_mutex
     std::atomic<uint64_t> next_fh{1};
     /// Open directory handles, separated from inner for concurrent readdir.
-    mutable std::mutex open_dirs_mutex;
-    std::unordered_map<uint64_t, std::shared_ptr<DirHandle>> open_dirs; // open_dirs_mutex
+    ///
+    /// C++: Rust `RwLock<FxHashMap<u64, Arc<DirHandle>>>` (overlay.rs:169). A
+    /// read/write lock, unlike the three tables around it, because readdir and
+    /// readdirplus hold it for a whole reply loop (thousands of entries in the
+    /// measured directory) while only alloc_dh and releasedir write.
+    /// MEASURED (bench/lockbench, pattern=readdir, 32 threads, 5 alternating
+    /// rounds, one long read of 512 lookups to one short write): mutex 88505
+    /// ops/s, shared 134844 ops/s (ratio 1.52).
+    mutable ovl::RwLock<std::unordered_map<uint64_t, std::shared_ptr<DirHandle>>> open_dirs;
     std::atomic<uint64_t> next_dh{1};
     /// Passthrough backing IDs keyed by FUSE inode, reused across concurrent opens.
     /// The usize tracks how many open file handles reference this backing.
+    /// C++: Rust `RwLock<FxHashMap<u64, (Arc<BackingId>, usize)>>`, but written
+    /// only (open, create, release) -- no reader exists, so the read/write lock
+    /// buys nothing and costs what open_files costs; kept a mutex.
     mutable std::mutex inode_backings_mutex;
     std::unordered_map<uint64_t, std::pair<std::shared_ptr<BackingId>, size_t>>
         inode_backings; // inode_backings_mutex
     /// Map from file handle to FUSE inode for backing cleanup on release.
+    /// C++: Rust `RwLock<FxHashMap<u64, u64>>`, written only (open, create,
+    /// release) like inode_backings; kept a mutex for the same measurement.
     mutable std::mutex fh_to_ino_mutex;
     std::unordered_map<uint64_t, uint64_t> fh_to_ino; // fh_to_ino_mutex
     /// Whether kernel negotiated passthrough support.
