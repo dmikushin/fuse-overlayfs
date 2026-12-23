@@ -1,0 +1,57 @@
+# Defects of the Rust oracle (04ca1ff) measured on this tree's tests, where the
+# C++ binary deliberately differs.  A parity run that shows these as "fixed"
+# (FAIL on the oracle, PASS on the candidate) is not a reason to bring the C++
+# back to the oracle's behaviour: the oracle is wrong here.  Each entry names
+# the test, the condition in which the oracle fails, the measurement, and the
+# commit that fixed the C++ side.
+
+# test-max-upper (and every root run that writes into the upper), as ROOT:
+#   the oracle grants FUSE passthrough to a file created with max_upper_bytes
+#   set (the create reply asks nothing; may_passthrough answers only the
+#   copy-up question), so dd's writes go to the backing file and quota::reserve
+#   never runs: "write beyond cap: expected ENOSPC, got: ok".  Root is the
+#   only configuration in which the kernel grants passthrough (it needs
+#   CAP_SYS_ADMIN), so every unprivileged run passes.  Measured 2026-12-13 as
+#   root on ext4: oracle fails case 1, both binaries pass 12/12 with
+#   FUSE_OVERLAYFS_NO_PASSTHROUGH=1.  Fixed in 428bb2b (daemon_must_see_data_writes;
+#   may_passthrough weighs max_upper_bytes and trash, the create reply asks it).
+#   Report: ~/scratch/fuse-overlayfs/fuser-port/reports/quota-pt.md.
+test-max-upper
+
+# test-fix-F1b-durable-refs (and any rename(2) with RENAME_NOREPLACE over a
+#   logical destination that has a whiteout): the oracle checks NOREPLACE
+#   against the logical destination (the whiteout is absent there) and then
+#   passes the flag through to the upper renameat2, where the char-device
+#   whiteout occupies the physical name -> EEXIST.  Debian 13 coreutils 9.7
+#   mv uses renameat2(RENAME_NOREPLACE) whenever its lstat says the target is
+#   absent: "cannot overwrite directory 'mnt/g' with non-directory 'mnt/g2'".
+#   Measured in the QEMU guest: 6 of ~70 daemonized runs, 0 of 100 after the
+#   fix.  Fixed in 13c59c1 (flag stripped for the upper call; a stale .wh. at
+#   the target is removed after a successful non-exchange rename).
+test-fix-F1b-durable-refs
+
+# test-whiteout-fallback, upperdir on a filesystem that refuses
+#   renameat2(RENAME_WHITEOUT) (an overlayfs answers EINVAL for every flag
+#   combination): the oracle's fallback places a 0,0 char device at the file's
+#   own name, where the file still is -> mknodat EEXIST -> every unlink/rmdir
+#   through the mount fails with EEXIST.  The C++ fallback places a
+#   .wh.<name> whiteout (the original C daemon's form).  Fixed in 2fe0b06.
+test-whiteout-fallback
+
+# test-review-8-quota-counters (daemonized, a release while the background
+#   reconciler walks the upper): the oracle's walk end writes
+#   used = total + grown_during_scan and so overwrites a release made during
+#   the walk (charge 509099039 over a 300000000 cap after rm, the exact number
+#   reproduced with "measured 205004800 ... (304094239 bytes grown
+#   meanwhile)").  Same lines in src/quota.rs 04ca1ff.  Fixed in 383f86e.
+test-review-8-quota-counters
+
+# test-fix-F1-in-git (trash= with git classification): the oracle's trash
+#   classifier can run while trash_stage has published an entry in the map but
+#   not yet created its directory and file (or while it is evicted): a missing
+#   path stays Precious, so an in-git entry becomes unevictable and the rewrite
+#   fails with ENOSPC, and trash_store_class warns ENOENT.  Fixed in 2df5f0a
+#   (a path that does not exist is unknown, not precious) and 0e1f7ad (the
+#   classifier skips entries whose staging is not finished).  Measured in the
+#   QEMU run: F1-in-git 25/25 and F1b 10/10 after.
+test-fix-F1-in-git
