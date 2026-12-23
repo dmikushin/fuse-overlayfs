@@ -209,6 +209,8 @@ mappings made before the request are included, whoever owns the files and
 whatever their modes: the kernel is told to write them back first. If it does
 not finish within 5 seconds, or refuses, the snapshot is taken nevertheless and
 its answer says `"mapped_flushed": false`: such stores may be missing.
+For this the kernel drops its cached pages of every file that is open for reading
+and writing at that moment: the next read of such a file goes to the daemon.
 
 The copy is exact: whiteouts, opaque markers, all xattrs, hard links, holes,
 FIFOs, socket nodes, owners, modes, modification times. Regular files share
