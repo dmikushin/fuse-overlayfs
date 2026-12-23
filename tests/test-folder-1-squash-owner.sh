@@ -8,19 +8,20 @@
 # The daemon runs as namespace root without CAP_CHOWN/CAP_FOWNER, as the
 # real unprivileged service daemon cannot chown either; the caller is another
 # uid (1000) of a subordinate-id mapped namespace, and squash names it.
+# Asked before review-lib.sh, which goes on inside that namespace: there a
+# second one cannot be mapped, and the check would always skip. A user without
+# a subordinate range -- root on a host whose /etc/subuid has no entry for
+# root -- cannot map it: say so and skip, instead of failing in newuidmap.
+if [ -z "${REVIEW_IN_NS:-}" ] && ! why=$(unshare --map-auto -rm true 2>&1); then
+    echo "SKIP unshare --map-auto is not available to uid $(id -u): $why"
+    exit 0
+fi
 REVIEW_UNSHARE="unshare --map-auto -rm"
 REVIEW_WRAP="setpriv --bounding-set=-chown,-fowner,-dac_override,-dac_read_search --"
 . "${REVIEW_LIB:-$(dirname -- "$0")/review-lib.sh}" || {
     echo "FAIL $0: no review-lib.sh (REVIEW_LIB='${REVIEW_LIB:-unset}', cwd $(pwd 2>/dev/null), uid $(id -u))"
     exit 1
 }
-
-# The namespace this test runs in is id-mapped from the caller's subordinate
-# range (unshare --map-auto).  A user without one -- root on a host whose
-# /etc/subuid has no entry for root -- cannot map it, and the test cannot run
-# there: say so and skip, instead of failing in newuidmap.
-unshare --map-auto -rm true 2>/dev/null ||
-    skip "unshare --map-auto is not available to uid $(id -u): $(unshare --map-auto -rm true 2>&1 | head -1)"
 
 U=1000; G=1000
 as_user() { setpriv --reuid=$U --regid=$G --clear-groups -- "$@"; }
