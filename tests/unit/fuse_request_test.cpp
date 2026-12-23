@@ -185,14 +185,14 @@ std::vector<uint8_t> lookup_packet(uint64_t unique, uint64_t nodeid, uint32_t ui
 class EventLoop {
 public:
     EventLoop(KernelConnection &conn, Filesystem &fs, SessionACL acl, uint32_t owner)
-        : holder_(FilesystemHolder(&fs)), loop_("test", conn.channel(), &holder_, acl, owner) {}
+        : holder_(std::make_shared<FilesystemHolder>(fs)),
+          loop_("test", conn.channel(), holder_, acl, owner) {}
     SessionEventLoop &get() { return loop_; }
 
 private:
-    // The session lends the loop its holder (SessionEventLoop::filesystem is a
-    // pointer); holder_ is declared first so it outlives loop_, and the loop
-    // never assigns through it.
-    FilesystemHolder holder_;
+    // The shared holder SessionEventLoop::filesystem holds (the session's
+    // shared_ptr clone); the loop and this fixture share the one holder.
+    std::shared_ptr<FilesystemHolder> holder_;
     SessionEventLoop loop_;
 };
 

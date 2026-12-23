@@ -118,9 +118,8 @@ RequestWithSender::dispatch_req(const SessionEventLoop &se) const {
         }
     }
 
-    // fuser: `let Some(filesystem) = &se.filesystem.fs else { .. }`; here the
-    // session lends the loop its one holder by pointer (session.hpp: the loop
-    // borrows, Session::run destroys exactly once).
+    // fuser: `let Some(filesystem) = &se.filesystem.fs else { .. }`; the loop
+    // holds a shared_ptr to the session's one FilesystemHolder (session.hpp).
     Filesystem *filesystem = (se.filesystem != nullptr) ? se.filesystem->fs : nullptr;
     if (filesystem == nullptr) {
         // This is handled before dispatch call.

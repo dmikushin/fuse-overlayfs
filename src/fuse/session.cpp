@@ -26,6 +26,8 @@
 #include <cstring>
 #include <exception>
 #include <format>
+#include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <functional>
@@ -259,7 +261,7 @@ std::expected<Session, std::string> Session::new_(Filesystem &fs, std::string_vi
     // Session unwinds first, and its UmountOnDrop unmounts.
     try {
         Session session;
-        session.filesystem_ = FilesystemHolder(&fs);
+        session.filesystem_ = std::make_shared<FilesystemHolder>(fs);
         session.session_channel_ = Channel(std::move(device));
         session.mount_ = UmountOnDrop(std::make_shared<mnt::Mount>(std::move(mount)));
         session.allowed_ = config.acl;
@@ -291,7 +293,7 @@ std::expected<Session, std::string> Session::new_(Filesystem &fs, std::string_vi
 std::expected<Session, std::string> Session::from_fd(Filesystem &fs, DevFuse device, SessionACL acl,
                                                      Config config) {
     Session session;
-    session.filesystem_ = FilesystemHolder(&fs);
+    session.filesystem_ = std::make_shared<FilesystemHolder>(fs);
     session.session_channel_ = Channel(std::make_shared<const DevFuse>(std::move(device)));
     // Rust: UmountOnDrop { mount: Arc::new(Mutex::new(None)) }.
     session.mount_ = UmountOnDrop();
@@ -412,18 +414,26 @@ public:
         return *attr;
     }
 
-    // Everything a worker needs, placed by the POOL LOOP in its own storage
-    // (see Session::run). The one thing the worker does make for itself is its
-    // receive buffer, as in fuser (read_buf.rs: FuseReadBuf::new() is the
-    // first statement of event_loop) -- see FuseReadBuf: jemalloc is the
-    // allocator, and 16 MiB from it is a plain operator new.
+    // Everything a worker needs, owned by the thread itself through a
+    // shared_ptr: Rust's spawned closure OWNS its SessionEventLoop (thread
+    // name, Arc<FilesystemHolder>, Channel), so a JoinHandle dropped without
+    // join (the spawn-error `?` of session.rs 288-304) only DETACHES a thread
+    // that keeps its own state alive. The earlier layout borrowed these fields
+    // from Session::run's stack vectors, and the detached worker then read and
+    // wrote freed memory (prlimit --as: empty worker names, binary garbage
+    // inside a log record, SIGSEGV -- reports/logflip.md).
+    // The one thing the worker does make for itself is its receive buffer, as
+    // in fuser (read_buf.rs: FuseReadBuf::new() is the first statement of
+    // event_loop) -- see FuseReadBuf: jemalloc is the allocator, and 16 MiB
+    // from it is a plain operator new.
     struct Startup {
         std::string name;
         Channel ch;
-        FilesystemHolder *filesystem = nullptr;
+        std::shared_ptr<FilesystemHolder> filesystem;
         SessionACL allowed = SessionACL::Owner;
         uint32_t session_owner = 0;
-        std::expected<void, std::string> *result = nullptr;
+        // The loop's outcome; Session::run reads it after join().
+        std::expected<void, std::string> result;
         // Did this worker get as far as serving requests? False when its own
         // setup -- the receive buffer below -- could not be allocated: the
         // worker then exits without a loop, which is a degradation the session
@@ -431,11 +441,20 @@ public:
         bool started = false;
     };
 
-    static std::expected<Worker, int> spawn(const Startup *startup) {
+    // The pthread entry receives a heap std::shared_ptr<Startup>, because
+    // pthread_create takes only a void *: the thread takes the shared_ptr out
+    // of it and frees the holder at once, so it outlives Session::run. The
+    // allocation failure is reported as ENOMEM, the same errno path as a
+    // failed pthread_create.
+    static std::expected<Worker, int> spawn(std::shared_ptr<Startup> startup) {
+        auto *arg = new (std::nothrow) std::shared_ptr<Startup>(std::move(startup));
+        if (arg == nullptr) {
+            return std::unexpected(ENOMEM);
+        }
         pthread_t handle;
-        const int err =
-            ::pthread_create(&handle, &attributes(), &Worker::run, const_cast<Startup *>(startup));
+        const int err = ::pthread_create(&handle, &attributes(), &Worker::run, arg);
         if (err != 0) {
+            delete arg;
             return std::unexpected(err);
         }
         return Worker(handle);
@@ -477,19 +496,21 @@ private:
     // of the mount got ECONNABORTED). Setup and loop are both guarded; the
     // loop's own guard is in SessionEventLoop::event_loop.
     static void *run(void *arg) {
-        // The startup block belongs to the pool loop (storage), not to this
-        // thread; the buffer below is the worker's own, exactly as fuser's
-        // event_loop allocates it (session.rs 520-522).
-        Startup *startup = static_cast<Startup *>(arg);
+        // Take the shared_ptr out of the holder and free it immediately: the
+        // thread now owns its startup state, so it stays valid even when the
+        // pool loop detaches this worker and Session::run returns.
+        std::unique_ptr<std::shared_ptr<Startup>> holder(
+            static_cast<std::shared_ptr<Startup> *>(arg));
+        const std::shared_ptr<Startup> startup = std::move(*holder);
+        holder.reset();
         // fuser: .name(thread_name) -- the name /proc/<pid>/task shows;
         // tests/test-fix-F8-threads.sh counts those tasks.
         (void)::pthread_setname_np(::pthread_self(), startup->name.c_str());
         try {
-            SessionEventLoop event_loop(startup->name, std::move(startup->ch),
-                                        startup->filesystem, startup->allowed,
-                                        startup->session_owner, FuseReadBuf());
+            SessionEventLoop event_loop(startup->name, std::move(startup->ch), startup->filesystem,
+                                        startup->allowed, startup->session_owner, FuseReadBuf());
             startup->started = true;
-            *startup->result = event_loop.event_loop();
+            startup->result = event_loop.event_loop();
         } catch (const std::bad_alloc &) {
             // FuseReadBuf::new is 16 MiB + 4 KiB (read_buf.hpp) and fuser's
             // Rust would abort here; the port drops THIS worker and keeps the
@@ -583,23 +604,29 @@ std::expected<void, std::string> Session::run() {
         trace_spawn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     std::vector<Worker> threads;
     threads.reserve(n_threads);
-    std::vector<std::expected<void, std::string>> loop_results(channels.size());
-    std::vector<Worker::Startup> startups;
+    std::vector<std::shared_ptr<Worker::Startup>> startups;
     startups.reserve(n_threads);
-    std::optional<std::string> spawn_error;
     for (size_t i = 0; i < channels.size(); ++i) {
         // Rust: SessionEventLoop { thread_name, filesystem: filesystem.clone(),
         // ch, allowed, session_owner } -- filesystem.clone() is the Arc of the
-        // FilesystemHolder; here every loop shares the same holder.
-        // The worker's startup block lives in the pool's own vector (see
-        // Worker::Startup): the thread makes only its own receive buffer, the
-        // allocation fuser's event_loop makes first.
-        startups.emplace_back(Worker::Startup{"fuser-" + std::to_string(i), channels[i],
-                                              &filesystem_, allowed, session_owner,
-                                              &loop_results[i]});
+        // FilesystemHolder; here every loop holds a shared_ptr to the same
+        // holder, and the Startup is owned by the worker thread itself (see
+        // Worker::Startup). Built before any thread is spawned, as the old
+        // reserved vector was: an allocation failure here has no worker to
+        // detach, and the spawn loop itself stays as short as before.
+        auto startup = std::make_shared<Worker::Startup>();
+        startup->name = "fuser-" + std::to_string(i);
+        startup->ch = channels[i];
+        startup->filesystem = filesystem_;
+        startup->allowed = allowed;
+        startup->session_owner = session_owner;
+        startups.push_back(std::move(startup));
+    }
+    std::optional<std::string> spawn_error;
+    for (size_t i = 0; i < channels.size(); ++i) {
         const auto create_start = trace_spawn ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point();
-        auto worker = Worker::spawn(&startups.back());
+        auto worker = Worker::spawn(startups[i]);
         if (!worker.has_value()) {
             // Rust: thread::Builder::spawn returns io::Result and `?` hands the
             // io::Error up, so the session reports the errno -- measured under
@@ -624,8 +651,11 @@ std::expected<void, std::string> Session::run() {
     if (spawn_error.has_value()) {
         // Rust's `?` here drops the JoinHandles of the threads already
         // spawned, which DETACHES them; they end with the connection. The
-        // Worker's destructor joins (see its note): each loop ends as soon as
-        // the kernel closes the connection (or after its current request).
+        // Worker's destructor detaches too (see its note). Each worker owns
+        // its Startup and shares the FilesystemHolder, so the loop keeps valid
+        // state after this return -- the previous layout lent it pointers
+        // into this stack frame and the detached worker then corrupted the
+        // heap (reports/logflip.md).
         threads.clear();
         return std::unexpected(*spawn_error);
     }
@@ -643,12 +673,12 @@ std::expected<void, std::string> Session::run() {
     size_t could_not_start = 0;
     for (size_t i = 0; i < threads.size(); ++i) {
         threads[i].join();
-        if (startups[i].started) {
+        if (startups[i]->started) {
             ++started;
         } else {
             ++could_not_start;
         }
-        const std::expected<void, std::string> &res = loop_results[i];
+        const std::expected<void, std::string> &res = startups[i]->result;
         if (!res.has_value() && reply.has_value()) {
             reply = std::unexpected(res.error());
         }
@@ -676,11 +706,14 @@ std::expected<void, std::string> Session::run() {
     // let Some(filesystem) = Arc::get_mut(&mut filesystem) else { Err("BUG: must
     // have one refcount for filesystem") }; filesystem.destroy(); reply
     //
-    // In this port the filesystem is borrowed, not Arc-counted, and destroy()
-    // must run exactly once per session whichever way the loop ended; the
-    // holder's contract is what Rust asserts with get_mut.
-    if (Filesystem *current = filesystem_.fs) {
-        filesystem_.fs = nullptr;
+    // fuser: `let Some(filesystem) = Arc::get_mut(&mut filesystem) else ...;
+    // filesystem.destroy(); reply`. The holder is shared with the loops; the
+    // workers are joined by now, so this reference is the only one left on the
+    // normal path. destroy() is still called exactly once: the holder is taken
+    // out before the call, and the holder's own destructor (last reference,
+    // including a detached worker's after a spawn failure) finds it empty.
+    if (filesystem_ && filesystem_->fs) {
+        Filesystem *current = std::exchange(filesystem_->fs, nullptr);
         current->destroy();
     }
 
@@ -769,14 +802,14 @@ std::expected<void, std::string> Session::handshake() {
         auto config = std::make_unique<KernelConfig>(init.capabilities(), init.max_readahead(), v);
 
         // Call filesystem init method and give it a chance to return an error
-        if (!filesystem_.fs) {
+        if (!filesystem_ || !filesystem_->fs) {
             // "Bug: filesystem must be initialized during handshake"
             return std::unexpected(message("Bug: filesystem must be initialized during handshake"));
         }
         // fuser: filesystem.init(Request::ref_cast(request.header()), &mut
         // config) -- the high-level Request built from the kernel header.
         std::expected<void, int> res =
-            filesystem_.fs->init(ovl::fuse::Request::from_header(request->header_()), *config);
+            filesystem_->fs->init(ovl::fuse::Request::from_header(request->header_()), *config);
         if (!res.has_value()) {
             // let errno = Errno::from_i32(error.raw_os_error().unwrap_or(0))
             // (from_i32: a non-positive value becomes EIO, as Errno's
@@ -936,6 +969,13 @@ std::expected<void, std::string> BackgroundSession::Guard::join() {
     if (state->thread.joinable()) {
         state->thread.join();
     }
+    // The State holds a shared_ptr to itself so that the std::thread member
+    // outlives a Guard dropped while the thread runs (std::thread's destructor
+    // terminates on a joinable thread). The thread has ended here, so break
+    // the cycle: LeakSanitizer flags it on any joined session (measured on
+    // fuse_session.failed_worker_spawn_leaves_the_started_worker_owning_its_state:
+    // 120 direct + 82 indirect bytes in State and its error string).
+    state->self.reset();
     std::lock_guard<std::mutex> lock(state->lock);
     if (!state->error.empty()) {
         return std::unexpected(state->error);
