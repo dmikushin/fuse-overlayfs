@@ -465,25 +465,45 @@ void OverlayFs::readdirplus(const fuse::Request & /*_req*/, fuse::INodeNo /*_ino
             }
         }
 
+        // The attributes are taken now, not from the directory snapshot: readdirplus
+        // replies are attribute updates for the kernel (fuse_change_attributes), and with
+        // the writeback cache off (writeback=0, max_upper_bytes) the kernel takes the
+        // reply's size and truncates the page cache when it differs.  The snapshot taken
+        // at opendir() can be older than the request that carries it: a file that was
+        // empty when the scanner opened the directory and then grew via ftruncate/mmap
+        // was reported as size 0 under a fresh request (same attr_version, so the
+        // kernel's stale-reply guard could not see it): the writer's mappings were
+        // truncated under it, SIGBUS (measured 2026-12-23, ~10-20% of 500 writes per
+        // 8 scanners, inherited from the Rust oracle; the C daemon 26f0f1a lo_do_readdir
+        // calls rpl_stat per entry at reply time, this restores that).
         fuse::FileAttr a;
-        if (e.attr) {
-            a = *e.attr;
-        } else {
-            a.ino = fuse::INodeNo(fuse_ino);
-            a.size = 0;
-            a.blocks = 0;
-            a.atime = fuse::UNIX_EPOCH;
-            a.mtime = fuse::UNIX_EPOCH;
-            a.ctime = fuse::UNIX_EPOCH;
-            a.crtime = fuse::UNIX_EPOCH;
-            a.kind = mode_to_filetype(e.mode);
-            a.perm = 0755;
-            a.nlink = 1;
-            a.uid = 0;
-            a.gid = 0;
-            a.rdev = 0;
-            a.blksize = 4096;
-            a.flags = 0;
+        bool refreshed = false;
+        if (e.node_id) {
+            if (auto st = inner->rpl_stat(*e.node_id, -1, this->config)) {
+                a = stat_to_attr(*st);
+                refreshed = true;
+            }
+        }
+        if (!refreshed) {
+            if (e.attr) {
+                a = *e.attr;
+            } else {
+                a.ino = fuse::INodeNo(fuse_ino);
+                a.size = 0;
+                a.blocks = 0;
+                a.atime = fuse::UNIX_EPOCH;
+                a.mtime = fuse::UNIX_EPOCH;
+                a.ctime = fuse::UNIX_EPOCH;
+                a.crtime = fuse::UNIX_EPOCH;
+                a.kind = mode_to_filetype(e.mode);
+                a.perm = 0755;
+                a.nlink = 1;
+                a.uid = 0;
+                a.gid = 0;
+                a.rdev = 0;
+                a.blksize = 4096;
+                a.flags = 0;
+            }
         }
         a.ino = fuse::INodeNo(fuse_ino);
         const fuse::Duration entry_ttl =
