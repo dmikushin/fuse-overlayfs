@@ -36,26 +36,30 @@ fresh() {
 # fusermount3 -u was observed to vanish (the old daemon still exiting), so
 # each mount's daemon has exited before the next one.
 DPID=
+# The daemon is identified by the option string naming this run's own
+# directory ($TESTDIR is a fresh mktemp): the daemonized daemon chdirs to /,
+# so the cwd cannot tell two test-max-upper runs apart, and the old match on
+# the relative " merged " + "lowerdir=lower" found ANY such daemon on the
+# machine (two agents in parallel: one test then polled the other's pid until
+# TIMEOUT 240 s, task #12).  mnt passes the paths absolute for that reason.
 daemon_pid() {
     local p a
     for p in /proc/[0-9]*; do
         a=$(tr '\0' ' ' 2>/dev/null < "$p/cmdline") || continue
-        case "$a" in *fuse-overlayfs*"$TESTDIR/merged"*|*fuse-overlayfs*" merged "*)
-            [ "$(readlink "$p/cwd" 2>/dev/null)" = / ] || [ "$(readlink "$p/cwd" 2>/dev/null)" = "$TESTDIR" ] || continue
-            grep -q "lowerdir=lower" "$p/cmdline" 2>/dev/null || continue
+        case "$a" in *fuse-overlayfs*"lowerdir=$TESTDIR/lower,"*"$TESTDIR/merged"*)
             case "${a%% *}" in *fuse-overlayfs) echo "${p#/proc/}"; return;; esac;;
         esac
     done
 }
 mnt() {
     if [ "$MAXUP_MODE" = daemonized ]; then
-        FUSE_OVERLAYFS_DEBUG_LOG=$TESTDIR/daemon.err "$BIN" -o "lowerdir=lower,upperdir=upper,workdir=workdir${1:+,$1}" merged || return 1
+        FUSE_OVERLAYFS_DEBUG_LOG=$TESTDIR/daemon.err "$BIN" -o "lowerdir=$TESTDIR/lower,upperdir=$TESTDIR/upper,workdir=$TESTDIR/workdir${1:+,$1}" "$TESTDIR/merged" || return 1
         for _ in $(seq 100); do grep -q " $TESTDIR/merged " /proc/mounts && break; sleep 0.05; done
         grep -q " $TESTDIR/merged " /proc/mounts || { echo "FAIL mount did not appear"; exit 1; }
         DPID=$(daemon_pid); [ -n "$DPID" ] || { echo "FAIL no daemon process"; exit 1; }
         return 0
     fi
-    "$BIN" -f -o "lowerdir=lower,upperdir=upper,workdir=workdir${1:+,$1}" merged & DPID=$!
+    "$BIN" -f -o "lowerdir=$TESTDIR/lower,upperdir=$TESTDIR/upper,workdir=$TESTDIR/workdir${1:+,$1}" "$TESTDIR/merged" & DPID=$!
     for _ in $(seq 100); do
         grep -q " $TESTDIR/merged " /proc/mounts && return 0
         kill -0 "$DPID" 2>/dev/null || { wait "$DPID"; return 1; }
